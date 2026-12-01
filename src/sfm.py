@@ -502,8 +502,10 @@ class IncrementalSfM:
                 if not views[vid].registered:
                     corr.setdefault(vid, []).append((kp, t.xyz))
         for vid, items in sorted(corr.items(), key=lambda kv: -len(kv[1])):
+            # A weakly connected image must not block other candidates. A later
+            # image may have enough 2D–3D support to extend the reconstruction.
             if len(items) < max(12, self.min_inliers // 2):
-                return None
+                continue
             v, cam = views[vid], cams[views[vid].camera_id]
             obj = np.array([x for _, x in items], dtype=np.float64)
             img = undistort_points(cam, v.keypoints[[k for k, _ in items]])
