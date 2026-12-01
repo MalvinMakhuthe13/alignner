@@ -11,6 +11,9 @@ class FakeTensor:
         self.array = np.asarray(array)
         self.ndim = self.array.ndim
 
+    def __getitem__(self, index):
+        return FakeTensor(self.array[index])
+
     def to(self, _device):
         return self
 
