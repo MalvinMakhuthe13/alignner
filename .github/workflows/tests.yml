@@ -1,7 +1,11 @@
 name: Alignner tests
 on:
   push:
+    branches: [main, feat/real-sfm]
   pull_request:
+concurrency:
+  group: alignner-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -12,6 +16,8 @@ jobs:
         with: { python-version: '3.11' }
       - name: Install
         run: pip install opencv-python-headless numpy scipy pillow pytest
+      - name: Compile application modules
+        run: python -m compileall -q app.py align.py src desktop scripts
       - name: SfM, scene tools, dense and Brush-ready cloud
         run: python -m pytest -q tests
       - name: Desktop launcher starts and stops a server
@@ -26,3 +32,19 @@ jobs:
           PY
           python align.py /tmp/photos /tmp/out --level y --clean --dense --brush 100000 -q
           test -f /tmp/out/sparse/0/points3D.bin && test -f /tmp/out/brush_points.ply
+
+  learned-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - name: Install core dependencies
+        run: pip install opencv-python-headless numpy scipy pillow pytest
+      - name: Install CPU PyTorch and learned matcher
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install "kornia>=0.7" git+https://github.com/cvg/LightGlue.git@5a650c444718caffc2669dc0094cde908f42dd73
+      - name: DISK + LightGlue exposure-change integration
+        run: python -m pytest -q tests/test_learned_integration.py

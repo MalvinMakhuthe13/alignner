@@ -3,7 +3,7 @@ Scene tools that act on an aligned reconstruction (RealityScan-style).
 
 - quality analysis: per-image reprojection error, observations, coverage
 - point cleanup: short / high-error tracks and statistical outliers
-- level scene: put "up" where viewers expect it (Y-up for Fumoca / three.js,
+- level scene: put "up" where viewers expect it (Y-up for three.js,
   Z-up for RealityScan / Blender) and centre the subject at the origin
 - georeference: scale + orient from photo GPS (drone / phone captures) so the
   model is in metres, east-north-up
@@ -192,7 +192,7 @@ def estimate_up(rec: Reconstruction) -> np.ndarray:
 
 
 def level_scene(rec: Reconstruction, up_axis: str = "y", center: bool = True) -> dict:
-    """Rotate so the estimated up becomes +Y (Fumoca/three.js) or +Z (RealityScan/Blender);
+    """Rotate so the estimated up becomes +Y (three.js) or +Z (RealityScan/Blender);
     optionally move the subject (median of points) to the origin."""
     up = estimate_up(rec)
     target = np.array([0, 1.0, 0]) if up_axis == "y" else np.array([0, 0, 1.0])
