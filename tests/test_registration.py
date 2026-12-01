@@ -23,14 +23,18 @@ def test_registration_skips_weak_candidate_and_tries_next(monkeypatch):
 
     views = [
         make_view(0, 20, registered=True),
-        make_view(1, 5),   # highest candidate count, but below PnP minimum
-        make_view(2, 15),  # should still be attempted and registered
+        make_view(1, 20),  # most correspondences, but PnP will reject it
+        make_view(2, 5),   # below the minimum; must not stop the search
+        make_view(3, 15),  # later candidate can be registered
     ]
     tracks = [
         Track(obs={1: i}, xyz=np.array([float(i), 0.0, 5.0]))
-        for i in range(5)
+        for i in range(20)
     ] + [
         Track(obs={2: i}, xyz=np.array([float(i), 1.0, 5.0]))
+        for i in range(5)
+    ] + [
+        Track(obs={3: i}, xyz=np.array([float(i), 2.0, 5.0]))
         for i in range(15)
     ]
 
@@ -38,6 +42,8 @@ def test_registration_skips_weak_candidate_and_tries_next(monkeypatch):
 
     def fake_pnp(obj, img, *args, **kwargs):
         calls.append(len(obj))
+        if len(obj) == 20:
+            return False, None, None, None
         return (
             True,
             np.zeros((3, 1), dtype=np.float64),
@@ -54,7 +60,8 @@ def test_registration_skips_weak_candidate_and_tries_next(monkeypatch):
     sfm = IncrementalSfM(min_inliers=30)
     registered_id = sfm.register_next({1: camera}, views, tracks)
 
-    assert registered_id == 2
-    assert calls == [15]
-    assert views[2].registered
+    assert registered_id == 3
+    assert calls == [20, 15]
+    assert views[3].registered
     assert not views[1].registered
+    assert not views[2].registered
