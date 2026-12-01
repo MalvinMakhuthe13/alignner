@@ -1,9 +1,9 @@
 """
-Alignner incremental Structure-from-Motion (CPU only, no AI).
+Alignner incremental Structure-from-Motion (CPU-first classical features with optional learned matching).
 
 Pipeline (the same stages COLMAP / RealityScan use):
 
-  1. features     SIFT (default) or ORB, computed on a down-scaled copy and
+  1. features     SIFT (default), ORB, or optional learned DISK, computed on a down-scaled copy and
                   mapped back to full-resolution pixel coordinates
   2. intrinsics   per-image focal from EXIF (35 mm equivalent) when present,
                   otherwise 1.2 × the longer side; images that share size and
@@ -71,6 +71,7 @@ class View:
     colors: np.ndarray                  # (N, 3) uint8 RGB sampled at keypoints
     rvec: Optional[np.ndarray] = None   # world → camera (Rodrigues)
     tvec: Optional[np.ndarray] = None
+    match_features: Optional[dict] = None  # CPU tensors used by optional learned matcher
 
     @property
     def registered(self) -> bool:
@@ -210,8 +211,11 @@ class IncrementalSfM:
         sequential_window: int = 12,
         focal_px: Optional[float] = None,
         progress: Optional[Callable[[float, str], None]] = None,
+        illumination_normalization: bool = True,
     ):
         self.detector_name = detector.lower()
+        if self.detector_name not in {"sift", "orb", "disk"}:
+            raise ValueError("detector must be one of: sift, orb, disk")
         self.max_features = max_features
         self.feature_max_side = feature_max_side
         self.ratio = ratio
@@ -222,9 +226,42 @@ class IncrementalSfM:
         self.sequential_window = sequential_window
         self.focal_override = focal_px
         self._progress = progress
+        self.illumination_normalization = bool(illumination_normalization)
         self.log: List[str] = []
         self.ba_x_scale = "jac"
         self.ba_tr_options = {}
+        self._torch = None
+        self._device = None
+        self._disk = None
+        self._lightglue = None
+        self._feature_budget = self.max_features
+
+    def _init_disk(self):
+        """Load the optional learned DISK feature extractor and LightGlue matcher."""
+        if self._disk is not None:
+            return
+        try:
+            import torch
+            from lightglue import DISK, LightGlue
+        except Exception as exc:  # optional dependency; keep classical modes lightweight
+            raise RuntimeError(
+                "The DISK + LightGlue mode needs the optional learned dependencies. "
+                "Install them with: pip install -r requirements-learned.txt"
+            ) from exc
+        self._torch = torch
+        self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        # Keep memory predictable on common 4–6 GB GPUs and CPU-only systems.
+        # Larger feature budgets can be raised explicitly after benchmarking.
+        self._feature_budget = min(self.max_features, 2048 if self._device.type == "cuda" else 1024)
+        try:
+            self._disk = DISK(max_num_keypoints=self._feature_budget * 3).eval().to(self._device)
+            self._lightglue = LightGlue(features="disk").eval().to(self._device)
+        except Exception as exc:
+            raise RuntimeError(
+                "Could not initialise DISK + LightGlue. Check the PyTorch install and "
+                "internet access for the first-time model-weight download."
+            ) from exc
+        self._note(f"Learned matching: DISK + LightGlue on {self._device} ({self._feature_budget} features/image)")
 
     # -- helpers ------------------------------------------------------------
     def _p(self, frac: float, msg: str):
@@ -242,35 +279,45 @@ class IncrementalSfM:
         # detect generously (incl. low-contrast detail), then spread evenly below
         return cv2.SIFT_create(nfeatures=self.max_features * 3, contrastThreshold=0.03)
 
-    def _spread(self, kps, desc, w: int, h: int):
-        """Keep `max_features`, spread evenly over the photo: each cell of a grid
-        gets an equal share (half the budget) of its strongest features, the rest go to the
-        strongest overall. Plain "strongest N" clusters on busy texture and
-        leaves plain areas empty — uneven, gappy sparse clouds."""
-        n = len(kps)
-        if n <= self.max_features:
-            return kps, desc
+    def _spread_indices(self, pts: np.ndarray, resp: np.ndarray, w: int, h: int,
+                        budget: Optional[int] = None) -> np.ndarray:
+        """Select a spatially distributed feature subset for classical or learned features."""
+        budget = self.max_features if budget is None else int(budget)
+        n = len(pts)
+        if n <= budget:
+            return np.arange(n, dtype=np.int64)
         gx, gy = 16, max(4, round(16 * h / max(1, w)))
-        resp = np.array([k.response for k in kps]); pts = np.array([k.pt for k in kps])
-        cell = (np.minimum(gy - 1, (pts[:, 1] * gy / h).astype(int)) * gx + np.minimum(gx - 1, (pts[:, 0] * gx / w).astype(int)))
-        quota = max(1, int(self.max_features * 0.5) // (gx * gy))
-        order = np.lexsort((-resp, cell))                  # by cell, strongest first
+        cell = (np.minimum(gy - 1, (pts[:, 1] * gy / h).astype(int)) * gx
+                + np.minimum(gx - 1, (pts[:, 0] * gx / w).astype(int)))
+        quota = max(1, int(budget * 0.5) // (gx * gy))
+        order = np.lexsort((-resp, cell))
         rank = np.empty(n, int); start = 0
         sc = cell[order]
         for i in range(n):
-            if i == 0 or sc[i] != sc[i - 1]: start = i
+            if i == 0 or sc[i] != sc[i - 1]:
+                start = i
             rank[order[i]] = i - start
         keep = rank < quota
         rest = np.where(~keep)[0]
-        extra = self.max_features - int(keep.sum())
+        extra = budget - int(keep.sum())
         if extra > 0 and len(rest):
             keep[rest[np.argsort(-resp[rest])[:extra]]] = True
-        idx = np.where(keep)[0]
+        return np.where(keep)[0]
+
+    def _spread(self, kps, desc, w: int, h: int):
+        """Keep strong features distributed across the image rather than clustered."""
+        pts = np.array([k.pt for k in kps], dtype=np.float32)
+        resp = np.array([k.response for k in kps], dtype=np.float32)
+        idx = self._spread_indices(pts, resp, w, h)
         return [kps[i] for i in idx], desc[idx]
 
     # -- 1+2 features & cameras ---------------------------------------------
     def extract(self, paths: List[str]) -> Tuple[Dict[int, Camera], List[View]]:
-        det = self._detector()
+        if self.detector_name == "disk":
+            self._init_disk()
+            det = None
+        else:
+            det = self._detector()
         cameras: Dict[Tuple, Camera] = {}
         views: List[View] = []
         for n, path in enumerate(paths):
@@ -279,20 +326,58 @@ class IncrementalSfM:
                 self._note(f"skipped unreadable image {Path(path).name}")
                 continue
             h, w = img.shape[:2]
-            s = min(1.0, self.feature_max_side / max(h, w))
+            max_side = self.feature_max_side
+            if self.detector_name == "disk" and self._device.type == "cpu":
+                max_side = min(max_side, 1600)
+            s = min(1.0, max_side / max(h, w))
             small = cv2.resize(img, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else img
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            kps, desc = det.detectAndCompute(gray, None)
-            if desc is not None and len(kps):
-                kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0])
-            if desc is None or len(kps) < 50:
-                self._note(f"skipped {Path(path).name}: only {0 if kps is None else len(kps)} features")
+            match_features = None
+            if self.detector_name == "disk":
+                feature_image = small
+                if self.illumination_normalization:
+                    # Local luminance equalisation helps learned features survive
+                    # exposure/shadow changes; original pixels remain untouched
+                    # for colour sampling and dense reconstruction.
+                    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)
+                    lab[:, :, 0] = cv2.createCLAHE(
+                        clipLimit=2.0, tileGridSize=(8, 8)
+                    ).apply(lab[:, :, 0])
+                    feature_image = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+                rgb = cv2.cvtColor(feature_image, cv2.COLOR_BGR2RGB)
+                tensor = self._torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0).to(self._device)
+                with self._torch.inference_mode():
+                    match_features = self._disk.extract(tensor, resize=None)
+                kp_small = match_features["keypoints"][0].detach().cpu().numpy().astype(np.float32)
+                desc = match_features["descriptors"][0].detach().cpu().numpy().astype(np.float32)
+                scores = match_features["keypoint_scores"][0].detach().cpu().numpy().astype(np.float32)
+                keep = self._spread_indices(kp_small, scores, small.shape[1], small.shape[0],
+                                            budget=self._feature_budget)
+                keep_t = self._torch.as_tensor(keep, dtype=self._torch.long, device=self._device)
+                match_features = {
+                    k: (v[:, keep_t] if k != "image_size" else v).detach().cpu()
+                    for k, v in match_features.items()
+                }
+                pts = kp_small[keep].astype(np.float64) / s
+                desc = desc[keep]
+                feature_count = len(pts)
+            else:
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                kps, desc = det.detectAndCompute(gray, None)
+                if desc is not None and len(kps):
+                    kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0])
+                if desc is None:
+                    feature_count = 0
+                    pts = np.zeros((0, 2), dtype=np.float64)
+                else:
+                    feature_count = len(kps)
+                    if self.detector_name == "sift":
+                        # RootSIFT: noticeably better matching for the same cost
+                        desc = desc / (np.abs(desc).sum(axis=1, keepdims=True) + 1e-7)
+                        desc = np.sqrt(desc).astype(np.float32)
+                    pts = np.array([kp.pt for kp in kps], dtype=np.float64) / s
+            if feature_count < 50:
+                self._note(f"skipped {Path(path).name}: only {feature_count} features")
                 continue
-            if self.detector_name != "orb":
-                # RootSIFT: noticeably better matching for the same cost
-                desc = desc / (np.abs(desc).sum(axis=1, keepdims=True) + 1e-7)
-                desc = np.sqrt(desc).astype(np.float32)
-            pts = np.array([kp.pt for kp in kps], dtype=np.float64) / s
             ix = np.clip(pts[:, 0].round().astype(int), 0, w - 1)
             iy = np.clip(pts[:, 1].round().astype(int), 0, h - 1)
             colors = img[iy, ix][:, ::-1].copy()  # BGR → RGB
@@ -302,7 +387,7 @@ class IncrementalSfM:
             if key not in cameras:
                 cameras[key] = Camera(id=len(cameras) + 1, width=w, height=h, f=float(f), cx=w / 2.0, cy=h / 2.0)
             views.append(View(id=len(views), path=str(path), camera_id=cameras[key].id,
-                              keypoints=pts, descriptors=desc, colors=colors))
+                              keypoints=pts, descriptors=desc, colors=colors, match_features=match_features))
             self._p(0.15 * (n + 1) / len(paths), f"Features {n + 1}/{len(paths)}: {len(pts)} in {Path(path).name}")
         cams = {c.id: c for c in cameras.values()}
         for c in cams.values():
@@ -311,9 +396,30 @@ class IncrementalSfM:
 
     # -- 3 matching ----------------------------------------------------------
     def _matcher(self):
+        if self.detector_name == "disk":
+            return None
         if self.detector_name == "orb":
             return cv2.BFMatcher(cv2.NORM_HAMMING)
         return cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=48))
+
+    def _learned_matches(self, view0: View, view1: View) -> np.ndarray:
+        """Match cached DISK features with LightGlue; feature tensors stay on CPU between pairs."""
+        if view0.match_features is None or view1.match_features is None:
+            raise ValueError("DISK features are missing for one of the images.")
+        f0 = {k: v.to(self._device) for k, v in view0.match_features.items()}
+        f1 = {k: v.to(self._device) for k, v in view1.match_features.items()}
+        with self._torch.inference_mode():
+            prediction = self._lightglue({"image0": f0, "image1": f1})
+        matches = prediction["matches"]
+        # Current LightGlue returns a list with one (M, 2) tensor per batch
+        # item; older releases exposed a batched tensor. Support both APIs.
+        if isinstance(matches, (list, tuple)):
+            if not matches:
+                return np.zeros((0, 2), dtype=np.int64)
+            matches = matches[0]
+        elif matches.ndim == 3:
+            matches = matches[0]
+        return matches.detach().cpu().numpy().astype(np.int64).reshape(-1, 2)
 
     def _ratio_matches(self, matcher, d1, d2) -> np.ndarray:
         """Lowe ratio test one way, then a mutual-nearest check on the survivors only."""
@@ -381,7 +487,8 @@ class IncrementalSfM:
         out: List[TwoViewGeometry] = []
         for k, (i, j) in enumerate(cand):
             vi, vj = views[i], views[j]
-            m = self._ratio_matches(matcher, vi.descriptors, vj.descriptors)
+            m = (self._learned_matches(vi, vj) if self.detector_name == "disk"
+                 else self._ratio_matches(matcher, vi.descriptors, vj.descriptors))
             if len(m) >= self.min_inliers:
                 p1, p2 = vi.keypoints[m[:, 0]], vj.keypoints[m[:, 1]]
                 F, mask = cv2.findFundamentalMat(p1, p2, cv2.USAC_MAGSAC, 1.5, 0.9999, 10000)

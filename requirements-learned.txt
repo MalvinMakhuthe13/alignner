@@ -1,0 +1,7 @@
+# Optional learned feature extraction and matching (DISK + LightGlue).
+# Install PyTorch for your platform/GPU first if you need a specific CUDA build:
+# https://pytorch.org/get-started/locally/
+torch>=2.0
+torchvision>=0.15
+kornia>=0.7
+git+https://github.com/cvg/LightGlue.git@5a650c444718caffc2669dc0094cde908f42dd73

@@ -25,14 +25,17 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("images", help="folder of photos")
     ap.add_argument("out", help="output COLMAP folder")
-    ap.add_argument("--detector", default="sift", choices=["sift", "orb"])
+    ap.add_argument("--detector", default="sift", choices=["sift", "orb", "disk"], help="SIFT/ORB are classical; disk uses learned DISK + LightGlue (optional dependencies)")
+    ap.add_argument("--no-illumination-normalization", action="store_true",
+                    help="disable CLAHE luminance normalization for DISK features")
     ap.add_argument("--features", type=int, default=8000)
+    ap.add_argument("--max-side", type=int, default=2400, help="maximum image side used for feature extraction (DISK caps at 1600 on CPU)")
     ap.add_argument("--ratio", type=float, default=0.8)
     ap.add_argument("--min-inliers", type=int, default=30)
     ap.add_argument("--focal", type=float, default=None, help="focal length in pixels (default: EXIF, then refined)")
     ap.add_argument("--exhaustive-limit", type=int, default=60)
     ap.add_argument("--window", type=int, default=12)
-    ap.add_argument("--level", choices=["y", "z"], help="level the scene: y-up (Fumoca/Brush) or z-up (RealityScan/Blender), and centre it")
+    ap.add_argument("--level", choices=["y", "z"], help="level the scene: y-up (three.js/Brush) or z-up (RealityScan/Blender), and centre it")
     ap.add_argument("--gps", action="store_true", help="scale to metres and orient east-north-up from photo GPS")
     ap.add_argument("--clean", action="store_true", help="drop stray sparse points (statistical outliers)")
     ap.add_argument("--dense", action="store_true", help="build a dense cloud (looks like the object) and start Brush from it")
@@ -53,11 +56,12 @@ def main(argv=None) -> int:
         print(f"Found {len(paths)} photo(s) in {folder}; need at least two (.jpg, .png, .tif, .webp).", file=sys.stderr)
         return 2
     print(f"Aligning {len(paths)} photos from {folder} ...")
-    sfm = IncrementalSfM(detector=a.detector, max_features=a.features, ratio=a.ratio, min_inliers=a.min_inliers,
-                         focal_px=a.focal, exhaustive_limit=a.exhaustive_limit, sequential_window=a.window)
+    sfm = IncrementalSfM(detector=a.detector, max_features=a.features, feature_max_side=a.max_side, ratio=a.ratio, min_inliers=a.min_inliers,
+                         focal_px=a.focal, exhaustive_limit=a.exhaustive_limit, sequential_window=a.window,
+                         illumination_normalization=not a.no_illumination_normalization)
     try:
         rec = sfm.run(paths)
-    except ValueError as e:
+    except (ValueError, RuntimeError) as e:
         print(str(e), file=sys.stderr)
         return 1
     from src import scene_tools as T

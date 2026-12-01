@@ -22,9 +22,10 @@ macOS / Linux: run `desktop/install_mac_linux.sh`.
 
 ## What it does
 
-Real incremental Structure-from-Motion on the CPU (no AI, no GPU):
+Real incremental Structure-from-Motion with a CPU-first classical pipeline and an optional learned feature backend:
 
-- SIFT (RootSIFT) features, mutual ratio-test matching, MAGSAC two-view verification
+- Default: SIFT (RootSIFT) features, mutual ratio-test matching, MAGSAC two-view verification
+- Optional: learned DISK features + LightGlue pair matching for difficult appearance changes; CPU or CUDA depending on the PyTorch device
 - Feature **tracks** across all views (not just pairs)
 - Focal length from EXIF, then refined together with lens distortion
 - Robust initial pair, PnP registration of every next photo, multi-view triangulation
@@ -42,7 +43,7 @@ On synthetic scenes with known cameras it recovers poses to <0.02 % of the scene
 1. **Inputs** — photos or video; thumbnails turn green (placed, with point count) or red (not placed) after aligning
 2. **Align** — Preview / Normal / High detail presets; cameras placed, points, error, components, lens
 3. **Inspect** — 3D view with camera frustums coloured by fit quality; per-image quality analysis (error, points seen, frame coverage)
-4. **Scene** — level (Y-up for Fumoca/Brush, Z-up for RealityScan/Blender) and centre; georeference from photo GPS (metres, east-north-up); define a known distance; clean stray points / crop to the main region
+4. **Scene** — level (Y-up for three.js/Brush, Z-up for RealityScan/Blender) and centre; georeference from photo GPS (metres, east-north-up); define a known distance; clean stray points / crop to the main region
    - **Dense cloud** — stereo matching between neighbouring photos fused into a dense, clean, coloured cloud that already looks like the object (covers ~98 % of the surface in the test scene, median error 0.1 % of its size)
 5. **Export** — COLMAP folder for Brush (.zip), point clouds (.ply), report (.json). Starting points for Brush:
    - **Brush-ready (default)** — dense surface plus reliable sparse points, cleaned, evenly spaced to a size you pick (100k–800k) and with small holes closed: Brush starts from an even, object-shaped cloud and trains faster and cleaner
@@ -60,7 +61,8 @@ python align.py photos out_colmap --dense --brush 300000   # even, gap-filled st
 
 ## Capture tips
 
-- 60–80 % overlap between neighbouring photos; walk around the object instead of rotating in place
+- Two overlapping photos can initialise a sparse reconstruction, but its scale is arbitrary without GPS or a known distance and surface coverage is limited. Use 3–5+ viewpoints for a more stable model.
+- Aim for 60–80 % overlap between neighbouring photos; move around the object instead of rotating in place.
 - Keep EXIF (don't strip metadata) — especially for drone/flyover sets, where focal length cannot be recovered from a flat scene alone
 - Avoid motion blur; lock exposure if you can
 
@@ -75,9 +77,9 @@ python -m pytest -q tests/test_image_selector.py
 
 ## Current limitations
 
-- Runs on the CPU in Python: a few minutes for ~50 photos at 8000 features; large sets (500+) are slow
-- One camera model (SIMPLE_RADIAL); fisheye lenses aren't supported
-- No GPS / ground-control georeferencing yet
+- Classical SIFT/ORB alignment runs on the CPU; the optional DISK + LightGlue backend uses CUDA when available and otherwise runs on CPU. Runtime depends heavily on image size, overlap and feature count; large sets (500+) are slow
+- One radial lens-distortion parameter (SIMPLE_RADIAL) is estimated; exported images are undistorted and written with PINHOLE intrinsics. Fisheye lenses aren't supported
+- GPS georeferencing from photo EXIF is supported; surveyed ground-control points (GCPs) and rigorous geodetic adjustment are not implemented
 
 ## License
 
@@ -86,3 +88,24 @@ MIT
 ## Author
 
 Malvin Makhuthe
+
+## Optional learned image matching (DISK + LightGlue)
+
+The default SIFT pipeline remains lightweight and CPU-first. For captures with stronger appearance changes, try the optional **DISK + LightGlue** backend:
+
+```bash
+python -m pip install -r requirements-learned.txt
+python align.py photos/ out/ --detector disk --features 4000 --max-side 2000
+```
+
+DISK is a learned local feature detector/descriptor and LightGlue is a learned pairwise matcher. DISK was chosen over SuperPoint for this optional path because the LightGlue project documents DISK under Apache-2.0 while SuperPoint has separate weight restrictions; review upstream third-party licenses before redistribution. Alignner still performs geometric verification (MAGSAC/essential matrix), triangulation, incremental camera registration and bundle adjustment; the neural matcher does not replace geometric checks. It cannot invent unseen surfaces or guarantee matches through severe blur, occlusion, reflections, or completely different object appearance; adequate viewpoint overlap and parallax are still required. It automatically uses CUDA when PyTorch detects a compatible GPU, otherwise it runs on CPU. The learned backend caps features at 2,048 on CUDA or 1,024 on CPU, and caps CPU input resolution at 1,600 px to keep inference practical. DISK feature extraction applies CLAHE luminance normalization by default to reduce sensitivity to local exposure and shadow differences; disable it with `--no-illumination-normalization` if it hurts a particular capture. Original image pixels are preserved for colour sampling. Install Git for Windows if it is not already present, because the optional LightGlue package is installed from its official GitHub repository. The first run also needs internet access to retrieve pretrained model weights. The GitHub workflow also runs a real CPU DISK + LightGlue smoke test on an exposure-shifted image pair; this validates the optional library API and learned matching path without requiring a GPU.
+
+Use SIFT if you need the smallest installation or are working offline. DISK + LightGlue is optional and is not installed by the standard Windows installer.
+
+To compare both matchers on the same real capture (without changing the source photos):
+
+```bash
+python scripts/compare_matchers.py photos/ --detectors sift disk --features 4000
+```
+
+The JSON report records runtime, verified image pairs, registered cameras, sparse point count, reprojection error and any unplaced images. Run this on the same machine and capture before deciding which backend is better for your lighting and viewpoint changes.

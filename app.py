@@ -2,7 +2,7 @@
 Alignner — photo & video alignment for photogrammetry and Gaussian splatting.
 
 Workflow (like RealityScan):  Inputs → Align → Inspect → Scene → Export
-Real incremental SfM with bundle adjustment on the CPU, no AI. Exports a
+Real incremental SfM with CPU-first SIFT/ORB and optional learned DISK + LightGlue matching. Exports a
 COLMAP folder that Brush, gsplat and Nerfstudio train on directly.
 """
 import copy
@@ -44,7 +44,7 @@ st.markdown(f"""
   .thumb.bad .badge {{ color:#ff8a8a }}
   .thumb .name {{ position:absolute; left:4px; top:4px; font:500 10px/1 system-ui; padding:2px 5px; border-radius:5px; background:rgba(0,0,0,.55); color:#ddd; max-width:90%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }}
 </style>
-<div class="an-title"><b>📷 Alignner</b><span>alignment for photogrammetry &amp; Gaussian splatting · CPU only · no AI</span></div>
+<div class="an-title"><b>📷 Alignner</b><span>alignment for photogrammetry &amp; Gaussian splatting · CPU-first, optional learned matching</span></div>
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────── sidebar: quality presets
@@ -60,13 +60,22 @@ with st.sidebar:
     p = dict(PRESETS[preset])
     with st.expander("Advanced"):
         p["max_features"] = st.slider("Features per image", 2000, 20000, p["max_features"], 1000)
+        p["feature_max_side"] = st.slider("Feature image max side (px)", 800, 3200, 2400, 100,
+                                          help="DISK is automatically capped at 1,600 px on CPU; on CUDA this value is used as set.")
         p["ratio"] = st.slider("Match strictness (lower = stricter)", 0.6, 0.9, p["ratio"], 0.02)
         p["min_inliers"] = st.slider("Min verified matches per pair", 15, 100, p["min_inliers"])
         focal = st.number_input("Focal length (px) — 0 = from photo EXIF, then refined", 0.0, step=50.0)
         exhaustive_limit = st.slider("Match every pair up to N images", 20, 150, 60,
                                      help="Above this, neighbours + visual retrieval are matched (much faster).")
         window = st.slider("Sequential neighbours", 4, 30, 12)
-        p["detector"] = st.selectbox("Features", ["sift", "orb"], index=0)
+        p["detector"] = st.selectbox("Features", ["sift", "orb", "disk"], index=0, help="DISK + LightGlue is a learned matcher. Install requirements-learned.txt first; it uses CUDA when available, otherwise CPU.")
+        if p["detector"] == "disk":
+            p["illumination_normalization"] = st.checkbox(
+                "Normalize lighting for DISK features", value=True,
+                help="Applies CLAHE to luminance before learned feature extraction. Original image colours are preserved."
+            )
+        else:
+            p["illumination_normalization"] = True
     st.header("Video")
     fps_extract = st.slider("Keep every Nth frame", 1, 30, 10)
     max_frames = st.slider("Max frames per video", 10, 400, 150)
@@ -241,15 +250,17 @@ with t_align:
 
             def prog(f, m):
                 bar.progress(min(1.0, float(f))); msg.caption(m)
-            sfm = IncrementalSfM(detector=p["detector"], max_features=p["max_features"], ratio=p["ratio"],
+            sfm = IncrementalSfM(detector=p["detector"], max_features=p["max_features"],
+                                 feature_max_side=p.get("feature_max_side", 2400), ratio=p["ratio"],
                                  min_inliers=p["min_inliers"], exhaustive_limit=exhaustive_limit,
-                                 sequential_window=window, focal_px=focal or None, progress=prog)
+                                 sequential_window=window, focal_px=focal or None, progress=prog,
+                                 illumination_normalization=p.get("illumination_normalization", True))
             try:
                 rec = sfm.run(paths)
                 out_dir = str(Path(ss["workdir"]) / "colmap")
                 set_rec(rec, out_dir)
                 msg.caption("Done.")
-            except ValueError as e:
+            except (ValueError, RuntimeError) as e:
                 st.error(str(e))
         rec = ss.get("rec")
         if rec:
@@ -302,7 +313,7 @@ with t_scene:
         a, b = st.columns(2)
         with a:
             st.markdown("**Level & centre**")
-            up = st.radio("Up axis", ["Y-up (Fumoca, three.js, Brush)", "Z-up (RealityScan, Blender)"], horizontal=False)
+            up = st.radio("Up axis", ["Y-up (three.js, Brush)", "Z-up (RealityScan, Blender)"], horizontal=False)
             centre = st.checkbox("Move the subject to the origin", True)
             if st.button("Level scene"):
                 info = T.level_scene(rec, up_axis="y" if up.startswith("Y") else "z", center=centre)
