@@ -34,10 +34,10 @@ def look_at(C, target, up=(0, 0, 1)):
     return R, -R @ C
 
 
-def faces():
+def faces(ground: float = 3.0, ground_seed: int = 1):
     """(corners 4×3 world, texture seed) — ground plane then box faces (z up)."""
-    g = 3.0
-    out = [(np.array([[-g, -g, 0], [g, -g, 0], [g, g, 0], [-g, g, 0]], float), 1)]
+    g = ground
+    out = [(np.array([[-g, -g, 0], [g, -g, 0], [g, g, 0], [-g, g, 0]], float), ground_seed)]
     b, h = 0.8, 1.2
     P = lambda x, y, z: [x, y, z]
     out += [
@@ -50,16 +50,16 @@ def faces():
     return out
 
 
-def render(R, t, K, w, h, k1=0.0, k2=0.0):
-    img = np.full((h, w, 3), 30, np.uint8)
+def render(R, t, K, w, h, k1=0.0, k2=0.0, face_list=None, background=None):
+    img = np.full((h, w, 3), 30, np.uint8) if background is None else background.copy()
     tex_cache = {}
-    for corners, seed in faces():
+    for corners, seed in (face_list or faces()):
         Xc = corners @ R.T + t
         if np.any(Xc[:, 2] <= 0.05):
             continue
         normal = np.cross(corners[1] - corners[0], corners[3] - corners[0])
         C = -R.T @ t
-        if seed != 1 and np.dot(normal, C - corners.mean(0)) <= 0:
+        if seed not in (1, 7) and np.dot(normal, C - corners.mean(0)) <= 0:
             continue                    # back face
         px = (Xc @ K.T)
         px = px[:, :2] / px[:, 2:3]
@@ -115,3 +115,36 @@ def make_flyover(out_dir: str, rows: int = 4, cols: int = 6, w: int = 1280, h: i
             cv2.imwrite(str(p), render(R, t, K, w, h), [cv2.IMWRITE_JPEG_QUALITY, 95])
             paths.append(str(p)); gt.append(C); n += 1
     return paths, np.array(gt), K
+
+
+def make_video(path: str, kind: str = "orbit", n: int = 150, w: int = 960, h: int = 720, f: float = 850.0,
+               fps: int = 30, pause: int = 25, blurry: int = 6):
+    """A synthetic phone video. kind="orbit": the camera walks round the scene.
+    kind="turntable": the camera stands still and the object spins on a
+    turntable in front of a static background (camera poses below are in the
+    object's frame). Includes a pause (camera/table not moving) and a few
+    motion-blurred frames, like real footage. Returns (path, gt centres per
+    frame, K)."""
+    K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]])
+    vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    rng = np.random.default_rng(5)
+    blur_at = set(rng.choice(np.arange(10, n - 10), blurry, replace=False).tolist())
+    if kind == "turntable":
+        fl = faces(ground=1.4, ground_seed=7)
+        bg = cv2.resize(texture(9), (w, h))
+        radius, height = 4.2, 2.4
+    else:
+        fl, bg, radius, height = faces(), None, 5.0, 3.0
+    gt = []
+    for i in range(n):
+        a = 2 * math.pi * (max(0, i - pause) if i >= n // 3 + pause else min(i, n // 3)) / (n - pause)
+        C = np.array([radius * math.cos(a), radius * math.sin(a), height])
+        R, t = look_at(C, (0, 0, 0.5))
+        img = render(R, t, K, w, h, face_list=fl, background=bg)
+        if i in blur_at:
+            k = np.zeros((1, 25), np.float32); k[0, :] = 1 / 25
+            img = cv2.filter2D(img, -1, k)
+        img = cv2.add(img, rng.integers(0, 4, img.shape, dtype=np.uint8))       # sensor noise
+        vw.write(img); gt.append(C)
+    vw.release()
+    return path, np.array(gt), K

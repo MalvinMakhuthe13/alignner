@@ -278,15 +278,29 @@ class IncrementalSfM:
         cameras: Dict[Tuple, Camera] = {}
         views: List[View] = []
         for n, path in enumerate(paths):
-            img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
             if img is None:
                 self._note(f"skipped unreadable image {Path(path).name}")
                 continue
+            mask = None
+            if img.ndim == 2:
+                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            elif img.shape[2] == 4:
+                # transparent background (turntable frames, cut-outs): only
+                # use features on the object, a few px inside its outline
+                mask = img[:, :, 3]
+                img = np.ascontiguousarray(img[:, :, :3])
+            if img.dtype != np.uint8:
+                img = cv2.convertScaleAbs(img, alpha=255.0 / max(1, int(img.max())))
             h, w = img.shape[:2]
             s = min(1.0, self.feature_max_side / max(h, w))
             small = cv2.resize(img, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else img
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            kps, desc = det.detectAndCompute(gray, None)
+            fmask = None
+            if mask is not None:
+                fm = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST) if s < 1 else mask
+                fmask = cv2.erode((fm > 127).astype(np.uint8) * 255, np.ones((9, 9), np.uint8))
+            kps, desc = det.detectAndCompute(gray, fmask)
             if desc is not None and len(kps):
                 kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0])
             if desc is None or len(kps) < 50:
@@ -525,6 +539,67 @@ class IncrementalSfM:
             for t_ in tracks:
                 t_.xyz = None
         return False
+
+    def _partial_fit(self, cams, views, pairs, tracks, max_views: int) -> Tuple[int, float, Dict[int, float]]:
+        """Initialise and register up to `max_views` photos, then refine with
+        free intrinsics. Returns (registered, median reprojection px, focal per camera)."""
+        if not self.initialize(cams, views, pairs, tracks):
+            return 0, float("inf"), {}
+        while len([v for v in views if v.registered]) < max_views:
+            vid = self.register_next(cams, views, tracks)
+            if vid is None:
+                break
+            self.triangulate(cams, views, tracks)
+            self.bundle_adjust(cams, views, tracks, refine_intrinsics=False, max_nfev=15)
+        for _ in range(2):
+            self.bundle_adjust(cams, views, tracks, max_nfev=40)
+            self.triangulate(cams, views, tracks)
+        errs = []
+        for t in tracks:
+            if t.xyz is None:
+                continue
+            for vid, kp in t.obs.items():
+                v = views[vid]
+                if v.registered:
+                    px = project(cams[v.camera_id], v.rvec, v.tvec, t.xyz[None, :])[0]
+                    errs.append(float(np.linalg.norm(px - v.keypoints[kp])))
+        nreg = len([v for v in views if v.registered])
+        return nreg, (float(np.median(errs)) if errs else float("inf")), {c: cams[c].f for c in cams}
+
+    def _sweep_focal(self, cams, views, pairs, tracks, factors=(0.55, 0.7, 0.85, 1.0, 1.2, 1.45)) -> None:
+        """No focal from EXIF or the user (typical for video): with few, widely
+        spaced views, bundle adjustment started from a wrong focal settles in a
+        wrong shape. Try several starting focals on a small partial model and
+        keep the one whose refined model fits the photos best."""
+        start = {c: (cam.f, cam.k, cam.k2) for c, cam in cams.items()}
+        quiet, self._progress = self._progress, None
+        log_len = len(self.log)
+        results = []
+        sub = min(len(views), 8)
+        for fac in factors:
+            for c, cam in cams.items():
+                cam.f, cam.k, cam.k2 = fac * max(cam.width, cam.height), 0.0, 0.0
+            try:
+                nreg, err, fs = self._partial_fit(cams, views, pairs, tracks, sub)
+            except Exception:
+                nreg, err, fs = 0, float("inf"), {}
+            results.append((nreg, err, fac, fs))
+            for v in views:
+                v.rvec = v.tvec = None
+            for t in tracks:
+                t.xyz = None; t.color = None; t.error = 0.0
+            self._gauge = None
+        self._progress = quiet
+        del self.log[log_len:]
+        best = max(results, key=lambda r: (r[0], -r[1]))
+        if best[0] < 2 or not best[3]:
+            for c, cam in cams.items():
+                cam.f, cam.k, cam.k2 = start[c]
+            return
+        for c, cam in cams.items():
+            cam.f, cam.k, cam.k2 = best[3][c], 0.0, 0.0
+        self._note("focal search: " + ", ".join(f"{r[2]:.2f}→{r[1]:.2f}px/{r[0]}" for r in results)
+                   + f"; using {next(iter(best[3].values())):.0f}px")
 
     @staticmethod
     def _median_angle(views, tracks) -> float:
@@ -900,6 +975,8 @@ class IncrementalSfM:
         pairs = self.match(cams, views)
         tracks = self.build_tracks(views, pairs)
         self._note(f"{len(tracks)} feature tracks across {len(views)} images")
+        if pairs and not self.focal_override and not any(c.f_prior for c in cams.values()):
+            self._sweep_focal(cams, views, pairs, tracks)
         if not pairs or not self.initialize(cams, views, pairs, tracks):
             raise ValueError("Could not find a pair of photos with enough overlap and parallax to start. "
                              "Capture with more overlap (60–80 %) and move between shots instead of rotating in place.")
@@ -1013,7 +1090,7 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
             cam = rec.cameras[v.camera_id]
             dst = img_dir / names[v.id]
             if undistort[v.camera_id]:
-                img = cv2.imread(v.path, cv2.IMREAD_COLOR)
+                img = cv2.imread(v.path, cv2.IMREAD_UNCHANGED)          # keeps a transparent background
                 K = cam.K()
                 img = cv2.undistort(img, K, np.array([cam.k, cam.k2, 0, 0], dtype=np.float64), None, K)
                 cv2.imwrite(str(dst), img, [cv2.IMWRITE_JPEG_QUALITY, 97])

@@ -22,6 +22,7 @@ from src.image_selector import IntelligentImageSelector
 from src.sfm import IncrementalSfM, camera_center, export_colmap
 from src import scene_tools as T
 from src.dense import densify, write_ply, brush_cloud, DenseCloud
+from src.video import smart_frames
 
 st.set_page_config(page_title="Alignner", page_icon="📷", layout="wide", initial_sidebar_state="expanded")
 
@@ -68,8 +69,12 @@ with st.sidebar:
         window = st.slider("Sequential neighbours", 4, 30, 12)
         p["detector"] = st.selectbox("Features", ["sift", "orb"], index=0)
     st.header("Video")
-    fps_extract = st.slider("Keep every Nth frame", 1, 30, 10)
-    max_frames = st.slider("Max frames per video", 10, 400, 150)
+    max_frames = st.slider("Frames to keep per video", 12, 300, 80,
+                           help="Picked by how far the view moved, sharpest first — pauses and blurry frames are skipped. "
+                                "For a full circle round an object, 36–80 is plenty; 12 is the minimum.")
+    video_mode = st.radio("Kind of video", ["Auto-detect", "Camera moves round it", "Object spins (turntable)"],
+                          help="Turntable: camera on a tripod, object rotating. The still background is removed "
+                               "so only the object is aligned and splatted.")
     st.header("Preflight")
     use_selection = st.checkbox("Remove strong near-duplicates", value=False)
     review_threshold = st.slider("Flag blur below", 5.0, 80.0, 18.0, 1.0)
@@ -78,23 +83,14 @@ ss = st.session_state
 
 
 # ─────────────────────────────────────────── helpers
-def extract_frames(video_bytes, filename, every_n, max_n, tmpdir: Path):
-    vp = tmpdir / Path(filename).name
+def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=None):
+    vp = tmpdir.parent / Path(filename).name
     vp.write_bytes(video_bytes)
-    cap = cv2.VideoCapture(str(vp))
-    frames, idx, saved = [], 0, 0
-    while cap.isOpened() and saved < max_n:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        if idx % every_n == 0:
-            out = tmpdir / f"{Path(filename).stem}_frame_{saved:04d}.jpg"
-            cv2.imwrite(str(out), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-            frames.append(str(out)); saved += 1
-        idx += 1
-    cap.release()
-    vp.unlink(missing_ok=True)
-    return frames
+    try:
+        vf = smart_frames(str(vp), str(tmpdir), target=target, mode=mode, progress=progress)
+    finally:
+        vp.unlink(missing_ok=True)
+    return vf
 
 
 def thumb_b64(path, w=240):
@@ -189,7 +185,7 @@ with t_in:
     with c1:
         image_files = st.file_uploader("Photos", type=["jpg", "jpeg", "png", "webp", "tif", "tiff"], accept_multiple_files=True)
     with c2:
-        video_files = st.file_uploader("Videos", type=["mp4", "mov", "avi", "mkv", "webm"], accept_multiple_files=True)
+        video_files = st.file_uploader("Videos", type=["mp4", "mov", "m4v", "avi", "mkv", "webm", "3gp"], accept_multiple_files=True)
     if st.button("Load inputs", type="primary", disabled=not (image_files or video_files)):
         tmp = Path(tempfile.mkdtemp(prefix="alignner_"))
         src = tmp / "input"; src.mkdir()
@@ -198,8 +194,18 @@ with t_in:
             for f in image_files or []:
                 p_ = src / Path(f.name).name
                 p_.write_bytes(f.getvalue()); paths.append(str(p_))
+            mode = {"Auto-detect": "auto", "Camera moves round it": "orbit", "Object spins (turntable)": "turntable"}[video_mode]
             for vf in video_files or []:
-                paths += extract_frames(vf.getvalue(), vf.name, fps_extract, max_frames, src)
+                bar = st.progress(0.0)
+                try:
+                    res = extract_frames(vf.getvalue(), vf.name, max_frames, mode, src,
+                                         progress=lambda f, m: bar.progress(min(1.0, f), m))
+                except ValueError as e:
+                    st.error(str(e)); continue
+                paths += res.paths
+                st.caption(f"{vf.name}: {len(res.paths)} frames from {res.frames_in_video:,}"
+                           + (" · turntable — background removed" if res.turntable else "")
+                           + (f" · {res.skipped_blurry} blurry stretch(es) skipped" if res.skipped_blurry else ""))
             if use_selection and len(paths) > 2:
                 sel = IntelligentImageSelector(min_sharpness_for_review=review_threshold).analyze(paths)
                 ss["selection"] = sel
