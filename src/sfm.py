@@ -523,7 +523,6 @@ class IncrementalSfM:
             used = sorted({k for pair in cand for k in pair})
             desc = {k: np.ascontiguousarray(views[k].descriptors, dtype=np.float32) for k in used}
             index = {k: cv2.flann_Index(desc[k], dict(algorithm=1, trees=4)) for k in used}
-            done = [0]
 
             def work(pair):
                 i, j = pair
@@ -531,17 +530,17 @@ class IncrementalSfM:
                     mm = self._flann_matches(index[j], desc[i], index[i], desc[j], views[i].keypoints, views[j].keypoints)
                 else:
                     mm = self._flann_matches(index[j], desc[i], index[i], desc[j])
-                g = self._verify_pair(cameras, views, i, j, mm)
-                done[0] += 1
-                if done[0] % 8 == 0:
-                    self._p(0.15 + 0.35 * done[0] / len(cand), f"Matching {done[0]}/{len(cand)} pairs")
-                return g
+                return self._verify_pair(cameras, views, i, j, mm)
 
             workers = max(1, min(8, (os.cpu_count() or 2)))
+            # progress is reported here, on the calling thread: UIs such as
+            # Streamlit can only be updated from the thread that runs the app
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                for g in ex.map(work, cand):
+                for k, g in enumerate(ex.map(work, cand), start=1):
                     if g is not None:
                         out.append(g)
+                    if k % 8 == 0 or k == len(cand):
+                        self._p(0.15 + 0.35 * k / len(cand), f"Matching {k}/{len(cand)} pairs")
         self._note(f"{len(out)} of {len(cand)} candidate pairs verified")
         return out
 
