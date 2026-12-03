@@ -24,44 +24,64 @@ Write-Host '  ==============' -ForegroundColor White
 
 # ---- 1. Python 3.10+ ---------------------------------------------------------
 function Find-Python {
-    $cands = @()
-    foreach ($c in @('py', 'python')) {
-        $cmd = Get-Command $c -ErrorAction SilentlyContinue
-        if ($cmd -and $cmd.Source -notlike '*WindowsApps*') { $cands += $cmd.Source }
+    $cands = New-Object System.Collections.Generic.List[string]
+    # every Python the py launcher knows about
+    $pyl = Get-Command py -ErrorAction SilentlyContinue
+    if ($pyl) {
+        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        $lines = & $pyl.Source -0p 2>&1
+        $ErrorActionPreference = $old
+        foreach ($l in $lines) { if ("$l" -match '([A-Za-z]:\\[^\r\n]*python\.exe)') { $cands.Add($Matches[1].Trim()) } }
     }
-    $cands += Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe" -ErrorAction SilentlyContinue | ForEach-Object FullName
-    $cands += Get-ChildItem "$env:ProgramFiles\Python3*\python.exe" -ErrorAction SilentlyContinue | ForEach-Object FullName
-    foreach ($p in $cands) {
-        try {
-            $args_ = if ((Split-Path $p -Leaf) -eq 'py.exe') { @('-3', '-c') } else { @('-c') }
-            $v = & $p @args_ 'import sys; print(sys.version_info[0]*100+sys.version_info[1])' 2>$null
-            if ([int]$v -ge 310 -and [int]$v -le 313) {
-                if ((Split-Path $p -Leaf) -eq 'py.exe') {
-                    return (& $p -3 -c 'import sys; print(sys.executable)')
-                }
-                return $p
-            }
-        } catch {}
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -notlike '*WindowsApps*') { $cands.Add($cmd.Source) }
+    foreach ($pat in @("$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe", "$env:ProgramFiles\Python3*\python.exe",
+                       "${env:ProgramFiles(x86)}\Python3*\python.exe", "C:\Python3*\python.exe")) {
+        Get-ChildItem $pat -ErrorAction SilentlyContinue | ForEach-Object { $cands.Add($_.FullName) }
+    }
+    foreach ($p in ($cands | Select-Object -Unique)) {
+        if (-not (Test-Path $p)) { continue }
+        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        $v = & $p -c 'import sys; print(sys.version_info[0]*100+sys.version_info[1])' 2>$null
+        $ErrorActionPreference = $old
+        $n = 0; [int]::TryParse("$v".Trim(), [ref]$n) | Out-Null
+        Write-Host "    found $p (version code $n)" -ForegroundColor DarkGray
+        if ($n -ge 310 -and $n -le 314) { return $p }
     }
     return $null
 }
 
+Say 'Looking for Python...'
 $py = Find-Python
 if (-not $py) {
     Say 'Installing Python 3.12 (just for you, no admin needed)...'
+    $why = @()
     $winget = Get-Command winget -ErrorAction SilentlyContinue
     if ($winget) {
-        & winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements | Out-Null
+        Say '  trying winget...'
+        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        & winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Host
+        $why += "winget exit code $LASTEXITCODE"
+        $ErrorActionPreference = $old
         $py = Find-Python
-    }
+    } else { $why += 'winget not available' }
     if (-not $py) {
+        Say '  downloading the installer from python.org...'
         $inst = Join-Path $env:TEMP 'python-3.12-installer.exe'
-        Invoke-WebRequest 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe' -OutFile $inst -UseBasicParsing
-        Start-Process $inst -ArgumentList '/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_launcher=1', 'Include_tcltk=1', 'Include_test=0' -Wait
+        try {
+            Invoke-WebRequest 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe' -OutFile $inst -UseBasicParsing
+            Say '  running the Python installer (1-3 minutes)...'
+            $proc = Start-Process $inst -ArgumentList '/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_launcher=1', 'Include_tcltk=1', 'Include_test=0' -Wait -PassThru
+            $why += "python.org installer exit code $($proc.ExitCode)"
+        } catch { $why += "python.org download/installer failed: $($_.Exception.Message)" }
         Remove-Item $inst -ErrorAction SilentlyContinue
         $py = Find-Python
     }
-    if (-not $py) { Fail 'Python could not be installed automatically. Install it from python.org, then run this again.' }
+    if (-not $py) {
+        Write-Host ''
+        foreach ($w in $why) { Write-Host "    $w" -ForegroundColor Yellow }
+        Fail 'Python could not be installed automatically (details above). Install Python 3.12 from python.org (tick "Add python.exe to PATH"), then run this again.'
+    }
 }
 Say "Python: $py"
 
