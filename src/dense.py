@@ -127,9 +127,20 @@ def _stereo_pair(rec: Reconstruction, ia: int, ib: int, max_side: int, step: int
         return None
     zlo, zhi = np.percentile(z, 2) / 1.35, np.percentile(z, 98) * 1.35
     dmin, dmax = f * B / zhi, f * B / zlo
+    W = size[0]
+    # Strongly converging pairs (close orbits) can need a disparity range
+    # wider than the photo itself after rectification: SGBM can't do that
+    # (OpenCV computes a nonsense buffer size and fails) — skip such a pair.
+    if not (np.isfinite(dmin) and np.isfinite(dmax)) or dmin > 0.8 * W or dmax < -0.8 * W:
+        return None
     min_disp = int(math.floor(dmin)) - 2
     num = int(math.ceil((dmax - min_disp + 2) / 16.0)) * 16
     num = max(16, min(num, 16 * 40))
+    min_disp = max(min_disp, -W // 2)
+    while num > 16 and min_disp + num > 0.9 * W:
+        num -= 16
+    if min_disp + num > 0.9 * W:
+        return None
     bs = 5
     sgbm = cv2.StereoSGBM_create(minDisparity=min_disp, numDisparities=num, blockSize=bs,
                                  P1=8 * 3 * bs * bs, P2=32 * 3 * bs * bs, disp12MaxDiff=1,
@@ -252,10 +263,16 @@ def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, st
     if not pairs:
         raise ValueError("No photo pairs with enough overlap and parallax for a dense cloud.")
     clouds: List[Tuple[int, np.ndarray, np.ndarray]] = []
+    skipped = 0
     for n, (a, b) in enumerate(pairs):
-        ref, out = a, _stereo_pair(rec, a, b, max_side, step)
-        if isinstance(out, str) and out == "swap":
-            ref, out = b, _stereo_pair(rec, b, a, max_side, step)
+        try:
+            ref, out = a, _stereo_pair(rec, a, b, max_side, step)
+            if isinstance(out, str) and out == "swap":
+                ref, out = b, _stereo_pair(rec, b, a, max_side, step)
+        except (cv2.error, MemoryError, ValueError):
+            out = None                                 # one awkward pair must not stop the cloud
+        if out is None:
+            skipped += 1
         if out is not None and not isinstance(out, str) and len(out[0]):
             clouds.append((ref, out[0], out[1]))
         pr(0.5 * (n + 1) / len(pairs), f"Dense matching {n + 1}/{len(pairs)} pairs")
