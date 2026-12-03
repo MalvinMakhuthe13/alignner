@@ -23,6 +23,7 @@ from src.sfm import IncrementalSfM, camera_center, export_colmap
 from src import scene_tools as T
 from src.dense import densify, write_ply, brush_cloud, DenseCloud
 from src.video import smart_frames
+from src.splat_clean import read_splat_ply, write_splat_ply, clean_splats
 
 st.set_page_config(page_title="Alignner", page_icon="📷", layout="wide", initial_sidebar_state="expanded")
 
@@ -177,7 +178,7 @@ def set_rec(rec, out_dir):
 
 
 # ─────────────────────────────────────────── tabs
-t_in, t_align, t_inspect, t_scene, t_export = st.tabs(["① Inputs", "② Align", "③ Inspect", "④ Scene", "⑤ Export"])
+t_in, t_align, t_inspect, t_scene, t_export, t_clean = st.tabs(["① Inputs", "② Align", "③ Inspect", "④ Scene", "⑤ Export", "⑥ Clean splats"])
 
 with t_in:
     st.markdown('<div class="an-step">Add the photos (or a video) of one subject or site. 60–80 % overlap between neighbouring shots works best.</div>', unsafe_allow_html=True)
@@ -443,3 +444,32 @@ with t_export:
 
 st.markdown("---")
 st.caption("Alignner · incremental SfM + bundle adjustment · RootSIFT · MAGSAC · Schur-complement LM · COLMAP export")
+
+
+with t_clean:
+    st.markdown('<div class="an-step">After Brush has trained, drop its splat .ply here. Spikes and needles are trimmed, '
+                'blown-up halos shrunk, invisible haze and floaters removed — every other property (colour, '
+                'spherical harmonics, rotation) is kept exactly.</div>', unsafe_allow_html=True)
+    up = st.file_uploader("Trained splat (.ply)", type=["ply"], key="splat_in")
+    c1, c2 = st.columns(2)
+    strength = c1.slider("Clean strength", 0, 100, 70,
+                         help="Higher = stricter: shorter allowed needles, smaller allowed halos, more haze removed.")
+    floaters = c2.toggle("Remove floaters", True, help="Splats hanging in the air away from the object.")
+    if up is not None and st.button("Clean splats", type="primary"):
+        with st.spinner("Cleaning…"):
+            tmpd = Path(tempfile.mkdtemp(prefix="alignner_clean_"))
+            src_p, dst_p = tmpd / "in.ply", tmpd / f"{Path(up.name).stem}_clean.ply"
+            src_p.write_bytes(up.getvalue())
+            try:
+                data, head = read_splat_ply(str(src_p))
+                out, rep_ = clean_splats(data, strength=strength, remove_floaters=floaters)
+                write_splat_ply(str(dst_p), out, head)
+                ss["clean_out"] = (dst_p.name, dst_p.read_bytes(), rep_.as_text())
+            except ValueError as e:
+                st.error(str(e))
+            finally:
+                shutil.rmtree(tmpd, ignore_errors=True)
+    if ss.get("clean_out"):
+        name, data_, text = ss["clean_out"]
+        st.success(text)
+        st.download_button("⬇️ Clean splat (.ply)", data_, name, type="primary")
