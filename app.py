@@ -69,6 +69,9 @@ with st.sidebar:
                                      help="Above this, neighbours + visual retrieval are matched (much faster).")
         window = st.slider("Sequential neighbours", 4, 30, 12)
         p["detector"] = st.selectbox("Features", ["sift", "orb"], index=0)
+        wide = st.radio("Wide-angle matching", ["Auto", "On", "Off"], horizontal=True,
+                        help="For photos taken far apart (few photos round an object). Auto: on for 16 photos or "
+                             "fewer, and as a retry when photos weren't placed. Slower matching.")
     st.header("Video")
     max_frames = st.slider("Frames to keep per video", 12, 300, 80,
                            help="Picked by how far the view moved, sharpest first — pauses and blurry frames are skipped. "
@@ -250,7 +253,8 @@ with t_align:
                 bar.progress(min(1.0, float(f))); msg.caption(m)
             sfm = IncrementalSfM(detector=p["detector"], max_features=p["max_features"], ratio=p["ratio"],
                                  min_inliers=p["min_inliers"], exhaustive_limit=exhaustive_limit,
-                                 sequential_window=window, focal_px=focal or None, progress=prog)
+                                 sequential_window=window, focal_px=focal or None, progress=prog,
+                                 affine={"Auto": "auto", "On": True, "Off": False}[wide])
             try:
                 rec = sfm.run(paths)
                 out_dir = str(Path(ss["workdir"]) / "colmap")
@@ -394,6 +398,10 @@ with t_export:
         if dense is None and not start.startswith("Sparse"):
             st.caption("Tip: build the dense cloud in ④ Scene first — the Brush-ready cloud uses it to fill the surface.")
         add_dense = dense is not None and start.startswith("Everything")
+        even_colour = st.toggle("Even out exposure & colour between photos", True,
+                                help="Phones change exposure and white balance between shots (constantly in video). "
+                                     "Brush turns that into haze and floaters. Each photo gets a gentle colour "
+                                     "correction so the same surface has the same colour everywhere.")
         if st.button("Prepare export", type="primary"):
             if out_dir.exists():
                 shutil.rmtree(out_dir)
@@ -407,7 +415,17 @@ with t_export:
                         st.error(str(e))
                 elif add_dense:
                     extra = (dense.points, dense.colors)
-                info = export_colmap(rec, str(out_dir), extra_points=extra)
+                corr, cinfo = (None, None)
+                if even_colour:
+                    from src.color import estimate_color_correction, recolor_points
+                    corr, cinfo = estimate_color_correction(rec)
+                    if not cinfo.get("applied") or cinfo.get("gain_spread_p90", 0) < 0.02:
+                        corr = None                      # photos already match: copy them untouched
+                    else:
+                        recolor_points(rec, corr)
+                info = export_colmap(rec, str(out_dir), extra_points=extra, color_correction=corr)
+                if corr:
+                    info["colour"] = cinfo
                 if binfo:
                     write_ply(str(out_dir / "brush_points.ply"), DenseCloud(points=extra[0], colors=extra[1], support=np.zeros(len(extra[0]), np.int32), pairs_used=0))
                     ss["export_brush"] = (out_dir / "brush_points.ply").read_bytes()
@@ -431,7 +449,9 @@ with t_export:
             b = info.get("brush")
             st.success(f"{info['images']} cameras · {info['points']:,} sparse points"
                        + (f" + {b['points']:,} Brush-ready points (even spacing, {b['gaps_filled']:,} gaps filled)" if b else (f" + {info['dense_points']:,} dense" if info.get('dense_points') else ""))
-                       + (" · images undistorted for training" if info["undistorted"] else ""))
+                       + (" · images undistorted for training" if info["undistorted"] else "")
+                       + (f" · exposure evened (colour mismatch {info['colour']['colour_error_before']:.0f} → "
+                          f"{info['colour']['colour_error_after']:.0f})" if info.get("colour") else ""))
             c = st.columns(4)
             if ss.get("export_brush"):
                 c[3].download_button("⬇️ Brush-ready cloud (.ply)", ss["export_brush"], "brush_points.ply")
