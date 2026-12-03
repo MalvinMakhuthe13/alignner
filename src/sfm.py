@@ -314,59 +314,70 @@ class IncrementalSfM:
         return [kps[i] for i in idx], desc[idx]
 
     # -- 1+2 features & cameras ---------------------------------------------
+    def _features_one(self, path):
+        """Read one photo and find its features (runs in a worker thread).
+        Returns a dict, or a string saying why the photo was skipped."""
+        det = self._detector()                       # one detector per call: thread-safe
+        img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        if img is None:
+            return f"skipped unreadable image {Path(path).name}"
+        mask = None
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        elif img.shape[2] == 4:
+            # transparent background (turntable frames, cut-outs): only
+            # use features on the object, a few px inside its outline
+            mask = img[:, :, 3]
+            img = np.ascontiguousarray(img[:, :, :3])
+        if img.dtype != np.uint8:
+            img = cv2.convertScaleAbs(img, alpha=255.0 / max(1, int(img.max())))
+        h, w = img.shape[:2]
+        s = min(1.0, self.feature_max_side / max(h, w))
+        small = cv2.resize(img, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else img
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        fmask = None
+        if mask is not None:
+            fm = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST) if s < 1 else mask
+            fmask = cv2.erode((fm > 127).astype(np.uint8) * 255, np.ones((9, 9), np.uint8))
+        kps, desc = det.detectAndCompute(gray, fmask)
+        if self.affine and self.detector_name != "orb":
+            kps, desc = self._affine_features(det, gray, fmask, list(kps or []), desc)
+        if desc is not None and len(kps):
+            kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0])
+        if desc is None or len(kps) < 50:
+            return f"skipped {Path(path).name}: only {0 if kps is None else len(kps)} features"
+        if self.detector_name != "orb":
+            # RootSIFT: noticeably better matching for the same cost
+            desc = desc / (np.abs(desc).sum(axis=1, keepdims=True) + 1e-7)
+            desc = np.sqrt(desc).astype(np.float32)
+        pts = np.array([kp.pt for kp in kps], dtype=np.float64) / s
+        ix = np.clip(pts[:, 0].round().astype(int), 0, w - 1)
+        iy = np.clip(pts[:, 1].round().astype(int), 0, h - 1)
+        colors = img[iy, ix][:, ::-1].copy()  # BGR → RGB
+        known = self.focal_override or exif_focal_px(path, w, h)
+        return dict(w=w, h=h, pts=pts, desc=desc, colors=colors, known=known)
+
     def extract(self, paths: List[str]) -> Tuple[Dict[int, Camera], List[View]]:
-        det = self._detector()
+        import os
+        from concurrent.futures import ThreadPoolExecutor
         cameras: Dict[Tuple, Camera] = {}
         views: List[View] = []
-        for n, path in enumerate(paths):
-            img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-            if img is None:
-                self._note(f"skipped unreadable image {Path(path).name}")
-                continue
-            mask = None
-            if img.ndim == 2:
-                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-            elif img.shape[2] == 4:
-                # transparent background (turntable frames, cut-outs): only
-                # use features on the object, a few px inside its outline
-                mask = img[:, :, 3]
-                img = np.ascontiguousarray(img[:, :, :3])
-            if img.dtype != np.uint8:
-                img = cv2.convertScaleAbs(img, alpha=255.0 / max(1, int(img.max())))
-            h, w = img.shape[:2]
-            s = min(1.0, self.feature_max_side / max(h, w))
-            small = cv2.resize(img, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else img
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            fmask = None
-            if mask is not None:
-                fm = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST) if s < 1 else mask
-                fmask = cv2.erode((fm > 127).astype(np.uint8) * 255, np.ones((9, 9), np.uint8))
-            kps, desc = det.detectAndCompute(gray, fmask)
-            if self.affine and self.detector_name != "orb":
-                kps, desc = self._affine_features(det, gray, fmask, list(kps or []), desc)
-            if desc is not None and len(kps):
-                kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0])
-            if desc is None or len(kps) < 50:
-                self._note(f"skipped {Path(path).name}: only {0 if kps is None else len(kps)} features")
-                continue
-            if self.detector_name != "orb":
-                # RootSIFT: noticeably better matching for the same cost
-                desc = desc / (np.abs(desc).sum(axis=1, keepdims=True) + 1e-7)
-                desc = np.sqrt(desc).astype(np.float32)
-            pts = np.array([kp.pt for kp in kps], dtype=np.float64) / s
-            ix = np.clip(pts[:, 0].round().astype(int), 0, w - 1)
-            iy = np.clip(pts[:, 1].round().astype(int), 0, h - 1)
-            colors = img[iy, ix][:, ::-1].copy()  # BGR → RGB
-
-            known = self.focal_override or exif_focal_px(path, w, h)
-            f = known or 1.2 * max(w, h)
-            key = (w, h, round(f, 1))
-            if key not in cameras:
-                cameras[key] = Camera(id=len(cameras) + 1, width=w, height=h, f=float(f), cx=w / 2.0, cy=h / 2.0,
-                                      f_prior=float(known) if known else None)
-            views.append(View(id=len(views), path=str(path), camera_id=cameras[key].id,
-                              keypoints=pts, descriptors=desc, colors=colors))
-            self._p(0.15 * (n + 1) / len(paths), f"Features {n + 1}/{len(paths)}: {len(pts)} in {Path(path).name}")
+        # photos in parallel (OpenCV releases the GIL); results and progress in order, on this thread
+        workers = max(1, min(6, (os.cpu_count() or 2)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for n, (path, r) in enumerate(zip(paths, ex.map(self._features_one, paths))):
+                if isinstance(r, str):
+                    self._note(r)
+                    continue
+                w, h, known = r["w"], r["h"], r["known"]
+                f = known or 1.2 * max(w, h)
+                key = (w, h, round(f, 1))
+                if key not in cameras:
+                    cameras[key] = Camera(id=len(cameras) + 1, width=w, height=h, f=float(f), cx=w / 2.0, cy=h / 2.0,
+                                          f_prior=float(known) if known else None)
+                views.append(View(id=len(views), path=str(path), camera_id=cameras[key].id,
+                                  keypoints=r["pts"], descriptors=r["desc"], colors=r["colors"]))
+                self._p(0.15 * (n + 1) / len(paths), f"Features {n + 1}/{len(paths)}: {len(r['pts'])} in {Path(path).name}")
         cams = {c.id: c for c in cameras.values()}
         for c in cams.values():
             self._note(f"camera {c.id}: {c.width}×{c.height}, focal {c.f:.0f}px")
@@ -764,7 +775,7 @@ class IncrementalSfM:
     def bundle_adjust(self, cams, views, tracks, *, view_ids: Optional[List[int]] = None,
                       fix_first: Optional[List[int]] = None, fix_scale_view: Optional[int] = None,
                       refine_intrinsics: bool = True, max_nfev: int = 60,
-                      max_points: Optional[int] = None) -> float:
+                      max_points: Optional[int] = None, tol: float = 1e-3) -> float:
         reg = [v for v in views if v.registered]
         if view_ids is not None:
             free_views = [views[i] for i in view_ids if views[i].registered]
@@ -977,7 +988,7 @@ class IncrementalSfM:
                 res, Jc, Jp = evaluate(poses, intr, X, True)
                 w, _ = robust(res)
                 sr, sj, _ = scale_term(poses, intr)
-                if rel < 1e-6:
+                if rel < tol:
                     break
             else:
                 lam *= 5
@@ -1108,9 +1119,9 @@ class IncrementalSfM:
                 self.triangulate(cams, views, tracks)
                 since_global = 0
             self._p(0.5 + 0.45 * nreg / n_total, f"Registered {nreg}/{n_total} images")
-        # final refinement
+        # final refinement: converged tightly (intermediate ones stop at 0.1 % gain)
         for _ in range(2):
-            self.bundle_adjust(cams, views, tracks, max_nfev=80)
+            self.bundle_adjust(cams, views, tracks, max_nfev=80, tol=1e-5)
             self.filter_points(cams, views, tracks)
             self.triangulate(cams, views, tracks)
         self.filter_points(cams, views, tracks)
