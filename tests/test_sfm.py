@@ -183,3 +183,20 @@ def test_six_photos_far_apart_all_align():
         assert st["registered"] == 6
         assert err.max() < 0.01
         assert abs(f - 1100) < 15
+
+
+def test_progress_is_reported_on_the_calling_thread():
+    # Streamlit (the app) can only be updated from its own thread: matching
+    # runs in worker threads, its progress must not.
+    import threading
+    main = threading.get_ident()
+    other = []
+
+    def prog(f, m):
+        if threading.get_ident() != main:
+            other.append(m)
+
+    with tempfile.TemporaryDirectory() as td:
+        paths, _, _ = make_scene(td, n=14)
+        IncrementalSfM(max_features=2000, focal_px=1100.0, affine=False, progress=prog).run(paths)
+    assert not other, other[:3]
