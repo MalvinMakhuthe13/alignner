@@ -85,6 +85,10 @@ with st.sidebar:
 
 ss = st.session_state
 
+# Newer Streamlit replaced use_container_width with width="stretch".
+_ver = tuple(int(x) for x in st.__version__.split(".")[:2] if x.isdigit())
+FULL = {"width": "stretch"} if _ver >= (1, 50) else {"use_container_width": True}
+
 
 # ─────────────────────────────────────────── helpers
 def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=None):
@@ -293,14 +297,15 @@ with t_inspect:
         max_pts = c[3].select_slider("Max points shown", [10000, 30000, 60000, 120000], 60000)
         dense = ss.get("dense")
         use_dense = dense is not None and st.toggle("Show dense cloud", True)
-        st.plotly_chart(scene_figure(rec, show_cams, show_pts, max_pts, pt_size, dense if use_dense else None), use_container_width=True)
+        st.plotly_chart(scene_figure(rec, show_cams, show_pts, max_pts, pt_size, dense if use_dense else None),
+                        key="inspect_scene_chart", **FULL)
         st.caption("Camera dots are coloured by their error: green = sharp fit, red = poor fit or worth re-shooting.")
         st.subheader("Quality analysis")
         rows = [{"Image": x.name, "Placed": "✓" if x.registered else "✗", "Features": x.features,
                  "3D points seen": x.observations, "Error (px)": None if x.mean_error_px is None else round(x.mean_error_px, 3),
                  "Coverage": f"{x.coverage * 100:.0f}%"} for x in T.image_quality(rec)]
         rows.sort(key=lambda r: (r["Placed"] == "✓", -(r["Error (px)"] or 99)))
-        st.dataframe(rows, use_container_width=True, hide_index=True, height=320)
+        st.dataframe(rows, hide_index=True, height=320, **FULL)
         st.caption("Coverage = how much of the frame has matched points. Low coverage or high error images are the first to re-shoot or leave out.")
 
 with t_scene:
@@ -378,7 +383,7 @@ with t_scene:
         if st.button("↺ Reset scene edits"):
             ss["rec"] = copy.deepcopy(ss["rec_aligned"]); ss["scene_log"] = []; ss.pop("export_zip", None); ss.pop("dense", None)
             st.rerun()
-        st.plotly_chart(scene_figure(rec, True, True, 40000, 1.6, ss.get("dense")), use_container_width=True)
+        st.plotly_chart(scene_figure(rec, True, True, 40000, 1.6, ss.get("dense")), key="scene_tab_chart", **FULL)
 
 with t_export:
     rec = ss.get("rec")
