@@ -33,3 +33,4 @@ alignner_intelligent_selection_git_ready/
 *.zip
 *.bak
 .venv/
+.alignner_version

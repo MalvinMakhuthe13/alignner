@@ -1,0 +1,123 @@
+# Alignner — one-command setup for Windows.
+#
+#   Press Win+R, paste this line, press Enter:
+#   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/MalvinMakhuthe13/alignner/main/desktop/get.ps1 | iex"
+#
+# It installs Python if it's missing (just for you, no admin), downloads
+# Alignner into %LOCALAPPDATA%\Alignner, installs what it needs and puts an
+# "Alignner" icon on the desktop and in the Start menu. After that, just
+# double-click the icon: it updates itself from GitHub every time it opens.
+# Running this again repairs / reinstalls; your settings and logs are kept.
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'          # much faster downloads
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$Repo = 'MalvinMakhuthe13/alignner'
+$Dest = Join-Path $env:LOCALAPPDATA 'Alignner'
+
+function Say($t) { Write-Host "  $t" -ForegroundColor Cyan }
+function Fail($t) { Write-Host "  $t" -ForegroundColor Red; Read-Host '  Press Enter to close'; exit 1 }
+
+Write-Host ''
+Write-Host '  Alignner setup' -ForegroundColor White
+Write-Host '  ==============' -ForegroundColor White
+
+# ---- 1. Python 3.10+ ---------------------------------------------------------
+function Find-Python {
+    $cands = @()
+    foreach ($c in @('py', 'python')) {
+        $cmd = Get-Command $c -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source -notlike '*WindowsApps*') { $cands += $cmd.Source }
+    }
+    $cands += Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe" -ErrorAction SilentlyContinue | ForEach-Object FullName
+    $cands += Get-ChildItem "$env:ProgramFiles\Python3*\python.exe" -ErrorAction SilentlyContinue | ForEach-Object FullName
+    foreach ($p in $cands) {
+        try {
+            $args_ = if ((Split-Path $p -Leaf) -eq 'py.exe') { @('-3', '-c') } else { @('-c') }
+            $v = & $p @args_ 'import sys; print(sys.version_info[0]*100+sys.version_info[1])' 2>$null
+            if ([int]$v -ge 310 -and [int]$v -le 313) {
+                if ((Split-Path $p -Leaf) -eq 'py.exe') {
+                    return (& $p -3 -c 'import sys; print(sys.executable)')
+                }
+                return $p
+            }
+        } catch {}
+    }
+    return $null
+}
+
+$py = Find-Python
+if (-not $py) {
+    Say 'Installing Python 3.12 (just for you, no admin needed)...'
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if ($winget) {
+        & winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements | Out-Null
+        $py = Find-Python
+    }
+    if (-not $py) {
+        $inst = Join-Path $env:TEMP 'python-3.12-installer.exe'
+        Invoke-WebRequest 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe' -OutFile $inst -UseBasicParsing
+        Start-Process $inst -ArgumentList '/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_launcher=1', 'Include_tcltk=1', 'Include_test=0' -Wait
+        Remove-Item $inst -ErrorAction SilentlyContinue
+        $py = Find-Python
+    }
+    if (-not $py) { Fail 'Python could not be installed automatically. Install it from python.org, then run this again.' }
+}
+Say "Python: $py"
+
+# ---- 2. Alignner itself --------------------------------------------------------
+$git = Get-Command git -ErrorAction SilentlyContinue
+if ((Test-Path (Join-Path $Dest '.git')) -and $git) {
+    Say 'Updating Alignner (git)...'
+    & git -C $Dest pull --ff-only --quiet
+} elseif ($git -and -not (Test-Path $Dest)) {
+    Say 'Downloading Alignner (git)...'
+    & git clone --depth 1 "https://github.com/$Repo.git" $Dest --quiet
+} else {
+    Say 'Downloading Alignner...'
+    $tmp = Join-Path $env:TEMP ('alignner_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    $zip = Join-Path $tmp 'main.zip'
+    Invoke-WebRequest "https://codeload.github.com/$Repo/zip/refs/heads/main" -OutFile $zip -UseBasicParsing
+    Expand-Archive $zip -DestinationPath $tmp -Force
+    $top = Get-ChildItem $tmp -Directory | Select-Object -First 1
+    New-Item -ItemType Directory -Path $Dest -Force | Out-Null
+    # robocopy merges into an existing install and never touches .venv
+    & robocopy $top.FullName $Dest /E /XD .venv .git /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { Fail 'Could not copy the Alignner files.' }
+    $global:LASTEXITCODE = 0
+    try {
+        $sha = Invoke-RestMethod "https://api.github.com/repos/$Repo/commits/main" -Headers @{ Accept = 'application/vnd.github.sha'; 'User-Agent' = 'alignner-setup' }
+        Set-Content -Path (Join-Path $Dest '.alignner_version') -Value $sha -NoNewline
+    } catch {}
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+if (-not (Test-Path (Join-Path $Dest 'app.py'))) { Fail "Download failed - check your internet connection." }
+
+# ---- 3. Private Python environment + requirements ----------------------------
+$venvPy = Join-Path $Dest '.venv\Scripts\python.exe'
+if (-not (Test-Path $venvPy)) {
+    Say "Creating Alignner's Python environment..."
+    & $py -m venv (Join-Path $Dest '.venv')
+}
+Say 'Installing what Alignner needs (a few minutes the first time)...'
+& $venvPy -m pip install --disable-pip-version-check -q --upgrade pip
+& $venvPy -m pip install --disable-pip-version-check -q -r (Join-Path $Dest 'requirements.txt')
+if ($LASTEXITCODE -ne 0) { Fail 'Install failed - check your internet connection and run this again.' }
+# a native app window (falls back to an Edge/Chrome app window if this fails)
+& $venvPy -m pip install --disable-pip-version-check -q pywebview 2>$null | Out-Null
+
+# requirements are installed: tell the launcher so it doesn't redo it on first start
+$home_ = Join-Path $env:USERPROFILE '.alignner'
+New-Item -ItemType Directory -Path $home_ -Force | Out-Null
+$hash = (Get-FileHash (Join-Path $Dest 'requirements.txt') -Algorithm SHA256).Hash.ToLower()
+Set-Content -Path (Join-Path $home_ 'requirements.sha256') -Value $hash -NoNewline
+
+# ---- 4. Icons -------------------------------------------------------------------
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Dest 'desktop\make_shortcuts.ps1') -Root $Dest
+
+Write-Host ''
+Write-Host '  Done! Double-click "Alignner" on your desktop (or Start menu) any time.' -ForegroundColor Green
+Write-Host '  It updates itself from GitHub every time it opens.' -ForegroundColor Green
+Write-Host ''
+Start-Process (Join-Path $Dest '.venv\Scripts\pythonw.exe') -ArgumentList ('"' + (Join-Path $Dest 'desktop\alignner_desktop.py') + '"') -WorkingDirectory $Dest

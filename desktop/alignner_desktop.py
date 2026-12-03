@@ -6,8 +6,9 @@ background and opens it in its own window (no terminal, no "localhost").
 Closing the window stops it.
 
 On each start it also:
-  * pulls the latest version from GitHub (if this folder is a git clone and
-    you're online; skipped quietly otherwise),
+  * gets the latest version from GitHub when you're online — with git if this
+    folder is a clone, otherwise by downloading the new files (no git
+    needed); skipped quietly when offline,
   * installs new requirements if requirements.txt changed.
 
 Runs with the Python in the project's .venv (made by install_windows.bat).
@@ -136,9 +137,81 @@ def healthy(url: str, path: str = "/_stcore/health", timeout: float = 1.5) -> bo
         return False
 
 
+REPO = "MalvinMakhuthe13/alignner"
+BRANCH = "main"
+VERSION_FILE = ROOT / ".alignner_version"
+KEEP = {".venv", ".git", ".alignner_version"}
+
+
+def latest_sha(timeout: float = 6.0) -> str | None:
+    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/commits/{BRANCH}",
+                                 headers={"Accept": "application/vnd.github.sha", "User-Agent": "alignner-desktop"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            sha = r.read().decode().strip()
+        return sha if len(sha) == 40 else None
+    except Exception as e:
+        log(f"update check skipped: {e}")
+        return None
+
+
+def apply_zip_update(zip_path: Path, root: Path = ROOT) -> int:
+    """Copy the files of a GitHub branch zip (one top folder) over `root`.
+    Never touches .venv / .git; files that only exist locally are left alone."""
+    import zipfile
+    n = 0
+    with zipfile.ZipFile(zip_path) as z:
+        names = [i for i in z.infolist() if not i.is_dir()]
+        if not names:
+            return 0
+        top = names[0].filename.split("/", 1)[0] + "/"
+        for info in names:
+            if not info.filename.startswith(top):
+                continue
+            rel = info.filename[len(top):]
+            parts = Path(rel).parts
+            if not rel or parts[0] in KEEP or ".." in parts:
+                continue
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(dst.name + ".new")
+            with z.open(info) as src, open(tmp, "wb") as out:
+                shutil.copyfileobj(src, out)
+            os.replace(tmp, dst)
+            n += 1
+    return n
+
+
+def update_by_download(splash: Splash) -> None:
+    sha = latest_sha()
+    if not sha:
+        return
+    have = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else ""
+    if sha == have:
+        return
+    splash.say("Downloading the latest Alignner…")
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="alignner_update_")) / "main.zip"
+    try:
+        req = urllib.request.Request(f"https://codeload.github.com/{REPO}/zip/refs/heads/{BRANCH}",
+                                     headers={"User-Agent": "alignner-desktop"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
+        n = apply_zip_update(tmp)
+        VERSION_FILE.write_text(sha)
+        log(f"updated to {sha[:7]} ({n} files)")
+    except Exception as e:
+        log(f"download update failed: {e}")
+    finally:
+        shutil.rmtree(tmp.parent, ignore_errors=True)
+
+
 def update_from_github(splash: Splash) -> None:
-    """Fast-forward to the latest version; never touches local changes."""
-    if os.environ.get("ALIGNNER_NO_UPDATE") or not (ROOT / ".git").exists() or not shutil.which("git"):
+    """Get the latest version; never touches local changes in a git clone."""
+    if os.environ.get("ALIGNNER_NO_UPDATE"):
+        return
+    if not (ROOT / ".git").exists() or not shutil.which("git"):
+        update_by_download(splash)
         return
     splash.say("Checking for updates…")
     code, out = run(["git", "status", "--porcelain", "--untracked-files=no"], 10)
