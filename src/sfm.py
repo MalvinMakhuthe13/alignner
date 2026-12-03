@@ -213,6 +213,7 @@ class IncrementalSfM:
         exhaustive_limit: int = 60,
         sequential_window: int = 12,
         focal_px: Optional[float] = None,
+        affine="auto",
         progress: Optional[Callable[[float, str], None]] = None,
     ):
         self.detector_name = detector.lower()
@@ -225,6 +226,8 @@ class IncrementalSfM:
         self.exhaustive_limit = exhaustive_limit
         self.sequential_window = sequential_window
         self.focal_override = focal_px
+        self.affine_mode = affine            # True / False / "auto"
+        self.affine = affine is True
         self._progress = progress
         self.log: List[str] = []
         self.ba_x_scale = "jac"
@@ -246,18 +249,56 @@ class IncrementalSfM:
         # detect generously (incl. low-contrast detail), then spread evenly below
         return cv2.SIFT_create(nfeatures=self.max_features * 3, contrastThreshold=0.03)
 
+    _TILTS = ((math.sqrt(2.0), (0.0, 51.0, 102.0, 153.0)), (2.0, (0.0, 36.0, 72.0, 108.0, 144.0)))
+
+    def _affine_features(self, det, gray, fmask, kps, desc):
+        """ASIFT-style: also detect on the photo seen at a slant (squashed along
+        rotated axes), and map those keypoints back. Matches survive much
+        bigger changes of viewing angle (45°+ between photos)."""
+        h, w = gray.shape
+        all_k, all_d = list(kps), [desc] if desc is not None else []
+        for tilt, rots in self._TILTS:
+            for phi in rots:
+                A = cv2.getRotationMatrix2D((w / 2, h / 2), phi, 1.0)
+                c, s_ = abs(A[0, 0]), abs(A[0, 1])
+                W, H = int(h * s_ + w * c), int(h * c + w * s_)
+                A[0, 2] += W / 2 - w / 2; A[1, 2] += H / 2 - h / 2
+                img = cv2.warpAffine(gray, A, (W, H), flags=cv2.INTER_LINEAR, borderValue=0)
+                msk = cv2.warpAffine(fmask if fmask is not None else np.full_like(gray, 255), A, (W, H),
+                                     flags=cv2.INTER_NEAREST, borderValue=0)
+                img = cv2.GaussianBlur(img, (0, 0), sigmaX=0.8 * math.sqrt(tilt * tilt - 1), sigmaY=0.01)
+                Wt = max(8, int(round(W / tilt)))
+                img = cv2.resize(img, (Wt, H), interpolation=cv2.INTER_AREA)
+                msk = cv2.erode(cv2.resize(msk, (Wt, H), interpolation=cv2.INTER_NEAREST), np.ones((5, 5), np.uint8))
+                k2, d2 = det.detectAndCompute(img, msk)
+                if d2 is None or not len(k2):
+                    continue
+                pts = np.array([kp.pt for kp in k2], np.float64)
+                pts[:, 0] *= W / Wt
+                Ainv = cv2.invertAffineTransform(A)
+                back = pts @ Ainv[:, :2].T + Ainv[:, 2]
+                ok = (back[:, 0] >= 0) & (back[:, 0] < w) & (back[:, 1] >= 0) & (back[:, 1] < h)
+                for kp, (x, y), o in zip(k2, back, ok):
+                    if o:
+                        all_k.append(cv2.KeyPoint(float(x), float(y), kp.size, kp.angle, kp.response, kp.octave))
+                all_d.append(d2[ok])
+        if not all_d:
+            return kps, desc
+        return all_k, np.vstack(all_d)
+
     def _spread(self, kps, desc, w: int, h: int):
         """Keep `max_features`, spread evenly over the photo: each cell of a grid
         gets an equal share (half the budget) of its strongest features, the rest go to the
         strongest overall. Plain "strongest N" clusters on busy texture and
         leaves plain areas empty — uneven, gappy sparse clouds."""
         n = len(kps)
-        if n <= self.max_features:
+        budget = self.max_features * (2 if self.affine else 1)
+        if n <= budget:
             return kps, desc
         gx, gy = 16, max(4, round(16 * h / max(1, w)))
         resp = np.array([k.response for k in kps]); pts = np.array([k.pt for k in kps])
         cell = (np.minimum(gy - 1, (pts[:, 1] * gy / h).astype(int)) * gx + np.minimum(gx - 1, (pts[:, 0] * gx / w).astype(int)))
-        quota = max(1, int(self.max_features * 0.5) // (gx * gy))
+        quota = max(1, int(budget * 0.5) // (gx * gy))
         order = np.lexsort((-resp, cell))                  # by cell, strongest first
         rank = np.empty(n, int); start = 0
         sc = cell[order]
@@ -266,7 +307,7 @@ class IncrementalSfM:
             rank[order[i]] = i - start
         keep = rank < quota
         rest = np.where(~keep)[0]
-        extra = self.max_features - int(keep.sum())
+        extra = budget - int(keep.sum())
         if extra > 0 and len(rest):
             keep[rest[np.argsort(-resp[rest])[:extra]]] = True
         idx = np.where(keep)[0]
@@ -301,6 +342,8 @@ class IncrementalSfM:
                 fm = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST) if s < 1 else mask
                 fmask = cv2.erode((fm > 127).astype(np.uint8) * 255, np.ones((9, 9), np.uint8))
             kps, desc = det.detectAndCompute(gray, fmask)
+            if self.affine and self.detector_name != "orb":
+                kps, desc = self._affine_features(det, gray, fmask, list(kps or []), desc)
             if desc is not None and len(kps):
                 kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0])
             if desc is None or len(kps) < 50:
@@ -327,6 +370,8 @@ class IncrementalSfM:
         cams = {c.id: c for c in cameras.values()}
         for c in cams.values():
             self._note(f"camera {c.id}: {c.width}×{c.height}, focal {c.f:.0f}px")
+        if self.affine:
+            self._note("wide-angle features on (photos far apart): slower matching, many more matches")
         return cams, views
 
     # -- 3 matching ----------------------------------------------------------
@@ -395,9 +440,14 @@ class IncrementalSfM:
                 out.append((i, int(j)))
         return out
 
-    def _flann_matches(self, idx_j, d_i, idx_i, d_j) -> np.ndarray:
+    def _flann_matches(self, idx_j, d_i, idx_i, d_j, pts_i=None, pts_j=None) -> np.ndarray:
         """Ratio test with a prebuilt FLANN index per photo (built once, reused
-        for every pair), then the mutual-nearest check on the survivors."""
+        for every pair), then the mutual-nearest check on the survivors.
+        With keypoint positions (affine features: one spot is described several
+        times), the runner-up must be at a *different* spot, and the mutual
+        check accepts any description of the same spot."""
+        if pts_i is not None:
+            return self._flann_matches_spatial(idx_j, d_i, idx_i, d_j, pts_i, pts_j)
         nn, dd = idx_j.knnSearch(d_i, 2, params=dict(checks=48))
         ok = dd[:, 0] < (self.ratio ** 2) * dd[:, 1]                 # squared L2 distances
         q = np.flatnonzero(ok).astype(np.int64)
@@ -407,6 +457,29 @@ class IncrementalSfM:
         back, _ = idx_i.knnSearch(np.ascontiguousarray(d_j[t]), 1, params=dict(checks=48))
         keep = back[:, 0].astype(np.int64) == q
         return np.stack([q[keep], t[keep]], axis=1)
+
+    def _flann_matches_spatial(self, idx_j, d_i, idx_i, d_j, pts_i, pts_j, k: int = 6, near: float = 4.0) -> np.ndarray:
+        nn, dd = idx_j.knnSearch(d_i, k, params=dict(checks=64))
+        nn = nn.astype(np.int64)
+        best = nn[:, 0]
+        far = np.linalg.norm(pts_j[nn] - pts_j[best][:, None, :], axis=2) > near        # (n,k)
+        far[:, 0] = False
+        has = far.any(1)
+        second = np.where(has, dd[np.arange(len(dd)), np.argmax(far, axis=1)], np.inf)
+        ok = dd[:, 0] < (self.ratio ** 2) * second
+        q = np.flatnonzero(ok)
+        if not len(q):
+            return np.zeros((0, 2), dtype=np.int64)
+        t = best[q]
+        back, _ = idx_i.knnSearch(np.ascontiguousarray(d_j[t]), 1, params=dict(checks=64))
+        keep = np.linalg.norm(pts_i[back[:, 0].astype(np.int64)] - pts_i[q], axis=1) <= near
+        m = np.stack([q[keep], t[keep]], axis=1)
+        # one match per spot pair
+        if len(m):
+            key = np.round(np.c_[pts_i[m[:, 0]], pts_j[m[:, 1]]] / 2.0).astype(np.int64)
+            _, first = np.unique(key, axis=0, return_index=True)
+            m = m[np.sort(first)]
+        return m
 
     def _verify_pair(self, cameras, views, i, j, m) -> Optional[TwoViewGeometry]:
         vi, vj = views[i], views[j]
@@ -454,7 +527,11 @@ class IncrementalSfM:
 
             def work(pair):
                 i, j = pair
-                g = self._verify_pair(cameras, views, i, j, self._flann_matches(index[j], desc[i], index[i], desc[j]))
+                if self.affine:
+                    mm = self._flann_matches(index[j], desc[i], index[i], desc[j], views[i].keypoints, views[j].keypoints)
+                else:
+                    mm = self._flann_matches(index[j], desc[i], index[i], desc[j])
+                g = self._verify_pair(cameras, views, i, j, mm)
                 done[0] += 1
                 if done[0] % 8 == 0:
                     self._p(0.15 + 0.35 * done[0] / len(cand), f"Matching {done[0]}/{len(cand)} pairs")
@@ -967,6 +1044,40 @@ class IncrementalSfM:
 
     # -- run -------------------------------------------------------------------
     def run(self, paths: List[str]) -> Reconstruction:
+        """Align the photos. With affine="auto", small sets (≤ 10 photos, usually
+        far apart) use wide-angle (affine-simulated) features from the start;
+        larger sets retry with them only if more than 5 % of photos weren't placed."""
+        if self.affine_mode != "auto" or self.detector_name == "orb":
+            return self._run(paths)
+        if len(paths) <= 10:
+            self.affine = True
+            return self._run(paths)
+        self.affine = False
+        first, err = None, None
+        try:
+            first = self._run(paths)
+            if len(first.registered_views) >= 0.95 * len(first.views) or len(paths) > 120:
+                return first
+        except ValueError as e:
+            err = e
+        if len(paths) > 120:
+            raise err
+        self.affine = True
+        note = (f"only {len(first.registered_views)}/{len(first.views)} photos placed" if first else "no start pair")
+        try:
+            second = self._run(paths)
+        except ValueError:
+            if first is None:
+                raise
+            return first
+        finally:
+            self.affine = False
+        second.log.insert(0, f"{note} — retried with wide-angle features")
+        if first is None or len(second.registered_views) > len(first.registered_views):
+            return second
+        return first
+
+    def _run(self, paths: List[str]) -> Reconstruction:
         self.log = []
         self._gauge = None
         cams, views = self.extract(paths)
@@ -1042,7 +1153,7 @@ def _qvec(rvec) -> np.ndarray:
 
 
 def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: float = 0.005,
-                  copy_images: bool = True, extra_points=None) -> dict:
+                  copy_images: bool = True, extra_points=None, color_correction=None) -> dict:
     """
     Write a COLMAP model Brush / gsplat / Nerfstudio can train on:
 
@@ -1059,6 +1170,9 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
 
     extra_points: optional (points Nx3, colors Nx3 uint8), e.g. a dense
     cloud, appended to points3D without tracks so trainers start from it.
+
+    color_correction: optional {view id: (2,3) RGB [gain; offset]} from
+    src.color.estimate_color_correction — evens out exposure between photos.
     """
     out = Path(out_dir)
     img_dir = out / "images"
@@ -1089,10 +1203,17 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
         for v in reg:
             cam = rec.cameras[v.camera_id]
             dst = img_dir / names[v.id]
-            if undistort[v.camera_id]:
+            gb = (color_correction or {}).get(v.id)
+            if undistort[v.camera_id] or gb is not None:
                 img = cv2.imread(v.path, cv2.IMREAD_UNCHANGED)          # keeps a transparent background
-                K = cam.K()
-                img = cv2.undistort(img, K, np.array([cam.k, cam.k2, 0, 0], dtype=np.float64), None, K)
+                if img.ndim == 2:
+                    img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+                if undistort[v.camera_id]:
+                    K = cam.K()
+                    img = cv2.undistort(img, K, np.array([cam.k, cam.k2, 0, 0], dtype=np.float64), None, K)
+                if gb is not None:
+                    from .color import apply_correction
+                    img = apply_correction(img, gb)
                 cv2.imwrite(str(dst), img, [cv2.IMWRITE_JPEG_QUALITY, 97])
             else:
                 shutil.copy2(v.path, dst)

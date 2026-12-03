@@ -59,7 +59,8 @@ def test_orbit_recovers_cameras_and_points():
     assert len(img[4]) > 100 and all(p[2] > 0 for p in img[4]), "images carry 2D↔3D links"
     # independent check: re-project every exported 2D↔3D link with the exported cameras
     errs = exported_reprojection(back)
-    assert errs.mean() < 0.5 and errs.max() <= 4.0 + 1e-6, (errs.mean(), errs.max())
+    # filtered at 4 px in the distorted photo; undistorting shifts errors by ~0.001 px
+    assert errs.mean() < 0.5 and errs.max() <= 4.0 * 1.01, (errs.mean(), errs.max())
     for pid, (_, _, _, tr) in back["points"].items():
         for iid, idx in tr:
             assert back["images"][iid][4][idx][2] == pid
@@ -169,3 +170,16 @@ if __name__ == "__main__":
     test_orbit_recovers_cameras_and_points()
     test_lens_distortion_is_estimated_and_undistorted()
     print("sfm: all tests passed")
+
+
+def test_six_photos_far_apart_all_align():
+    # 60° between neighbouring photos: plain SIFT placed only 2 of 6;
+    # wide-angle (affine-simulated) features place all of them.
+    with tempfile.TemporaryDirectory() as td:
+        paths, gt, _ = make_scene(td, n=6)
+        st, err = _check_alignment(paths, gt)
+        f = _LAST["cam"].f
+        print("six photos", st, f"pose err max {err.max():.4f}, focal {f:.0f}")
+        assert st["registered"] == 6
+        assert err.max() < 0.01
+        assert abs(f - 1100) < 15
