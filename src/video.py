@@ -1,0 +1,199 @@
+"""
+Video → the best frames for alignment and splatting (CPU, no AI).
+
+Two kinds of footage are handled:
+
+* **Walk-around / drone / handheld video** – the camera moves. Frames are
+  picked by *how far the view has moved*, not by a fixed frame step: the
+  motion of tracked features is accumulated and the clip is cut into equal
+  steps of motion; in each step the sharpest frame wins. Pauses produce no
+  duplicates, fast sweeps still get enough frames, blurry frames are skipped.
+
+* **Turntable video** – the camera stands still and the object spins. The
+  static background would tell the aligner "nothing moved", so it is detected
+  (most tracked features don't move while others do) and masked out: a
+  temporal-median background is built, every frame gets a foreground mask,
+  and frames are written as PNGs with the background transparent. The
+  aligner only uses features inside the mask, dense stereo sees black there,
+  and Brush trains on the object alone.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, List, Optional
+
+import cv2
+import numpy as np
+
+
+@dataclass
+class VideoFrames:
+    paths: List[str]
+    turntable: bool
+    frames_in_video: int
+    fps: float
+    picked: List[int]                       # source frame numbers
+    skipped_blurry: int = 0
+    info: dict = field(default_factory=dict)
+
+
+def _sharpness(gray: np.ndarray) -> float:
+    return float(cv2.Laplacian(gray, cv2.CV_32F).var())
+
+
+def _analyse(path: str, max_frames: int, side: int, progress):
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise ValueError(f"Could not open video {Path(path).name}")
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    stride = max(1, math.ceil(total / max_frames)) if total else 1
+    grays, colors, idx, sharp = [], [], [], []
+    i = 0
+    while True:
+        ok = cap.grab()
+        if not ok:
+            break
+        if i % stride == 0:
+            ok, fr = cap.retrieve()
+            if not ok:
+                break
+            h, w = fr.shape[:2]
+            s = min(1.0, side / max(h, w))
+            sm = cv2.resize(fr, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else fr
+            g = cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY)
+            grays.append(g); colors.append(sm); idx.append(i); sharp.append(_sharpness(g))
+            if progress and total:
+                progress(0.4 * i / total, f"Reading video {i}/{total}")
+        i += 1
+    cap.release()
+    if len(grays) < 3:
+        raise ValueError(f"{Path(path).name}: too few readable frames")
+    return grays, colors, idx, np.array(sharp), max(total, i), fps
+
+
+def _motion(grays: List[np.ndarray]):
+    """Per step: median displacement of all tracked features, of the moving
+    ones, and the share of features that didn't move."""
+    n = len(grays)
+    allm, movm, static = np.zeros(n), np.zeros(n), np.zeros(n)
+    h, w = grays[0].shape
+    for k in range(1, n):
+        p0 = cv2.goodFeaturesToTrack(grays[k - 1], 600, 0.01, max(4, w // 80))
+        if p0 is None or len(p0) < 10:
+            continue
+        p1, st, _ = cv2.calcOpticalFlowPyrLK(grays[k - 1], grays[k], p0, None, winSize=(21, 21), maxLevel=3)
+        ok = st.ravel() == 1
+        if ok.sum() < 10:
+            continue
+        d = np.linalg.norm((p1 - p0).reshape(-1, 2)[ok], axis=1)
+        allm[k] = np.median(d)
+        still = d < 0.35
+        static[k] = still.mean()
+        movm[k] = np.median(d[~still]) if (~still).sum() >= 8 else 0.0
+    return allm, movm, static
+
+
+def _is_turntable(allm, movm, static) -> bool:
+    moving = movm > 0.8                                   # steps where something moves
+    if moving.sum() < max(3, 0.25 * len(movm)):
+        return False
+    # camera still (much of the picture static) while part of it moves
+    return float(np.median(static[moving])) > 0.3
+
+
+def _foreground_masks(colors: List[np.ndarray], thresh: float = 28.0) -> List[np.ndarray]:
+    k = max(1, len(colors) // 60)
+    stack = np.stack(colors[::k]).astype(np.int16)
+    bg = np.median(stack, axis=0).astype(np.int16)
+    masks = []
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    for c in colors:
+        diff = np.abs(c.astype(np.int16) - bg).max(axis=2).astype(np.uint8)
+        m = (cv2.GaussianBlur(diff, (5, 5), 0) > thresh).astype(np.uint8)
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, ker)
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, ker, iterations=3)
+        # keep the big blobs (the object), fill its holes
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(m)
+        if n > 1:
+            areas = stats[1:, cv2.CC_STAT_AREA]
+            keep = 1 + np.nonzero(areas >= 0.15 * areas.max())[0]
+            m = np.isin(lab, keep).astype(np.uint8)
+        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        filled = np.zeros_like(m)
+        cv2.drawContours(filled, cnts, -1, 1, -1)
+        masks.append(cv2.dilate(filled, ker))
+    return masks
+
+
+def _pick(motion: np.ndarray, sharp: np.ndarray, target: int, min_rel_sharp: float):
+    cum = np.cumsum(motion)
+    total = float(cum[-1])
+    if total <= 0:
+        return [int(np.argmax(sharp))], 0
+    bins = np.minimum((cum / total * target).astype(int), target - 1)
+    floor = min_rel_sharp * float(np.median(sharp))
+    picked, skipped = [], 0
+    for b in range(target):
+        cand = np.nonzero(bins == b)[0]
+        if not len(cand):
+            continue
+        # among the nearly-sharpest frames of this step, the one nearest its
+        # centre (keeps the spacing even instead of clumping at step edges)
+        ok = cand[sharp[cand] >= 0.8 * sharp[cand].max()]
+        centre = (b + 0.5) / target * total
+        best = ok[np.argmin(np.abs(cum[ok] - centre))]
+        if sharp[best] < floor:
+            skipped += 1
+            continue
+        picked.append(int(best))
+    return picked, skipped
+
+
+def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str = "auto",
+                 analysis_frames: int = 1200, analysis_side: int = 480, min_rel_sharp: float = 0.35,
+                 progress: Optional[Callable[[float, str], None]] = None) -> VideoFrames:
+    """Pick about `target` sharp frames, evenly spread by camera/object motion.
+    mode: "auto" | "orbit" (camera moves) | "turntable" (object spins)."""
+    pr = progress or (lambda f, m: None)
+    grays, colors, idx, sharp, total, fps = _analyse(video_path, analysis_frames, analysis_side, pr)
+    pr(0.45, "Measuring motion")
+    allm, movm, static = _motion(grays)
+    tt = _is_turntable(allm, movm, static) if mode == "auto" else (mode == "turntable")
+    masks = _foreground_masks(colors) if tt else None
+    motion = movm if tt else allm
+    picked, skipped = _pick(motion, sharp, target, min_rel_sharp)
+    want = {idx[k]: k for k in picked}
+    out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
+    stem = Path(video_path).stem
+    cap = cv2.VideoCapture(video_path)
+    paths, i = [], 0
+    last = max(want) if want else -1
+    while i <= last:
+        ok = cap.grab()
+        if not ok:
+            break
+        if i in want:
+            ok, fr = cap.retrieve()
+            if ok:
+                k = want[i]
+                if tt:
+                    h, w = fr.shape[:2]
+                    m = cv2.resize(masks[k] * 255, (w, h), interpolation=cv2.INTER_LINEAR)
+                    m = cv2.GaussianBlur(m, (5, 5), 0)
+                    fr = fr.copy(); fr[m < 128] = 0
+                    p = out / f"{stem}_{len(paths):04d}.png"
+                    cv2.imwrite(str(p), np.dstack([fr, m]))
+                else:
+                    p = out / f"{stem}_{len(paths):04d}.jpg"
+                    cv2.imwrite(str(p), fr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                paths.append(str(p))
+                pr(0.5 + 0.5 * len(paths) / max(1, len(want)), f"Saving frame {len(paths)}/{len(want)}")
+        i += 1
+    cap.release()
+    info = {"mode": "turntable" if tt else "orbit",
+            "static_share": float(np.median(static[movm > 0.8])) if (movm > 0.8).any() else 0.0}
+    return VideoFrames(paths=paths, turntable=tt, frames_in_video=total, fps=fps,
+                       picked=sorted(want), skipped_blurry=skipped, info=info)

@@ -1,0 +1,57 @@
+"""Video input: smart frame picking and turntable (fixed camera) handling."""
+import sys, tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.sfm import IncrementalSfM, camera_center  # noqa: E402
+from src.video import smart_frames  # noqa: E402
+from tests.synthetic_scene import make_video  # noqa: E402
+from tests.test_sfm import umeyama  # noqa: E402
+
+
+def _blurred(n=150):
+    rng = np.random.default_rng(5)                      # same draw as make_video
+    return set(rng.choice(np.arange(10, n - 10), 6, replace=False).tolist())
+
+
+def test_orbit_video_picks_sharp_even_frames():
+    with tempfile.TemporaryDirectory() as td:
+        vp, gt, _ = make_video(td + "/orbit.mp4", "orbit")
+        vf = smart_frames(vp, td + "/f", target=30)
+        print("orbit", vf.info, vf.picked)
+        assert not vf.turntable
+        assert 26 <= len(vf.paths) <= 30
+        assert not (set(vf.picked) & _blurred()), "motion-blurred frames are skipped"
+        pause = range(150 // 3 + 1, 150 // 3 + 25)          # camera standing still
+        assert sum(p in pause for p in vf.picked) <= 1, "no duplicate frames while the camera stands still"
+        # even spacing in viewing angle
+        ang = np.unwrap(np.arctan2(gt[vf.picked, 1], gt[vf.picked, 0]))
+        gaps = np.diff(ang)
+        assert gaps.max() < 2.2 * np.median(gaps), gaps
+
+
+def test_turntable_video_is_masked_and_aligns_from_12_frames():
+    with tempfile.TemporaryDirectory() as td:
+        vp, gt, _ = make_video(td + "/tt.mp4", "turntable")
+        vf = smart_frames(vp, td + "/f", target=12)
+        print("turntable", vf.info, vf.picked)
+        assert vf.turntable
+        img = cv2.imread(vf.paths[0], cv2.IMREAD_UNCHANGED)
+        assert img.shape[2] == 4, "background is transparent"
+        a = img[:, :, 3]
+        assert a[:20, :20].max() == 0 and a[-20:, -20:].max() == 0      # corners are background
+        assert a[a.shape[0] // 2, a.shape[1] // 2] == 255               # object in the middle
+        # no focal in video frames: the focal search must find it from 12 views
+        rec = IncrementalSfM(max_features=4000).run(vf.paths)
+        reg = rec.registered_views
+        assert len(reg) == len(vf.paths)
+        est = np.array([camera_center(v) for v in reg]); g = gt[[vf.picked[v.id] for v in reg]]
+        s, R, t = umeyama(est, g)
+        err = np.linalg.norm((s * est @ R.T + t) - g, axis=1)
+        f = list(rec.cameras.values())[0].f
+        print("turntable align", rec.stats(), f"pose err max {err.max():.4f}, focal {f:.0f} (true 850)")
+        assert err.max() < 0.03                             # orbit radius 4.2
+        assert abs(f - 850) < 20
