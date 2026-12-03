@@ -36,9 +36,14 @@ def test_dense_cloud_hugs_the_surfaces():
         print(f"dense: {len(cloud):,} points from {cloud.pairs_used} pairs in {dt:.1f}s (sparse {sparse_n:,}); "
               f"surface error median {np.median(d):.4f}, p90 {np.percentile(d, 90):.4f} (scene ~6 units)")
         assert len(cloud) > 10 * sparse_n, "dense cloud is far denser than the sparse one"
-        assert np.median(d) < 0.02 and np.percentile(d, 90) < 0.08
+        # multi-view fusion + photometric refinement: was median 0.0077 / p90 0.019
+        assert np.median(d) < 0.003 and np.percentile(d, 90) < 0.008
         on_box = np.mean((np.abs(X[:, 0]) < 0.85) & (np.abs(X[:, 1]) < 0.85) & (X[:, 2] > 0.05))
         assert on_box > 0.03, "the box (the object) is well represented"
+        tree_box = np.c_[np.random.default_rng(0).uniform(-.8, .8, (2000, 2)), np.full(2000, 1.2)]
+        from scipy.spatial import cKDTree
+        dd, _ = cKDTree(X).query(tree_box, k=1)
+        assert np.mean(dd < 0.02) > 0.95, "the box top is fully covered"
         write_ply(td + "/dense.ply", cloud)
         assert Path(td + "/dense.ply").stat().st_size > len(cloud) * 15
 

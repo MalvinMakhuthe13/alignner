@@ -342,14 +342,17 @@ with t_scene:
                     n += T.crop_to_region(rec, lo - pad, hi + pad)
                 log.append(f"Removed {n:,} weak/stray points ({len(rec.points):,} left)")
         st.markdown("**Dense cloud — see the real object**")
-        st.caption("Stereo-matches neighbouring photos and fuses the depth into a dense, clean, coloured cloud "
-                   "that already looks like the object (like RealityScan / OpenMVS). Brush can start training from it.")
+        st.caption("Stereo-matches neighbouring photos, keeps only surfaces several photos agree on, then "
+                   "fine-tunes every point until it looks the same in all photos — a dense, accurate, coloured "
+                   "cloud (like RealityScan / OpenMVS). Brush can start training from it.")
         dq = st.radio("Detail", ["Preview", "Normal", "High"], index=1, horizontal=True)
+        precise = st.toggle("Precise surfaces (photo-consistency refinement)", True,
+                            help="About 5× more accurate surfaces; takes a few times longer.")
         if st.button("Build dense cloud", type="primary"):
             side, step = {"Preview": (700, 3), "Normal": (1000, 2), "High": (1600, 1)}[dq]
             bar = st.progress(0.0)
             try:
-                ss["dense"] = densify(rec, max_side=side, step=step, progress=lambda f, m: bar.progress(min(1.0, f), m))
+                ss["dense"] = densify(rec, max_side=side, step=step, refine=precise, progress=lambda f, m: bar.progress(min(1.0, f), m))
                 ss["dense_log_len"] = len(log)
                 log.append(f"Dense cloud: {len(ss['dense']):,} points from {ss['dense'].pairs_used} photo pairs")
             except ValueError as e:

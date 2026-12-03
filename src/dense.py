@@ -157,66 +157,143 @@ def _stereo_pair(rec: Reconstruction, ia: int, ib: int, max_side: int, step: int
     return Xw.astype(np.float32), C.astype(np.uint8)
 
 
+# ───────────────────────────────────────────── multi-view depth fusion
+@dataclass
+class _DepthMap:
+    view: int
+    K: np.ndarray            # intrinsics at map resolution
+    D: np.ndarray            # distortion
+    R: np.ndarray
+    t: np.ndarray
+    depth: np.ndarray        # (h, w) float32, inf = empty
+    xyz: np.ndarray          # (h, w, 3) float32 world point behind each pixel
+
+
+def _project(X: np.ndarray, R: np.ndarray, t: np.ndarray, K: np.ndarray, D: np.ndarray):
+    Xc = X @ R.T + t
+    z = Xc[:, 2]
+    zs = np.where(z > 1e-9, z, 1e-9)
+    x, y = Xc[:, 0] / zs, Xc[:, 1] / zs
+    r2 = x * x + y * y
+    d = 1 + D[0] * r2 + D[1] * r2 * r2
+    u = K[0, 0] * x * d + K[0, 2]
+    v = K[1, 1] * y * d + K[1, 2]
+    return u, v, z
+
+
+def _depth_map(rec: Reconstruction, vid: int, P: np.ndarray, map_side: int) -> _DepthMap:
+    v = rec.views[vid]; c = rec.cameras[v.camera_id]
+    s = min(1.0, map_side / max(c.width, c.height))
+    w, h = int(round(c.width * s)), int(round(c.height * s))
+    K = np.array([[c.f * s, 0, c.cx * s], [0, c.f * s, c.cy * s], [0, 0, 1]])
+    D = np.array([c.k, c.k2])
+    R, t = _pose(v)
+    u, vv, z = _project(P.astype(np.float64), R, t, K, D)
+    ui = np.round(np.clip(np.nan_to_num(u, nan=-1.0), -1, w)).astype(np.int64)
+    vi = np.round(np.clip(np.nan_to_num(vv, nan=-1.0), -1, h)).astype(np.int64)
+    ok = (z > 1e-6) & (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+    cell = vi[ok] * w + ui[ok]
+    zo, Po = z[ok], P[ok]
+    order = np.lexsort((zo, cell))                 # nearest point per pixel
+    cs = cell[order]
+    first = np.r_[True, cs[1:] != cs[:-1]]
+    depth = np.full(h * w, np.inf, np.float32); xyz = np.zeros((h * w, 3), np.float32)
+    depth[cs[first]] = zo[order][first]; xyz[cs[first]] = Po[order][first]
+    return _DepthMap(vid, K, D, R, t, depth.reshape(h, w), xyz.reshape(h, w, 3))
+
+
+def fuse_depth_maps(rec: Reconstruction, clouds: List[Tuple[int, np.ndarray, np.ndarray]], *,
+                    rel_tol: float = 0.01, min_views: int = 2, map_side: int = 500
+                    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Geometric multi-view check + averaging (COLMAP-style fusion).
+
+    Every stereo pair gives a depth map for its reference photo. A point is
+    kept only when the depth maps of at least `min_views` *other* pairs see
+    the same surface at the same depth (within rel_tol); its position becomes
+    the average of all agreeing measurements. Independent errors average out,
+    one-off mismatches (no agreement) are dropped."""
+    maps = [_depth_map(rec, vid, P, map_side) for vid, P, _ in clouds]
+    out_P, out_C, out_n = [], [], []
+    for i, (vid, P, C) in enumerate(clouds):
+        X = P.astype(np.float64)
+        acc = X.copy(); n = np.ones(len(X), np.int32)
+        for j, m in enumerate(maps):
+            if j == i:
+                continue
+            u, v, z = _project(X, m.R, m.t, m.K, m.D)
+            h, w = m.depth.shape
+            ui = np.round(np.clip(np.nan_to_num(u, nan=-1.0), -1, w)).astype(np.int64)
+            vi = np.round(np.clip(np.nan_to_num(v, nan=-1.0), -1, h)).astype(np.int64)
+            ok = (z > 1e-6) & (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+            idx = np.nonzero(ok)[0]
+            zj = m.depth[vi[idx], ui[idx]]
+            agree = np.abs(zj - z[idx]) < rel_tol * z[idx]
+            idx = idx[agree]
+            acc[idx] += m.xyz[vi[idx], ui[idx]]
+            n[idx] += 1
+        keep = n >= 1 + min_views
+        out_P.append((acc[keep] / n[keep, None]).astype(np.float32)); out_C.append(C[keep]); out_n.append(n[keep])
+    return np.concatenate(out_P), np.concatenate(out_C), np.concatenate(out_n)
+
+
 def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, step: int = 2,
-            voxel: Optional[float] = None, min_support: int = 2,
+            voxel: Optional[float] = None, min_views: int = 2, refine: bool = True,
             progress: Optional[Callable[[float, str], None]] = None) -> DenseCloud:
+    """Stereo depth for every photo → multi-view fusion → photometric refinement.
+
+    1. Each photo is stereo-matched (SGBM) against its best partners.
+    2. Depth maps are fused: a point survives only if ≥ `min_views` other
+       pairs measured the same surface, and is averaged with them.
+    3. Points are thinned to one per small voxel, stragglers removed.
+    4. Every point slides along its normal to where a tilted patch looks the
+       same in all photos that see it (removes stereo's slant/edge bias)."""
+    pr = progress or (lambda f, m: None)
     pairs = choose_pairs(rec, per_image=per_image)
     if not pairs:
         raise ValueError("No photo pairs with enough overlap and parallax for a dense cloud.")
-    chunks, colors, pair_ids = [], [], []
-    used = 0
+    clouds: List[Tuple[int, np.ndarray, np.ndarray]] = []
     for n, (a, b) in enumerate(pairs):
-        out = _stereo_pair(rec, a, b, max_side, step)
+        ref, out = a, _stereo_pair(rec, a, b, max_side, step)
         if isinstance(out, str) and out == "swap":
-            out = _stereo_pair(rec, b, a, max_side, step)
-        if out is None or isinstance(out, str):
-            continue
-        P, C = out
-        if len(P):
-            chunks.append(P); colors.append(C); pair_ids.append(np.full(len(P), used, np.int32))
-            used += 1
-        if progress:
-            progress((n + 1) / len(pairs), f"Dense matching {n + 1}/{len(pairs)} pairs")
-    if not chunks:
+            ref, out = b, _stereo_pair(rec, b, a, max_side, step)
+        if out is not None and not isinstance(out, str) and len(out[0]):
+            clouds.append((ref, out[0], out[1]))
+        pr(0.5 * (n + 1) / len(pairs), f"Dense matching {n + 1}/{len(pairs)} pairs")
+    if not clouds:
         raise ValueError("Dense matching found no reliable surfaces (try more texture / overlap).")
-    P = np.concatenate(chunks); C = np.concatenate(colors).astype(np.float32); pid = np.concatenate(pair_ids)
+    used = len(clouds)
+    pr(0.55, "Fusing depth maps across photos")
+    if used >= 1 + min_views:
+        P, C, sup = fuse_depth_maps(rec, clouds, min_views=min_views)
+    else:                                            # too few pairs to cross-check
+        P = np.concatenate([c[1] for c in clouds]); C = np.concatenate([c[2] for c in clouds])
+        sup = np.ones(len(P), np.int32)
+    if not len(P):
+        raise ValueError("No surface was confirmed by several photos (try more overlap).")
 
-    # voxel fusion with multi-pair consistency
+    # thin to one point per voxel (inside the sparse model's extent)
     sparse = np.array([t.xyz for t in rec.points])
     lo, hi = np.percentile(sparse, 2, axis=0), np.percentile(sparse, 98, axis=0)
     ext = float(np.max(hi - lo)) or 1.0
     vox = voxel or ext / 500.0
     pad = (hi - lo) * 0.3
     inside = np.all((P > lo - pad) & (P < hi + pad), axis=1)
-    P, C, pid = P[inside], C[inside], pid[inside]
-    keys = np.floor((P - (lo - pad)) / vox).astype(np.int64)
-    dims = np.max(keys, axis=0) + 1
-    flat = (keys[:, 0] * dims[1] + keys[:, 1]) * dims[2] + keys[:, 2]
-    uniq, inv, counts = np.unique(flat, return_inverse=True, return_counts=True)
-    # Consistency is checked on a coarser grid (4 voxels): a surface must be
-    # seen by at least two different photo pairs there. Requiring two pairs in
-    # the *same tiny voxel* threw most real surface away (big gaps).
-    ck = keys // 3
-    cdims = np.max(ck, axis=0) + 1
-    cflat = (ck[:, 0] * cdims[1] + ck[:, 1]) * cdims[2] + ck[:, 2]
-    cu, cinv = np.unique(cflat, return_inverse=True)
-    cpk = np.unique(np.stack([cinv, pid], 1), axis=0)
-    csupport = np.bincount(cpk[:, 0], minlength=len(cu))
-    # fine voxel → its coarse cell's support
-    first = np.zeros(len(uniq), np.int64); first[inv] = np.arange(len(inv))
-    support = csupport[cinv[first]]
-    sumP = np.zeros((len(uniq), 3)); sumC = np.zeros((len(uniq), 3))
-    np.add.at(sumP, inv, P); np.add.at(sumC, inv, C)
-    need = min_support if used >= 3 else 1
-    keep = support >= need
-    pts = (sumP[keep] / counts[keep, None]).astype(np.float32)
-    cols = np.clip(sumC[keep] / counts[keep, None], 0, 255).astype(np.uint8)
-    sup = support[keep].astype(np.int32)
-    # drop stragglers: points much farther from their neighbours than a surface
-    # point is (edge noise, mismatches); keeps the clean, object-shaped cloud
+    P, C, sup = P[inside].astype(np.float64), C[inside].astype(np.float64), sup[inside]
+    keys = _voxel_keys(P, lo - pad, vox)
+    uniq, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    sp = np.zeros((len(uniq), 3)); sc = np.zeros((len(uniq), 3))
+    np.add.at(sp, inv, P); np.add.at(sc, inv, C)
+    ssup = np.zeros(len(uniq), np.int64); np.maximum.at(ssup, inv, sup)
+    pts = (sp / counts[:, None]).astype(np.float32)
+    cols = np.clip(sc / counts[:, None], 0, 255).astype(np.uint8)
+    sup = ssup.astype(np.int32)
     if len(pts) > 50:
         good = remove_outliers(pts, k=10, std=2.0)
         pts, cols, sup = pts[good], cols[good], sup[good]
+    if refine and len(pts) > 50:
+        pts, keep, _ = refine_points(rec, pts, progress=lambda f, m: pr(0.6 + 0.4 * f, m))
+        pts, cols, sup = pts[keep], cols[keep], sup[keep]
+    pr(1.0, f"Dense cloud: {len(pts):,} points")
     return DenseCloud(points=pts, colors=cols, support=sup, pairs_used=used)
 
 
@@ -318,9 +395,10 @@ def brush_cloud(rec: Reconstruction, dense: Optional[DenseCloud] = None, target:
     S = np.array([t.xyz for t in sp], np.float32) if sp else np.zeros((0, 3), np.float32)
     SC = np.array([t.color for t in sp], np.uint8) if sp else np.zeros((0, 3), np.uint8)
     info = {"sparse_used": 0, "dense_used": 0}
+    verified = 0                                   # leading points already cross-checked by the dense step
     if dense is not None and len(dense):
         P, C = dense.points, dense.colors
-        info["dense_used"] = len(P)
+        info["dense_used"] = len(P); verified = len(P)
         if len(S):
             # sparse points only where the dense surface has nothing nearby
             from scipy.spatial import cKDTree
@@ -333,7 +411,11 @@ def brush_cloud(rec: Reconstruction, dense: Optional[DenseCloud] = None, target:
         info["sparse_used"] = len(S)
     if len(P) < 10:
         raise ValueError("Not enough points for a Brush cloud — align first.")
+    # Dense points were already confirmed by several photos and a photo-
+    # consistency test; outlier removal there only ate thin, sparsely sampled
+    # surfaces (box sides). It still screens the sparse fill-ins.
     good = remove_outliers(P, k=10, std=2.2)
+    good[:verified] = True
     P, C = P[good], C[good]
     P, C, vox = even_cloud(P, C, target)
     added = 0
@@ -350,3 +432,125 @@ def brush_cloud(rec: Reconstruction, dense: Optional[DenseCloud] = None, target:
             P, C, vox = even_cloud(P, C, target)
     info.update(points=len(P), voxel=vox, gaps_filled=added)
     return P, C, info
+
+
+# ───────────────────────────────────────────── photometric refinement
+def estimate_normals(P: np.ndarray, k: int = 16) -> np.ndarray:
+    from scipy.spatial import cKDTree
+    _, nb = cKDTree(P).query(P, k=k, workers=-1)
+    Q = P[nb].astype(np.float64)
+    Q -= Q.mean(1, keepdims=True)
+    cov = np.einsum("nki,nkj->nij", Q, Q)
+    _, vec = np.linalg.eigh(cov)
+    return vec[:, :, 0]                               # smallest eigenvector
+
+
+def refine_points(rec: Reconstruction, P: np.ndarray, *, patch: int = 5, hyps: int = 11, search_px: float = 4.0,
+                  max_views: int = 5, min_ncc: float = 0.4, chunk: int = 20000, map_side: int = 600,
+                  progress: Optional[Callable[[float, str], None]] = None
+                  ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Slide every point along its surface normal to where a small tilted
+    patch looks the same in all the photos that see it (multi-view NCC,
+    PatchMatch-style plane test). Removes the bias block-matching stereo has
+    on slanted surfaces and object edges. Returns (points, keep mask, score)."""
+    P = P.astype(np.float64)
+    N = estimate_normals(P)
+    views = rec.registered_views
+    vids = [v.id for v in views]
+    cam = {}
+    for v in views:
+        c = rec.cameras[v.camera_id]; R, t = _pose(v)
+        K = np.array([[c.f, 0, c.cx], [0, c.f, c.cy], [0, 0, 1.0]])
+        cam[v.id] = (R, t, K, np.array([c.k, c.k2]), -R.T @ t)
+    # visibility from a z-buffer of the cloud itself in every photo
+    vis = np.zeros((len(P), len(vids)), bool)
+    cosv = np.full((len(P), len(vids)), -1.0)
+    for j, vid in enumerate(vids):
+        dm = _depth_map(rec, vid, P.astype(np.float32), map_side)
+        u, v, z = _project(P, dm.R, dm.t, dm.K, dm.D)
+        h, w = dm.depth.shape
+        ui = np.clip(np.round(np.nan_to_num(u, nan=-1)), -1, w).astype(np.int64)
+        vi = np.clip(np.round(np.nan_to_num(v, nan=-1)), -1, h).astype(np.int64)
+        ok = (z > 1e-6) & (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+        idx = np.nonzero(ok)[0]
+        ok2 = np.abs(dm.depth[vi[idx], ui[idx]] - z[idx]) < 0.01 * z[idx]
+        idx = idx[ok2]
+        ray = cam[vid][4][None, :] - P[idx]
+        ray /= np.linalg.norm(ray, axis=1, keepdims=True)
+        cs = np.einsum("ni,ni->n", ray, N[idx])
+        vis[idx, j] = True; cosv[idx, j] = np.abs(cs)
+    cosv[~vis] = -1.0
+    cosv[cosv < 0.26] = -1.0                       # >75° grazing views don't help
+    order = np.argsort(-cosv, axis=1)[:, :max_views]
+    nviews = np.minimum((cosv > 0).sum(1), max_views)
+    # orient normals toward the reference (most frontal) view
+    ref_c = np.array([cam[vids[j]][4] for j in range(len(vids))])[order[:, 0]]
+    flip = np.einsum("ni,ni->n", ref_c - P, N) < 0
+    N[flip] *= -1
+    # tangent frame
+    a = np.where(np.abs(N[:, :1]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 1.0, 0]]))
+    T1 = np.cross(N, a); T1 /= np.linalg.norm(T1, axis=1, keepdims=True)
+    T2 = np.cross(N, T1)
+    # pixel footprint in the reference view
+    R0 = np.array([cam[v][0] for v in vids]); t0 = np.array([cam[v][1] for v in vids]); f0 = np.array([cam[v][2][0, 0] for v in vids])
+    rj = order[:, 0]
+    zref = np.einsum("nij,nj->ni", R0[rj], P)[:, 2] + t0[rj][:, 2]
+    foot = np.maximum(zref, 1e-6) / f0[rj]
+    imgs = {v.id: cv2.imread(v.path, cv2.IMREAD_GRAYSCALE).astype(np.float32) for v in views}
+    g = (np.arange(patch) - patch // 2).astype(np.float64)
+    gu, gv = np.meshgrid(g, g); gu, gv = gu.ravel(), gv.ravel()            # (S,)
+    offs = np.linspace(-1, 1, hyps)                                         # × search_px footprints
+    out = P.copy(); score = np.full(len(P), -1.0)
+    for c0 in range(0, len(P), chunk):
+        sl = slice(c0, min(len(P), c0 + chunk)); n = sl.stop - sl.start
+        Pc, Nc, fc = P[sl], N[sl], foot[sl]
+        spacing = 1.5 * fc
+        base = (Pc[:, None, :] + gu[None, :, None] * spacing[:, None, None] * T1[sl][:, None, :]
+                + gv[None, :, None] * spacing[:, None, None] * T2[sl][:, None, :])            # (n,S,3)
+        dz = offs[None, :] * search_px * fc[:, None]                                         # (n,H)
+        X = base[:, None, :, :] + dz[:, :, None, None] * Nc[:, None, None, :]                # (n,H,S,3)
+        samples = np.full((max_views, n, hyps, patch * patch), np.nan, np.float32)
+        oc = order[sl]
+        for k in range(max_views):
+            for j in np.unique(oc[:, k]):
+                m = np.nonzero((oc[:, k] == j) & (nviews[sl] > k))[0]
+                if not len(m):
+                    continue
+                R, t, K, D, _ = cam[vids[j]]
+                u, v, z = _project(X[m].reshape(-1, 3), R, t, K, D)
+                img = imgs[vids[j]]
+                ok = (z > 1e-6) & (u >= 0) & (u < img.shape[1] - 1) & (v >= 0) & (v < img.shape[0] - 1)
+                u = np.where(ok, u, -10).astype(np.float32); v = np.where(ok, v, -10).astype(np.float32)
+                L = len(u); W = 4096; Hh = (L + W - 1) // W
+                mu = np.full(Hh * W, -10, np.float32); mv = np.full(Hh * W, -10, np.float32)
+                mu[:L] = u; mv[:L] = v
+                val = cv2.remap(img, mu.reshape(Hh, W), mv.reshape(Hh, W), cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=np.nan).ravel()[:L]
+                val[~ok] = np.nan
+                samples[k, m] = val.reshape(len(m), hyps, patch * patch)
+        # NCC of every other view against the reference view
+        s0 = samples[0]
+        z0 = s0 - s0.mean(-1, keepdims=True)
+        n0 = np.sqrt((z0 * z0).sum(-1)) + 1e-6
+        tot = np.zeros((n, hyps)); cnt = np.zeros((n, hyps))
+        for k in range(1, max_views):
+            sk = samples[k]
+            zk = sk - sk.mean(-1, keepdims=True)
+            ncc = (z0 * zk).sum(-1) / (n0 * (np.sqrt((zk * zk).sum(-1)) + 1e-6))
+            good = np.isfinite(ncc)
+            tot += np.where(good, ncc, 0); cnt += good
+        avg = np.where(cnt > 0, tot / np.maximum(cnt, 1), -1.0)
+        best = np.argmax(avg, axis=1)
+        bi = np.clip(best, 1, hyps - 2)
+        y0, y1, y2 = avg[np.arange(n), bi - 1], avg[np.arange(n), bi], avg[np.arange(n), bi + 1]
+        den = y0 - 2 * y1 + y2
+        sub = np.divide(0.5 * (y0 - y2), den, out=np.zeros(n), where=np.abs(den) > 1e-9)
+        sub = np.where((best == bi), np.clip(sub, -0.5, 0.5), 0.0)
+        step = offs[1] - offs[0]
+        d = (offs[best] + sub * step) * search_px * fc
+        out[sl] = Pc + d[:, None] * Nc
+        score[sl] = avg[np.arange(n), best]
+        if progress:
+            progress(sl.stop / len(P), f"Refining points {sl.stop:,}/{len(P):,}")
+    keep = (score >= min_ncc) & (nviews >= 2)
+    return out.astype(np.float32), keep, score
