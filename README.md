@@ -9,15 +9,24 @@ Upload photos **or videos**. Videos are automatically turned into frames and the
 
 ## Open Alignner like a normal app (Windows)
 
-No terminal, no `localhost`: set it up once, then just double-click the icon.
+**One-time setup — one line, nothing else to install:**
 
-1. Install Python 3.10+ from https://www.python.org/downloads/ (tick **Add python.exe to PATH**).
-2. In this folder, open `desktop` and double-click **`install_windows.bat`**.
-   It installs what Alignner needs into a private `.venv` and puts an **Alignner** icon on your desktop and in the Start menu.
-3. Double-click **Alignner**. It opens in its own window; closing the window stops it.
+1. Press **Win + R**, paste this, press **Enter**:
 
-Each time it opens it also pulls the latest version from GitHub (when you're online and haven't changed files here) and installs new requirements if needed.
-Logs are in `%USERPROFILE%\.alignner\`. To remove the icons run `desktop\uninstall_windows.bat`.
+   ```
+   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/MalvinMakhuthe13/alignner/main/desktop/get.ps1 | iex"
+   ```
+
+2. Wait a few minutes. It installs Python if you don't have it (just for you, no admin),
+   downloads Alignner into `%LOCALAPPDATA%\Alignner`, installs what it needs and puts an
+   **Alignner** icon on your desktop and in the Start menu. Alignner opens when it's done.
+
+**Every day after that:** double-click **Alignner**. It opens in its own window and closing the window stops it.
+Each time it opens it gets the latest version from GitHub (no git needed) and installs new requirements if needed —
+so whatever is merged to `main` is what you run.
+
+Run the same line again any time to repair or reinstall. Logs: `%USERPROFILE%\.alignner\`.
+To remove the icons: `desktop\uninstall_windows.bat`. Already cloned the repo? `desktop\install_windows.bat` still works.
 macOS / Linux: run `desktop/install_mac_linux.sh`.
 
 ## What it does
