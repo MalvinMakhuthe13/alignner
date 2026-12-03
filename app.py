@@ -261,7 +261,7 @@ with t_align:
             m[2].metric("Mean error", f"{s['mean_reprojection_error_px'] or 0:.2f} px", help="Under 1 px is excellent.")
             m[3].metric("Track length", f"{s['mean_track_length'] or 0:.1f} views")
             m[4].metric("Components", len(comps), help="Groups of photos that connect to each other. 1 is ideal.")
-            lens = " · ".join(f"{c.width}×{c.height}  f {c.f:.0f}px  k {c.k:+.3f}" for c in rec.cameras.values())
+            lens = " · ".join(f"{c.width}×{c.height}  f {c.f:.0f}px  k1 {c.k:+.3f}  k2 {c.k2:+.3f}" for c in rec.cameras.values())
             st.caption(f"Lens: {lens}")
             unplaced = [Path(v.path).name for v in rec.views if not v.registered]
             if unplaced:
@@ -410,7 +410,7 @@ with t_export:
                 else:
                     ss.pop("export_dense", None)
                 report = {**rec.stats(), **info, "scene_edits": ss.get("scene_log", []),
-                          "cameras": [{"id": c.id, "width": c.width, "height": c.height, "f": c.f, "k1": c.k} for c in rec.cameras.values()]}
+                          "cameras": [{"id": c.id, "width": c.width, "height": c.height, "f": c.f, "k1": c.k, "k2": c.k2} for c in rec.cameras.values()]}
                 (out_dir / "alignner_report.json").write_text(json.dumps(report, indent=2))
                 ss["export_zip"] = zip_folder(out_dir)
                 ss["export_ply"] = (out_dir / "sparse_points.ply").read_bytes()

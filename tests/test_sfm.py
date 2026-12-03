@@ -94,10 +94,27 @@ def test_lens_distortion_is_estimated_and_undistorted():
     assert err.max() < 0.06
 
 
+def test_phone_lens_k1_k2_recovered():
+    # Phone wide lenses need a 2-term radial model; both terms must come back.
+    with tempfile.TemporaryDirectory() as td:
+        paths, gt, _ = make_scene(td, n=16, k1=-0.12, k2=0.06)
+        st, err = _check_alignment(paths, gt)
+        sfm_cam = _LAST["cam"]
+        print("lens k1/k2", st, sfm_cam.f, sfm_cam.k, sfm_cam.k2)
+        assert st["registered"] == len(paths)
+        assert abs(sfm_cam.k + 0.12) < 0.01 and abs(sfm_cam.k2 - 0.06) < 0.015
+        assert abs(sfm_cam.f - 1100) < 15
+        assert err.max() < 0.02
+
+
+_LAST = {}
+
+
 def _check_alignment(paths, gt_centers, order=None, **kw):
     sfm = IncrementalSfM(max_features=5000, **kw)
     rec = sfm.run([paths[i] for i in order] if order is not None else paths)
     st = rec.stats()
+    _LAST["cam"] = list(rec.cameras.values())[0]
     reg = rec.registered_views
     idx = [order[v.id] if order is not None else v.id for v in reg]
     est = np.array([camera_center(v) for v in reg])
@@ -125,7 +142,7 @@ def test_flyover_grid():
         st, err = _check_alignment(paths, gt, focal_px=1000.0)
         print("flyover", st, f"pose err max {err.max():.4f} (spacing 0.9)")
         assert st["registered"] == len(paths)
-        assert err.max() < 0.005
+        assert err.max() < 0.002          # EXIF focal anchors f; was ~0.005 without it
         assert st["mean_reprojection_error_px"] < 1.0
 
 

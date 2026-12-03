@@ -50,7 +50,7 @@ def faces():
     return out
 
 
-def render(R, t, K, w, h, k1=0.0):
+def render(R, t, K, w, h, k1=0.0, k2=0.0):
     img = np.full((h, w, 3), 30, np.uint8)
     tex_cache = {}
     for corners, seed in faces():
@@ -70,20 +70,21 @@ def render(R, t, K, w, h, k1=0.0):
         warped = cv2.warpPerspective(tex, H, (w, h), flags=cv2.INTER_LINEAR)
         mask = cv2.warpPerspective(np.full((s, s), 255, np.uint8), H, (w, h), flags=cv2.INTER_NEAREST)
         img[mask > 0] = warped[mask > 0]
-    if k1:
-        # apply SIMPLE_RADIAL distortion: sample undistorted image at inverse map
+    if k1 or k2:
+        # apply radial (k1, k2) distortion: sample undistorted image at inverse map
         f, cx, cy = K[0, 0], K[0, 2], K[1, 2]
         ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
         u, v = (xs - cx) / f, (ys - cy) / f
         uu, vv = u.copy(), v.copy()
         for _ in range(10):
-            d = 1 + k1 * (uu * uu + vv * vv)
+            r2 = uu * uu + vv * vv
+            d = 1 + k1 * r2 + k2 * r2 * r2
             uu, vv = u / d, v / d
         img = cv2.remap(img, (uu * f + cx).astype(np.float32), (vv * f + cy).astype(np.float32), cv2.INTER_LINEAR)
     return img
 
 
-def make_scene(out_dir: str, n: int = 24, w: int = 1280, h: int = 960, f: float = 1100.0, k1: float = 0.0,
+def make_scene(out_dir: str, n: int = 24, w: int = 1280, h: int = 960, f: float = 1100.0, k1: float = 0.0, k2: float = 0.0,
                radius: float = 5.0, height: float = 3.0):
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]])
@@ -92,7 +93,7 @@ def make_scene(out_dir: str, n: int = 24, w: int = 1280, h: int = 960, f: float 
         a = 2 * math.pi * i / n
         C = np.array([radius * math.cos(a), radius * math.sin(a), height + 0.4 * math.sin(3 * a)])
         R, t = look_at(C, (0, 0, 0.5))
-        cv2.imwrite(str(out / f"img_{i:03d}.jpg"), render(R, t, K, w, h, k1), [cv2.IMWRITE_JPEG_QUALITY, 95])
+        cv2.imwrite(str(out / f"img_{i:03d}.jpg"), render(R, t, K, w, h, k1, k2), [cv2.IMWRITE_JPEG_QUALITY, 95])
         gt.append(C)
     return [str(out / f"img_{i:03d}.jpg") for i in range(n)], np.array(gt), K
 

@@ -55,7 +55,9 @@ class Camera:
     f: float
     cx: float
     cy: float
-    k: float = 0.0                     # SIMPLE_RADIAL k1
+    k: float = 0.0                     # radial k1
+    k2: float = 0.0                    # radial k2 (phone lenses need both)
+    f_prior: Optional[float] = None    # focal from EXIF / the user: a soft anchor in BA
 
     def K(self) -> np.ndarray:
         return np.array([[self.f, 0, self.cx], [0, self.f, self.cy], [0, 0, 1]], dtype=np.float64)
@@ -135,7 +137,8 @@ def project(cam: Camera, rvec, tvec, X: np.ndarray) -> Tuple[np.ndarray, np.ndar
     z = Xc[:, 2]
     zs = np.where(np.abs(z) < 1e-12, 1e-12, z)
     u, v = Xc[:, 0] / zs, Xc[:, 1] / zs
-    d = 1.0 + cam.k * (u * u + v * v)
+    r2 = u * u + v * v
+    d = 1.0 + cam.k * r2 + cam.k2 * r2 * r2
     return np.stack([cam.f * u * d + cam.cx, cam.f * v * d + cam.cy], axis=1), z
 
 
@@ -143,11 +146,12 @@ def undistort_points(cam: Camera, px: np.ndarray) -> np.ndarray:
     """Pixels → normalised image coordinates (removes SIMPLE_RADIAL)."""
     u = (px[:, 0] - cam.cx) / cam.f
     v = (px[:, 1] - cam.cy) / cam.f
-    if abs(cam.k) < 1e-12:
+    if abs(cam.k) < 1e-12 and abs(cam.k2) < 1e-12:
         return np.stack([u, v], axis=1)
     uu, vv = u.copy(), v.copy()
     for _ in range(8):  # fixed-point inversion
-        d = 1.0 + cam.k * (uu * uu + vv * vv)
+        r2 = uu * uu + vv * vv
+        d = 1.0 + cam.k * r2 + cam.k2 * r2 * r2
         uu, vv = u / d, v / d
     return np.stack([uu, vv], axis=1)
 
@@ -297,10 +301,12 @@ class IncrementalSfM:
             iy = np.clip(pts[:, 1].round().astype(int), 0, h - 1)
             colors = img[iy, ix][:, ::-1].copy()  # BGR → RGB
 
-            f = self.focal_override or exif_focal_px(path, w, h) or 1.2 * max(w, h)
+            known = self.focal_override or exif_focal_px(path, w, h)
+            f = known or 1.2 * max(w, h)
             key = (w, h, round(f, 1))
             if key not in cameras:
-                cameras[key] = Camera(id=len(cameras) + 1, width=w, height=h, f=float(f), cx=w / 2.0, cy=h / 2.0)
+                cameras[key] = Camera(id=len(cameras) + 1, width=w, height=h, f=float(f), cx=w / 2.0, cy=h / 2.0,
+                                      f_prior=float(known) if known else None)
             views.append(View(id=len(views), path=str(path), camera_id=cameras[key].id,
                               keypoints=pts, descriptors=desc, colors=colors))
             self._p(0.15 * (n + 1) / len(paths), f"Features {n + 1}/{len(paths)}: {len(pts)} in {Path(path).name}")
@@ -375,33 +381,76 @@ class IncrementalSfM:
                 out.append((i, int(j)))
         return out
 
+    def _flann_matches(self, idx_j, d_i, idx_i, d_j) -> np.ndarray:
+        """Ratio test with a prebuilt FLANN index per photo (built once, reused
+        for every pair), then the mutual-nearest check on the survivors."""
+        nn, dd = idx_j.knnSearch(d_i, 2, params=dict(checks=48))
+        ok = dd[:, 0] < (self.ratio ** 2) * dd[:, 1]                 # squared L2 distances
+        q = np.flatnonzero(ok).astype(np.int64)
+        if not len(q):
+            return np.zeros((0, 2), dtype=np.int64)
+        t = nn[q, 0].astype(np.int64)
+        back, _ = idx_i.knnSearch(np.ascontiguousarray(d_j[t]), 1, params=dict(checks=48))
+        keep = back[:, 0].astype(np.int64) == q
+        return np.stack([q[keep], t[keep]], axis=1)
+
+    def _verify_pair(self, cameras, views, i, j, m) -> Optional[TwoViewGeometry]:
+        vi, vj = views[i], views[j]
+        if len(m) < self.min_inliers:
+            return None
+        p1, p2 = vi.keypoints[m[:, 0]], vj.keypoints[m[:, 1]]
+        F, mask = cv2.findFundamentalMat(p1, p2, cv2.USAC_MAGSAC, 1.5, 0.9999, 10000)
+        if F is None or mask is None or F.shape != (3, 3):
+            return None
+        keep = mask.ravel().astype(bool)
+        if keep.sum() < self.min_inliers:
+            return None
+        m, p1, p2 = m[keep], p1[keep], p2[keep]
+        ci, cj = cameras[vi.camera_id], cameras[vj.camera_id]
+        n1, n2 = undistort_points(ci, p1), undistort_points(cj, p2)
+        thr = 2.0 / ((ci.f + cj.f) / 2)
+        E, emask = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.9999, thr)
+        if E is None or emask is None or E.shape != (3, 3):
+            return None
+        ekeep = emask.ravel().astype(bool)
+        ne = int(ekeep.sum())
+        if ne < self.min_inliers:
+            return None
+        H, hmask = cv2.findHomography(p1[ekeep], p2[ekeep], cv2.RANSAC, 4.0)
+        hr = float(hmask.sum()) / ne if hmask is not None else 1.0
+        return TwoViewGeometry(i, j, m[ekeep], ne, hr)
+
     def match(self, cameras: Dict[int, Camera], views: List[View]) -> List[TwoViewGeometry]:
-        matcher = self._matcher()
         cand = self.candidate_pairs(len(views), views)
         out: List[TwoViewGeometry] = []
-        for k, (i, j) in enumerate(cand):
-            vi, vj = views[i], views[j]
-            m = self._ratio_matches(matcher, vi.descriptors, vj.descriptors)
-            if len(m) >= self.min_inliers:
-                p1, p2 = vi.keypoints[m[:, 0]], vj.keypoints[m[:, 1]]
-                F, mask = cv2.findFundamentalMat(p1, p2, cv2.USAC_MAGSAC, 1.5, 0.9999, 10000)
-                if F is not None and mask is not None and F.shape == (3, 3):
-                    keep = mask.ravel().astype(bool)
-                    if keep.sum() >= self.min_inliers:
-                        m, p1, p2 = m[keep], p1[keep], p2[keep]
-                        ci, cj = cameras[vi.camera_id], cameras[vj.camera_id]
-                        n1, n2 = undistort_points(ci, p1), undistort_points(cj, p2)
-                        thr = 2.0 / ((ci.f + cj.f) / 2)
-                        E, emask = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.9999, thr)
-                        if E is not None and emask is not None and E.shape == (3, 3):
-                            ekeep = emask.ravel().astype(bool)
-                            ne = int(ekeep.sum())
-                            if ne >= self.min_inliers:
-                                H, hmask = cv2.findHomography(p1[ekeep], p2[ekeep], cv2.RANSAC, 4.0)
-                                hr = float(hmask.sum()) / ne if hmask is not None else 1.0
-                                out.append(TwoViewGeometry(i, j, m[ekeep], ne, hr))
-            if k % 4 == 0 or k == len(cand) - 1:
-                self._p(0.15 + 0.35 * (k + 1) / len(cand), f"Matching {k + 1}/{len(cand)} pairs · {len(out)} verified")
+        if self.detector_name == "orb":
+            matcher = self._matcher()
+            for k, (i, j) in enumerate(cand):
+                g = self._verify_pair(cameras, views, i, j, self._ratio_matches(matcher, views[i].descriptors, views[j].descriptors))
+                if g is not None:
+                    out.append(g)
+        else:
+            # one FLANN index per photo, pairs matched in parallel (OpenCV releases the GIL)
+            import os
+            from concurrent.futures import ThreadPoolExecutor
+            used = sorted({k for pair in cand for k in pair})
+            desc = {k: np.ascontiguousarray(views[k].descriptors, dtype=np.float32) for k in used}
+            index = {k: cv2.flann_Index(desc[k], dict(algorithm=1, trees=4)) for k in used}
+            done = [0]
+
+            def work(pair):
+                i, j = pair
+                g = self._verify_pair(cameras, views, i, j, self._flann_matches(index[j], desc[i], index[i], desc[j]))
+                done[0] += 1
+                if done[0] % 8 == 0:
+                    self._p(0.15 + 0.35 * done[0] / len(cand), f"Matching {done[0]}/{len(cand)} pairs")
+                return g
+
+            workers = max(1, min(8, (os.cpu_count() or 2)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                for g in ex.map(work, cand):
+                    if g is not None:
+                        out.append(g)
         self._note(f"{len(out)} of {len(cand)} candidate pairs verified")
         return out
 
@@ -563,7 +612,8 @@ class IncrementalSfM:
     # -- 8 bundle adjustment ---------------------------------------------------
     def bundle_adjust(self, cams, views, tracks, *, view_ids: Optional[List[int]] = None,
                       fix_first: Optional[List[int]] = None, fix_scale_view: Optional[int] = None,
-                      refine_intrinsics: bool = True, max_nfev: int = 60) -> float:
+                      refine_intrinsics: bool = True, max_nfev: int = 60,
+                      max_points: Optional[int] = None) -> float:
         reg = [v for v in views if v.registered]
         if view_ids is not None:
             free_views = [views[i] for i in view_ids if views[i].registered]
@@ -579,12 +629,17 @@ class IncrementalSfM:
         pts = [t for t in tracks if t.xyz is not None and (view_ids is None or any(v in free_set for v in t.obs))]
         if not pts:
             return 0.0
+        if max_points and len(pts) > max_points:
+            # local refinement: the best-constrained points (longest tracks) pin
+            # the poses just as well; the rest are re-triangulated afterwards
+            pts.sort(key=lambda t: -len(t.obs))
+            pts = pts[:max_points]
         cam_ids = sorted({views[v].camera_id for t in pts for v in t.obs if views[v].registered}) if refine_intrinsics else []
 
         vidx = {v.id: k for k, v in enumerate(free_views)}
         cidx = {c: k for k, c in enumerate(cam_ids)}
         nv, nc, npt = len(free_views), len(cam_ids), len(pts)
-        o_c, o_p = 6 * nv, 6 * nv + 2 * nc
+        o_c, o_p = 6 * nv, 6 * nv + 3 * nc
 
         rows_v, rows_c, rows_p, obs_px, obs_view, obs_cam = [], [], [], [], [], []
         for pi, t in enumerate(pts):
@@ -605,48 +660,61 @@ class IncrementalSfM:
 
         x0 = np.concatenate([
             np.concatenate([np.r_[v.rvec, v.tvec] for v in free_views]) if nv else np.zeros(0),
-            np.concatenate([[cams[c].f, cams[c].k] for c in cam_ids]) if nc else np.zeros(0),
+            np.concatenate([[cams[c].f, cams[c].k, cams[c].k2] for c in cam_ids]) if nc else np.zeros(0),
             np.concatenate([t.xyz for t in pts]),
         ])
         fixed_pose = {vid: (views[vid].rvec, views[vid].tvec) for vid in set(obs_view) if vid not in vidx}
-        base_cam = {c: (cams[c].f, cams[c].k) for c in set(obs_cam)}
+        base_cam = {c: (cams[c].f, cams[c].k, cams[c].k2) for c in set(obs_cam)}
         scale_ref = None
         if fix_scale_view is not None and fix_scale_view in vidx:
             scale_ref = (vidx[fix_scale_view], float(np.linalg.norm(views[fix_scale_view].tvec)))
 
+        # k2 trades off against focal length when the scene is (nearly) flat,
+        # e.g. nadir drone flights: only refine it when the points have depth.
+        freeze_k2 = True
+        if nc:
+            P = np.array([t.xyz for t in pts[:: max(1, len(pts) // 20000)]])
+            ev = np.sort(np.linalg.eigvalsh(np.cov((P - P.mean(0)).T)))[::-1]
+            freeze_k2 = bool(ev[2] < (0.25 ** 2) * ev[1])
+        # A near-pinhole lens gains nothing from k2, and freeing it lets the
+        # focal length wander on low-relief scenes (drone flights).
+        if nc and all(abs(cams[c].k) < 0.03 and abs(cams[c].k2) < 1e-6 for c in cam_ids):
+            freeze_k2 = True
         poses = x0[:o_c].reshape(nv, 6).copy()
-        intr = x0[o_c:o_p].reshape(nc, 2).copy()
+        intr = x0[o_c:o_p].reshape(nc, 3).copy()
         X = x0[o_p:].reshape(npt, 3).copy()
         sel_of = {int(vid): np.nonzero(obs_view == vid)[0] for vid in np.unique(obs_view)}
-        n_cam = 6 * nv + 2 * nc
+        n_cam = 6 * nv + 3 * nc
         delta = 2.0                                        # Huber threshold (px)
 
         # camera-parameter column indices per observation (−1 = not optimised)
-        cam_cols = np.full((m, 8), -1, dtype=np.int64)
+        cam_cols = np.full((m, 9), -1, dtype=np.int64)
         okv, okc = rows_v >= 0, rows_c >= 0
         cam_cols[okv, :6] = 6 * rows_v[okv, None] + np.arange(6)
-        cam_cols[okc, 6:] = 6 * nv + 2 * rows_c[okc, None] + np.arange(2)
+        cam_cols[okc, 6:] = 6 * nv + 3 * rows_c[okc, None] + np.arange(3)
 
         def evaluate(poses, intr, X, with_jac):
             res = np.empty((m, 2))
-            Jc = np.zeros((m, 2, 8)) if with_jac else None
+            Jc = np.zeros((m, 2, 9)) if with_jac else None
             Jp = np.zeros((m, 2, 3)) if with_jac else None
             for vid, sel in sel_of.items():
                 k = vidx.get(vid)
                 rvec, tvec = (poses[k, :3], poses[k, 3:]) if k is not None else fixed_pose[vid]
                 c = int(obs_cam[sel[0]])
                 ci = cidx.get(c)
-                f, kk = (intr[ci, 0], intr[ci, 1]) if ci is not None else base_cam[c]
+                f, kk, kk2 = (intr[ci, 0], intr[ci, 1], intr[ci, 2]) if ci is not None else base_cam[c]
                 cam = cams[c]
                 Km = np.array([[f, 0, cam.cx], [0, f, cam.cy], [0, 0, 1]])
                 rvec = np.asarray(rvec, np.float64); tvec = np.asarray(tvec, np.float64)
-                px, J = cv2.projectPoints(X[rows_p[sel]], rvec, tvec, Km, np.array([kk, 0, 0, 0, 0.0]))
+                px, J = cv2.projectPoints(X[rows_p[sel]], rvec, tvec, Km, np.array([kk, kk2, 0, 0, 0.0]))
                 res[sel] = px.reshape(-1, 2) - obs_px[sel]
                 if with_jac:
                     J = J.reshape(len(sel), 2, -1)
                     Jc[sel, :, :6] = J[:, :, :6]
                     Jc[sel, :, 6] = J[:, :, 6] + J[:, :, 7]
                     Jc[sel, :, 7] = J[:, :, 10]
+                    if not freeze_k2:
+                        Jc[sel, :, 8] = J[:, :, 11]
                     R, _ = cv2.Rodrigues(rvec)
                     Jp[sel] = J[:, :, 3:6] @ R
             return res, Jc, Jp
@@ -657,18 +725,50 @@ class IncrementalSfM:
             cost = np.where(n <= delta, n * n, 2 * delta * n - delta * delta).sum()
             return w, cost
 
-        def scale_term(poses):
-            if scale_ref is None:
+        # Focal priors: on low-relief scenes (drone flights) focal length and
+        # altitude are nearly interchangeable, so a known focal (EXIF / user)
+        # keeps f from wandering. Weight grows with the evidence so the data
+        # still wins whenever it really constrains f.
+        fpri = []
+        for c in cam_ids:
+            f0 = cams[c].f_prior
+            if f0:
+                nobs = int(np.count_nonzero(obs_cam == c))
+                fpri.append((6 * nv + 3 * cidx[c], f0, np.sqrt(max(nobs, 1)) / (0.2 * f0)))
+
+        def scale_term(poses, intr=None):
+            r_all, j_all, c_all = [], [], 0.0
+            if scale_ref is not None:
+                k, s0 = scale_ref
+                tv = poses[k, 3:]; nrm = np.linalg.norm(tv) + 1e-12
+                r = 100.0 * (nrm - s0)
+                jrow = np.zeros(n_cam); jrow[6 * k + 3: 6 * k + 6] = 100.0 * tv / nrm
+                r_all.append(r); j_all.append(jrow); c_all += r * r
+            if intr is not None:
+                for col, f0, wgt in fpri:
+                    r = wgt * (intr[(col - 6 * nv) // 3, 0] - f0)
+                    jrow = np.zeros(n_cam); jrow[col] = wgt
+                    r_all.append(r); j_all.append(jrow); c_all += r * r
+            if not r_all:
                 return 0.0, None, None
-            k, s0 = scale_ref
-            tv = poses[k, 3:]; nrm = np.linalg.norm(tv) + 1e-12
-            r = 100.0 * (nrm - s0)
-            jrow = np.zeros(n_cam); jrow[6 * k + 3: 6 * k + 6] = 100.0 * tv / nrm
-            return r, jrow, r * r
+            return np.array(r_all), np.array(j_all), c_all
+
+        # scatter indices, built once
+        cols = np.where(cam_cols < 0, n_cam, cam_cols)
+        cc_idx = (cols[:, :, None] * (n_cam + 1) + cols[:, None, :]).ravel()
+        p9 = (rows_p[:, None] * 9 + np.arange(9)[None, :]).ravel()
+        p3 = (rows_p[:, None] * 3 + np.arange(3)[None, :]).ravel()
+        # sparse-pattern indices for Hcp and the block-diagonal Hpp⁻¹, built once
+        ri = np.repeat(cols, 3, axis=1).ravel()
+        ci_ = (3 * rows_p[:, None, None] + np.arange(3)[None, None, :]).repeat(9, axis=1).reshape(m, 27).ravel()
+        hcp_keep = ri < n_cam
+        hcp_ri, hcp_ci = ri[hcp_keep], ci_[hcp_keep]
+        hinv_bi = np.repeat(np.arange(npt), 9) * 3 + np.tile(np.repeat(np.arange(3), 3), npt)
+        hinv_bj = np.repeat(np.arange(npt), 9) * 3 + np.tile(np.tile(np.arange(3), 3), npt)
 
         res, Jc, Jp = evaluate(poses, intr, X, True)
         w, cost = robust(res)
-        sr, sj, sc = scale_term(poses)
+        sr, sj, sc = scale_term(poses, intr)
         cost += sc or 0.0
         before = float(np.sqrt(np.mean(res ** 2)))
         lam = 1e-3
@@ -678,32 +778,28 @@ class IncrementalSfM:
             wJc = Jc * w[:, None, None]
             wJp = Jp * w[:, None, None]
             Hpp = np.einsum("oai,oaj->oij", wJp, Jp)
-            Hpp_full = np.zeros((npt, 3, 3)); np.add.at(Hpp_full, rows_p, Hpp)
-            gp = np.zeros((npt, 3)); np.add.at(gp, rows_p, np.einsum("oai,oa->oi", wJp, res))
+            # bincount sums are ~10x faster than np.add.at for these scatters
+            Hpp_full = np.bincount(p9, weights=Hpp.ravel(), minlength=npt * 9).reshape(npt, 3, 3)
+            gp = np.bincount(p3, weights=np.einsum("oai,oa->oi", wJp, res).ravel(), minlength=npt * 3).reshape(npt, 3)
             Hcc_o = np.einsum("oai,oaj->oij", wJc, Jc)                         # (m,8,8)
             gc_o = np.einsum("oai,oa->oi", wJc, res)                           # (m,8)
             Hcp_o = np.einsum("oai,oaj->oij", wJc, Jp)                         # (m,8,3)
-            Hcc = np.zeros((n_cam + 1, n_cam + 1))
-            cols = np.where(cam_cols < 0, n_cam, cam_cols)
-            np.add.at(Hcc, (cols[:, :, None], cols[:, None, :]), Hcc_o)
-            Hcc = Hcc[:n_cam, :n_cam]
-            gc = np.zeros(n_cam + 1); np.add.at(gc, cols, gc_o); gc = gc[:n_cam]
+            Hcc = np.bincount(cc_idx, weights=Hcc_o.ravel(), minlength=(n_cam + 1) ** 2).reshape(n_cam + 1, n_cam + 1)[:n_cam, :n_cam]
+            gc = np.bincount(cols.ravel(), weights=gc_o.ravel(), minlength=n_cam + 1)[:n_cam]
             if sj is not None:
-                Hcc += np.outer(sj, sj); gc += sj * sr
+                Hcc += sj.T @ sj; gc += sj.T @ sr
             # damping
             Hpp_d = Hpp_full + lam * (np.einsum("pii->pi", Hpp_full)[:, :, None] * np.eye(3) + 1e-9 * np.eye(3))
             Hpp_inv = np.linalg.inv(Hpp_d)
             Hcc_d = Hcc + lam * np.diag(np.diag(Hcc) + 1e-9)
+            if freeze_k2 and nc:
+                kcols = 6 * nv + 3 * np.arange(nc) + 2
+                Hcc_d[kcols, kcols] += 1.0                      # k2 held where it is
             if n_cam:
                 # Hcp (n_cam × 3npt) as sparse, Schur S = Hcc − Hcp Hpp⁻¹ Hpc
-                ri = np.repeat(cols, 3, axis=1).ravel()
-                ci_ = (3 * rows_p[:, None, None] + np.arange(3)[None, None, :]).repeat(8, axis=1).reshape(m, 24).ravel()
-                vals = Hcp_o.reshape(m, 24).ravel()
-                keep = ri < n_cam
-                Hcp = coo_matrix((vals[keep], (ri[keep], ci_[keep])), shape=(n_cam, 3 * npt)).tocsr()
-                bi = np.repeat(np.arange(npt), 9) * 3 + np.tile(np.repeat(np.arange(3), 3), npt)
-                bj = np.repeat(np.arange(npt), 9) * 3 + np.tile(np.tile(np.arange(3), 3), npt)
-                Hinv = coo_matrix((Hpp_inv.ravel(), (bi, bj)), shape=(3 * npt, 3 * npt)).tocsr()
+                vals = Hcp_o.reshape(m, 27).ravel()
+                Hcp = coo_matrix((vals[hcp_keep], (hcp_ri, hcp_ci)), shape=(n_cam, 3 * npt)).tocsr()
+                Hinv = coo_matrix((Hpp_inv.ravel(), (hinv_bi, hinv_bj)), shape=(3 * npt, 3 * npt)).tocsr()
                 T = Hcp @ Hinv
                 S = Hcc_d - (T @ Hcp.T).toarray()
                 rhs = -gc + T @ gp.ravel()
@@ -711,17 +807,17 @@ class IncrementalSfM:
                     dc = np.linalg.solve(S, rhs)
                 except np.linalg.LinAlgError:
                     dc = np.linalg.lstsq(S, rhs, rcond=None)[0]
-                dp = -(Hpp_inv @ (gp + (Hcp.T @ dc).reshape(npt, 3))[:, :, None])[:, :, 0]
+                dp = -np.einsum("pij,pj->pi", Hpp_inv, gp + (Hcp.T @ dc).reshape(npt, 3))
             else:
                 dc = np.zeros(0)
                 dp = -(Hpp_inv @ gp[:, :, None])[:, :, 0]
             # ---- try the step
             np_poses = poses + dc[:6 * nv].reshape(nv, 6)
-            np_intr = intr + dc[6 * nv:].reshape(nc, 2)
+            np_intr = intr + dc[6 * nv:].reshape(nc, 3)
             np_X = X + dp
             res_n, _, _ = evaluate(np_poses, np_intr, np_X, False)
             w_n, cost_n = robust(res_n)
-            sr_n, _, sc_n = scale_term(np_poses)
+            sr_n, _, sc_n = scale_term(np_poses, np_intr)
             cost_n += sc_n or 0.0
             if cost_n < cost:
                 rel = (cost - cost_n) / max(cost, 1e-12)
@@ -729,7 +825,7 @@ class IncrementalSfM:
                 lam = max(lam / 3, 1e-9)
                 res, Jc, Jp = evaluate(poses, intr, X, True)
                 w, _ = robust(res)
-                sr, sj, _ = scale_term(poses)
+                sr, sj, _ = scale_term(poses, intr)
                 if rel < 1e-6:
                     break
             else:
@@ -740,9 +836,9 @@ class IncrementalSfM:
         for k, v in enumerate(free_views):
             v.rvec, v.tvec = poses[k, :3].copy(), poses[k, 3:].copy()
         for k, c in enumerate(cam_ids):
-            f, kk = intr[k]
-            if 0.3 * cams[c].f < f < 3 * cams[c].f and abs(kk) < 0.5:   # reject runaway intrinsics
-                cams[c].f, cams[c].k = float(f), float(kk)
+            f, kk, kk2 = intr[k]
+            if 0.3 * cams[c].f < f < 3 * cams[c].f and abs(kk) < 0.5 and abs(kk2) < 0.5:   # reject runaway intrinsics
+                cams[c].f, cams[c].k, cams[c].k2 = float(f), float(kk), float(kk2)
             else:
                 logger.info(f"BA: rejected intrinsics f={f:.1f} k={kk:.4f}")
         for pi, t in enumerate(pts):
@@ -752,27 +848,39 @@ class IncrementalSfM:
         return after
 
     def filter_points(self, cams, views, tracks) -> int:
-        """Drop observations that disagree with their point, then points left with < 2 views."""
+        """Drop observations that disagree with their point, then points left with < 2 views.
+        Vectorised: every registered view projects all of its points in one call."""
+        live = [t for t in tracks if t.xyz is not None]
+        if not live:
+            return 0
+        by_view: Dict[int, List[Tuple[int, int]]] = {}
+        for ti, t in enumerate(live):
+            for vid, kp in t.obs.items():
+                if views[vid].registered:
+                    by_view.setdefault(vid, []).append((ti, kp))
+        bad: Dict[int, List[int]] = {}
+        err_sum = np.zeros(len(live)); err_n = np.zeros(len(live), dtype=np.int64)
+        for vid, items in by_view.items():
+            v = views[vid]
+            ti = np.fromiter((a for a, _ in items), dtype=np.int64, count=len(items))
+            kp = np.fromiter((b for _, b in items), dtype=np.int64, count=len(items))
+            X = np.array([live[k].xyz for k in ti])
+            px, z = project(cams[v.camera_id], v.rvec, v.tvec, X)
+            e = np.linalg.norm(px - v.keypoints[kp], axis=1)
+            ok = (z > 0) & (e <= self.max_reproj_px)
+            np.add.at(err_sum, ti[ok], e[ok]); np.add.at(err_n, ti[ok], 1)
+            for k in ti[~ok]:
+                bad.setdefault(int(k), []).append(vid)
+        for k, vids in bad.items():
+            for vid in vids:
+                live[k].obs.pop(vid, None)
         removed = 0
-        for t in tracks:
-            if t.xyz is None:
-                continue
-            errs = []
-            for vid in list(t.obs):
-                v = views[vid]
-                if not v.registered:
-                    continue
-                px, z = project(cams[v.camera_id], v.rvec, v.tvec, t.xyz[None])
-                e = float(np.linalg.norm(px[0] - v.keypoints[t.obs[vid]]))
-                if z[0] <= 0 or e > self.max_reproj_px:
-                    del t.obs[vid]          # this image no longer claims the point
-                else:
-                    errs.append(e)
-            if len(errs) < 2:
+        for k, t in enumerate(live):
+            if err_n[k] < 2:
                 t.xyz = None
                 removed += 1
             else:
-                t.error = float(np.mean(errs))
+                t.error = float(err_sum[k] / err_n[k])
         return removed
 
     def colorize(self, views, tracks):
@@ -803,7 +911,8 @@ class IncrementalSfM:
                 break
             self.triangulate(cams, views, tracks)
             neigh = self._neighbours(views, tracks, vid, 8)
-            self.bundle_adjust(cams, views, tracks, view_ids=[vid] + neigh, refine_intrinsics=False, max_nfev=25)
+            self.bundle_adjust(cams, views, tracks, view_ids=[vid] + neigh, refine_intrinsics=False, max_nfev=25,
+                               max_points=6000)
             since_global += 1
             nreg = len([v for v in views if v.registered])
             if since_global >= max(5, nreg // 5):
@@ -882,7 +991,7 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
 
     reg = rec.registered_views
     used_cams = sorted({v.camera_id for v in reg})
-    undistort = {c: abs(rec.cameras[c].k) > undistort_threshold for c in used_cams}
+    undistort = {c: abs(rec.cameras[c].k) + abs(rec.cameras[c].k2) > undistort_threshold for c in used_cams}
     names: Dict[int, str] = {}
     seen = set()
     for v in reg:
@@ -906,7 +1015,7 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
             if undistort[v.camera_id]:
                 img = cv2.imread(v.path, cv2.IMREAD_COLOR)
                 K = cam.K()
-                img = cv2.undistort(img, K, np.array([cam.k, 0, 0, 0], dtype=np.float64), None, K)
+                img = cv2.undistort(img, K, np.array([cam.k, cam.k2, 0, 0], dtype=np.float64), None, K)
                 cv2.imwrite(str(dst), img, [cv2.IMWRITE_JPEG_QUALITY, 97])
             else:
                 shutil.copy2(v.path, dst)

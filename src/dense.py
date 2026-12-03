@@ -91,7 +91,7 @@ def _stereo_pair(rec: Reconstruction, ia: int, ib: int, max_side: int, step: int
     def K(c):
         return np.array([[c.f * s, 0, c.cx * s], [0, c.f * s, c.cy * s], [0, 0, 1]], np.float64)
     Ka, Kb = K(ca), K(cb)
-    Da, Db = np.array([ca.k, 0, 0, 0, 0.0]), np.array([cb.k, 0, 0, 0, 0.0])
+    Da, Db = np.array([ca.k, ca.k2, 0, 0, 0.0]), np.array([cb.k, cb.k2, 0, 0, 0.0])
     Ra, ta = _pose(va)
     Rb, tb = _pose(vb)
     R = Rb @ Ra.T
