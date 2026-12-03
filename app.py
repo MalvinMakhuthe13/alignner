@@ -88,7 +88,19 @@ with st.sidebar:
     review_threshold = st.slider("Flag blur below", 5.0, 80.0, 18.0, 1.0)
 
 ss = st.session_state
-DESKTOP = bool(os.environ.get("ALIGNNER_DESKTOP"))
+def _is_local() -> bool:
+    """True when Alignner runs on this computer (desktop app / localhost), so
+    results can be written straight to the user's folders."""
+    if os.environ.get("ALIGNNER_DESKTOP"):
+        return True
+    try:
+        host = (st.context.headers.get("Host") or "").split(":")[0].lower()
+        return host in ("localhost", "127.0.0.1", "[::1]", "::1")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+DESKTOP = _is_local()
 
 
 def save_folder(name: str) -> Path:

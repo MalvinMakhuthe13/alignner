@@ -197,13 +197,25 @@ def update_by_download(splash: Splash) -> None:
                                      headers={"User-Agent": "alignner-desktop"})
         with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
             shutil.copyfileobj(r, f)
+        me = Path(__file__).resolve()
+        before = me.read_bytes() if me.exists() else b""
         n = apply_zip_update(tmp)
         VERSION_FILE.write_text(sha)
         log(f"updated to {sha[:7]} ({n} files)")
+        if me.exists() and me.read_bytes() != before:
+            relaunch()
     except Exception as e:
         log(f"download update failed: {e}")
     finally:
         shutil.rmtree(tmp.parent, ignore_errors=True)
+
+
+def relaunch() -> None:
+    """The launcher itself was updated: start the new one and leave."""
+    log("launcher updated: restarting it")
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve())] + sys.argv[1:], cwd=ROOT,
+                     creationflags=NO_WINDOW)
+    os._exit(0)
 
 
 def update_from_github(splash: Splash) -> None:
@@ -218,8 +230,12 @@ def update_from_github(splash: Splash) -> None:
     if code != 0 or out.strip():
         log("update skipped: local changes or git error")
         return
+    me = Path(__file__).resolve()
+    before = me.read_bytes()
     code, out = run(["git", "pull", "--ff-only", "--quiet"], 25)
     log("git pull: " + ("ok" if code == 0 else "skipped (" + out.strip()[:200] + ")"))
+    if code == 0 and me.read_bytes() != before:
+        relaunch()
 
 
 def ensure_requirements(splash: Splash) -> None:
