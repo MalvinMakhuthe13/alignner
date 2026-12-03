@@ -168,6 +168,128 @@ def _stereo_pair(rec: Reconstruction, ia: int, ib: int, max_side: int, step: int
     return Xw.astype(np.float32), C.astype(np.uint8)
 
 
+# ───────────────────────────────────────────── plane-sweep multi-view stereo
+def view_neighbours(rec: Reconstruction, per_image: int = 4, min_angle: float = 3.0, max_angle: float = 40.0,
+                    min_shared: int = 25) -> Dict[int, List[int]]:
+    """For every photo, the photos that best see the same surface from a
+    useful angle (many shared points, ~5–40° apart)."""
+    shared = _shared_points(rec)
+    centers = {v.id: camera_center(v) for v in rec.registered_views}
+    scored: Dict[int, List[Tuple[float, int]]] = {}
+    for (a, b), pts in shared.items():
+        if len(pts) < min_shared:
+            continue
+        P = np.array(pts)
+        ra, rb = P - centers[a], P - centers[b]
+        cos = np.sum(ra * rb, 1) / (np.linalg.norm(ra, axis=1) * np.linalg.norm(rb, axis=1) + 1e-12)
+        ang = math.degrees(float(np.median(np.arccos(np.clip(cos, -1, 1)))))
+        if not (min_angle <= ang <= max_angle):
+            continue
+        score = len(pts) * math.exp(-((ang - 12.0) / 12.0) ** 2)
+        scored.setdefault(a, []).append((score, b))
+        scored.setdefault(b, []).append((score, a))
+    return {a: [b for _, b in sorted(lst, reverse=True)[:per_image]] for a, lst in scored.items()}
+
+
+def _pinhole_gray(rec: Reconstruction, vid: int, s: float):
+    """The photo undistorted to a pinhole camera at scale s: (gray float32, BGR, K)."""
+    v = rec.views[vid]; c = rec.cameras[v.camera_id]
+    img = cv2.imread(v.path, cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    w, h = int(round(c.width * s)), int(round(c.height * s))
+    K0 = np.array([[c.f, 0, c.cx], [0, c.f, c.cy], [0, 0, 1.0]])
+    K = np.array([[c.f * s, 0, c.cx * s], [0, c.f * s, c.cy * s], [0, 0, 1.0]])
+    mx, my = cv2.initUndistortRectifyMap(K0, np.array([c.k, c.k2, 0, 0, 0.0]), None, K, (w, h), cv2.CV_32FC1)
+    und = cv2.remap(img, mx, my, cv2.INTER_AREA if s < 0.6 else cv2.INTER_LINEAR)
+    return cv2.cvtColor(und, cv2.COLOR_BGR2GRAY).astype(np.float32), und, K
+
+
+def _plane_sweep(rec: Reconstruction, ref: int, srcs: List[int], max_side: int, step: int,
+                 planes: int = 96, win: int = 7, min_ncc: float = 0.45, cache=None):
+    """Depth for the reference photo by sweeping fronto-parallel planes and
+    warping its neighbours onto it (no rectification, so any camera motion
+    works — sideways, forward, rolled). Cost: windowed NCC, averaged over the
+    best half of the neighbours (robust to occlusion). Returns world points
+    and colours for confident pixels."""
+    v = rec.views[ref]; c = rec.cameras[v.camera_id]
+    s = min(1.0, max_side / max(c.width, c.height))
+    get = (lambda i: cache[i]) if cache is not None else (lambda i: _pinhole_gray(rec, i, s))
+    r = get(ref)
+    if r is None:
+        return None
+    G, BGR, K = r
+    h, w = G.shape
+    Rr, tr = _pose(v)
+    pts = np.array([t.xyz for t in rec.points if ref in t.obs])
+    if len(pts) < 20:
+        return None
+    z = (pts @ Rr.T + tr)[:, 2]
+    z = z[z > 1e-6]
+    if len(z) < 20:
+        return None
+    zmin, zmax = np.percentile(z, 2) / 1.25, np.percentile(z, 98) * 1.25
+    inv = np.linspace(1.0 / zmax, 1.0 / zmin, planes)                  # uniform in inverse depth
+    box = lambda a: cv2.boxFilter(a, -1, (win, win), normalize=True, borderType=cv2.BORDER_REFLECT)
+    mr = box(G); vr = box(G * G) - mr * mr
+    texture = vr > 4.0                                                  # flat areas can't be matched
+    Kinv = np.linalg.inv(K)
+    S = []
+    for sid in srcs:
+        rs = get(sid)
+        if rs is None:
+            continue
+        Rs, ts = _pose(rec.views[sid])
+        R = Rs @ Rr.T; t = ts - R @ tr                                  # ref cam -> src cam
+        S.append((rs[0], rs[2], R, t))
+    if not S:
+        return None
+    cost = np.full((planes, h, w), -1.0, np.float32)
+    n_rx = np.array([0.0, 0.0, 1.0])
+    ones = np.ones((h, w), np.float32)
+    for k, d_inv in enumerate(inv):
+        d = 1.0 / d_inv
+        nccs = []
+        for Gs, Ks, R, t in S:
+            H = Ks @ (R + np.outer(t, n_rx) / d) @ Kinv               # ref pixel -> src pixel (plane z = d)
+            ws = cv2.warpPerspective(Gs, H, (w, h), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            valid = cv2.warpPerspective(ones, H, (w, h), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_NEAREST,
+                                        borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            ms = box(ws); vs = box(ws * ws) - ms * ms
+            cov = box(G * ws) - mr * ms
+            ncc = cov / np.sqrt(np.maximum(vr * vs, 1e-6))
+            ncc[(valid < 0.5) | (vs < 1.0)] = -1.0
+            nccs.append(ncc)
+        A = np.stack(nccs)
+        if len(A) > 2:                                                 # best half: occlusion-robust
+            A = -np.sort(-A, axis=0)[: max(2, (len(A) + 1) // 2)]
+        cost[k] = A.mean(0)
+    best = np.argmax(cost, axis=0)
+    yy, xx = np.mgrid[0:h, 0:w]
+    cb = cost[best, yy, xx]
+    bi = np.clip(best, 1, planes - 2)
+    c0, c1, c2 = cost[bi - 1, yy, xx], cost[bi, yy, xx], cost[bi + 1, yy, xx]
+    den = c0 - 2 * c1 + c2
+    sub = np.divide(0.5 * (c0 - c2), den, out=np.zeros_like(den), where=np.abs(den) > 1e-6)
+    sub = np.where(best == bi, np.clip(sub, -0.5, 0.5), 0.0)
+    dstep = inv[1] - inv[0]
+    dinv = inv[best] + sub * dstep
+    ok = (cb > min_ncc) & texture & (best > 0) & (best < planes - 1)
+    # a confident minimum is a peak, not a plateau
+    ok &= (c1 - 0.5 * (c0 + c2)) > 0.01
+    sel = np.zeros_like(ok); sel[::step, ::step] = True
+    ok &= sel
+    if ok.sum() < 50:
+        return None
+    zz = 1.0 / dinv[ok]
+    pix = np.stack([xx[ok], yy[ok], np.ones(int(ok.sum()))], 1).astype(np.float64)
+    Xc = (pix @ Kinv.T) * zz[:, None]
+    Xw = (Xc - tr) @ Rr
+    C = BGR[ok][:, ::-1]
+    return Xw.astype(np.float32), C.astype(np.uint8)
+
+
 # ───────────────────────────────────────────── multi-view depth fusion
 @dataclass
 class _DepthMap:
@@ -265,30 +387,41 @@ def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, st
             progress: Optional[Callable[[float, str], None]] = None) -> DenseCloud:
     """Stereo depth for every photo → multi-view fusion → photometric refinement.
 
-    1. Each photo is stereo-matched (SGBM) against its best partners.
+    1. Each photo gets a depth map by plane-sweep stereo against its best
+       neighbouring photos (works for any camera motion and real lenses).
     2. Depth maps are fused: a point survives only if ≥ `min_views` other
        pairs measured the same surface, and is averaged with them.
     3. Points are thinned to one per small voxel, stragglers removed.
     4. Every point slides along its normal to where a tilted patch looks the
        same in all photos that see it (removes stereo's slant/edge bias)."""
     pr = progress or (lambda f, m: None)
-    pairs = choose_pairs(rec, per_image=per_image)
-    if not pairs:
+    neigh = view_neighbours(rec, per_image=per_image + 1)
+    refs = [v for v in sorted(neigh) if rec.views[v].registered and neigh[v]]
+    if not refs:
         raise ValueError("No photo pairs with enough overlap and parallax for a dense cloud.")
+    # working size and depth steps per detail level (Preview / Normal / High)
+    sweep_side = int(min(max_side, 1100) * 0.72)
+    planes = 48 if max_side <= 700 else (64 if max_side <= 1000 else 96)
     clouds: List[Tuple[int, np.ndarray, np.ndarray]] = []
-    skipped = 0
-    for n, (a, b) in enumerate(pairs):
+    cache: Dict[int, tuple] = {}
+    c0 = rec.cameras[rec.views[refs[0]].camera_id]
+    sc = min(1.0, sweep_side / max(c0.width, c0.height))
+    for n, ref in enumerate(refs):
         try:
-            ref, out = a, _stereo_pair(rec, a, b, max_side, step)
-            if isinstance(out, str) and out == "swap":
-                ref, out = b, _stereo_pair(rec, b, a, max_side, step)
+            for i in [ref] + neigh[ref]:
+                if i not in cache:
+                    cache[i] = _pinhole_gray(rec, i, sc)
+            out = _plane_sweep(rec, ref, neigh[ref], sweep_side, step, planes=planes, cache=cache)
         except (cv2.error, MemoryError, ValueError):
-            out = None                                 # one awkward pair must not stop the cloud
-        if out is None:
-            skipped += 1
-        if out is not None and not isinstance(out, str) and len(out[0]) and _lands_in_view(rec, ref, out[0]):
+            out = None                                 # one awkward photo must not stop the cloud
+        if out is not None and len(out[0]):
             clouds.append((ref, out[0], out[1]))
-        pr(0.5 * (n + 1) / len(pairs), f"Dense matching {n + 1}/{len(pairs)} pairs")
+        # keep memory bounded: drop images no later photo needs
+        later = set(r for r in refs[n + 1:]) | set(j for r in refs[n + 1:] for j in neigh[r])
+        for i in list(cache):
+            if i not in later:
+                del cache[i]
+        pr(0.55 * (n + 1) / len(refs), f"Dense matching {n + 1}/{len(refs)} photos")
     if not clouds:
         raise ValueError("Dense matching found no reliable surfaces (try more texture / overlap).")
     used = len(clouds)
@@ -321,8 +454,11 @@ def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, st
         good = remove_outliers(pts, k=10, std=2.0)
         pts, cols, sup = pts[good], cols[good], sup[good]
     if refine and len(pts) > 50:
-        pts, keep, _ = refine_points(rec, pts, progress=lambda f, m: pr(0.6 + 0.4 * f, m))
-        pts, cols, sup = pts[keep], cols[keep], sup[keep]
+        refined, keep, _ = refine_points(rec, pts, progress=lambda f, m: pr(0.6 + 0.4 * f, m))
+        # move the points the photos agree on; keep the rest where the
+        # (already multi-view checked) depth maps put them. Dropping every
+        # unsure point emptied dark, smooth surfaces on real photos.
+        pts = np.where(keep[:, None], refined, pts).astype(np.float32)
     pr(1.0, f"Dense cloud: {len(pts):,} points")
     return DenseCloud(points=pts, colors=cols, support=sup, pairs_used=used)
 
