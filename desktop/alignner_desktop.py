@@ -312,7 +312,8 @@ def main(argv=None) -> int:
             "--browser.gatherUsageStats", "false", "--server.fileWatcherType", "none",
         ]
         out = (HOME / "server.log").open("a", encoding="utf-8")
-        server = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+        env = dict(os.environ, ALIGNNER_DESKTOP="1")    # the app offers "Save to folder"
+        server = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, creationflags=NO_WINDOW, env=env)
         STATE.write_text(json.dumps({"url": url, "pid": server.pid}))
         t0 = time.time()
         while not healthy(url, a.health_path):
@@ -334,6 +335,10 @@ def main(argv=None) -> int:
         try:
             import webview  # type: ignore
             splash.close()
+            try:                                    # pywebview blocks downloads unless allowed
+                webview.settings["ALLOW_DOWNLOADS"] = True
+            except Exception:  # noqa: BLE001
+                pass
             webview.create_window("Alignner", url, width=1440, height=920, background_color="#0b0d10")
             webview.start()
             return 0

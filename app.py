@@ -7,6 +7,10 @@ COLMAP folder that Brush, gsplat and Nerfstudio train on directly.
 """
 import copy
 import io
+import os
+import subprocess
+import sys
+import time
 import json
 import shutil
 import tempfile
@@ -84,6 +88,28 @@ with st.sidebar:
     review_threshold = st.slider("Flag blur below", 5.0, 80.0, 18.0, 1.0)
 
 ss = st.session_state
+DESKTOP = bool(os.environ.get("ALIGNNER_DESKTOP"))
+
+
+def save_folder(name: str) -> Path:
+    """Documents/Alignner/<name>_<time> (desktop app: results go straight to disk)."""
+    docs = Path.home() / "Documents"
+    base = (docs if docs.exists() else Path.home()) / "Alignner"
+    out = base / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def open_folder(p: Path) -> None:
+    try:
+        if os.name == "nt":
+            os.startfile(str(p))                      # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p)])
+    except Exception:  # noqa: BLE001
+        pass
 
 # Newer Streamlit replaced use_container_width with width="stretch".
 _ver = tuple(int(x) for x in st.__version__.split(".")[:2] if x.isdigit())
@@ -466,6 +492,14 @@ with t_export:
             c[1].download_button("⬇️ Sparse point cloud (.ply)", ss["export_ply"], "sparse_points.ply")
             c[2].download_button("⬇️ Report (.json)", (out_dir / "alignner_report.json").read_bytes(), "alignner_report.json")
             st.caption("Unzip, then open the `colmap` folder in Brush. It contains `images/` and `sparse/0/`.")
+            if DESKTOP:
+                if st.button("📂 Save to folder & open it", type="primary", key="save_export"):
+                    dst = save_folder("brush_project")
+                    shutil.copytree(out_dir, dst, dirs_exist_ok=True)
+                    ss["saved_export"] = str(dst)
+                    open_folder(dst)
+                if ss.get("saved_export"):
+                    st.info(f"Saved to {ss['saved_export']} — open this folder in Brush (it has `images/` and `sparse/0/`).")
 
 st.markdown("---")
 st.caption("Alignner · incremental SfM + bundle adjustment · RootSIFT · MAGSAC · Schur-complement LM · COLMAP export")
@@ -497,4 +531,12 @@ with t_clean:
     if ss.get("clean_out"):
         name, data_, text = ss["clean_out"]
         st.success(text)
-        st.download_button("⬇️ Clean splat (.ply)", data_, name, type="primary")
+        cc = st.columns(2)
+        cc[0].download_button("⬇️ Clean splat (.ply)", data_, name, type="primary")
+        if DESKTOP and cc[1].button("📂 Save to folder & open it", key="save_clean"):
+            dst = save_folder("clean_splat")
+            (dst / name).write_bytes(data_)
+            ss["saved_clean"] = str(dst / name)
+            open_folder(dst)
+        if ss.get("saved_clean"):
+            st.info(f"Saved to {ss['saved_clean']}")
