@@ -382,8 +382,9 @@ def fuse_depth_maps(rec: Reconstruction, clouds: List[Tuple[int, np.ndarray, np.
     return np.concatenate(out_P), np.concatenate(out_C), np.concatenate(out_n)
 
 
-def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, step: int = 2,
-            voxel: Optional[float] = None, min_views: int = 2, refine: bool = True,
+def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, step: int = 1,
+            voxel: Optional[float] = None, min_views: int = 2, refine: bool = True, min_ncc: float = 0.45,
+            voxels_across: int = 1000,
             progress: Optional[Callable[[float, str], None]] = None) -> DenseCloud:
     """Stereo depth for every photo → multi-view fusion → photometric refinement.
 
@@ -411,7 +412,7 @@ def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, st
             for i in [ref] + neigh[ref]:
                 if i not in cache:
                     cache[i] = _pinhole_gray(rec, i, sc)
-            out = _plane_sweep(rec, ref, neigh[ref], sweep_side, step, planes=planes, cache=cache)
+            out = _plane_sweep(rec, ref, neigh[ref], sweep_side, step, planes=planes, min_ncc=min_ncc, cache=cache)
         except (cv2.error, MemoryError, ValueError):
             out = None                                 # one awkward photo must not stop the cloud
         if out is not None and len(out[0]):
@@ -438,7 +439,7 @@ def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, st
     sparse = np.array([t.xyz for t in rec.points])
     lo, hi = np.percentile(sparse, 2, axis=0), np.percentile(sparse, 98, axis=0)
     ext = float(np.max(hi - lo)) or 1.0
-    vox = voxel or ext / 500.0
+    vox = voxel or ext / float(voxels_across)
     pad = (hi - lo) * 0.3
     inside = np.all((P > lo - pad) & (P < hi + pad), axis=1)
     P, C, sup = P[inside].astype(np.float64), C[inside].astype(np.float64), sup[inside]
