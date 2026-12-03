@@ -73,3 +73,19 @@ def test_brush_cloud_even_and_on_target(tmp_path):
     assert clump < 0.07, clump
     F, FC, added = fill_small_gaps(E, EC, vox)
     assert added > 0 and len(F) == len(E) + added and np.all(np.abs(F[:, 2]) < 1e-5)
+
+
+def test_depth_map_of_a_view_that_sees_nothing():
+    # real phone set: one pair's points fell outside its photo and fusion crashed
+    from types import SimpleNamespace
+    from src.dense import _depth_map
+    from src.sfm import Camera, View
+    cam = Camera(id=1, width=640, height=480, f=500.0, cx=320.0, cy=240.0)
+    view = View(id=0, path="x", camera_id=1, keypoints=np.zeros((0, 2)), descriptors=np.zeros((0, 128)),
+                colors=np.zeros((0, 3), np.uint8), rvec=np.zeros(3), tvec=np.zeros(3))
+    rec = SimpleNamespace(views=[view], cameras={1: cam})
+    behind = np.array([[0.0, 0.0, -5.0], [1.0, 0.0, -3.0]], np.float32)       # all behind the camera
+    m = _depth_map(rec, 0, behind, 320)
+    assert np.isinf(m.depth).all()
+    m = _depth_map(rec, 0, np.zeros((0, 3), np.float32), 320)
+    assert np.isinf(m.depth).all()

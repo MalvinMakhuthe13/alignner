@@ -207,10 +207,23 @@ def _depth_map(rec: Reconstruction, vid: int, P: np.ndarray, map_side: int) -> _
     zo, Po = z[ok], P[ok]
     order = np.lexsort((zo, cell))                 # nearest point per pixel
     cs = cell[order]
-    first = np.r_[True, cs[1:] != cs[:-1]]
     depth = np.full(h * w, np.inf, np.float32); xyz = np.zeros((h * w, 3), np.float32)
-    depth[cs[first]] = zo[order][first]; xyz[cs[first]] = Po[order][first]
+    if len(cs):                                    # a view may see none of these points
+        first = np.r_[True, cs[1:] != cs[:-1]]
+        depth[cs[first]] = zo[order][first]; xyz[cs[first]] = Po[order][first]
     return _DepthMap(vid, K, D, R, t, depth.reshape(h, w), xyz.reshape(h, w, 3))
+
+
+def _lands_in_view(rec: Reconstruction, vid: int, P: np.ndarray, min_share: float = 0.5) -> bool:
+    """A stereo pair's points must project into its own reference photo, in
+    front of the camera; otherwise the pair's geometry went wrong."""
+    v = rec.views[vid]; c = rec.cameras[v.camera_id]
+    R, t = _pose(v)
+    K = np.array([[c.f, 0, c.cx], [0, c.f, c.cy], [0, 0, 1.0]])
+    sub = P[:: max(1, len(P) // 5000)].astype(np.float64)
+    u, vv, z = _project(sub, R, t, K, np.array([c.k, c.k2]))
+    ok = (z > 1e-6) & np.isfinite(u) & np.isfinite(vv) & (u >= 0) & (u < c.width) & (vv >= 0) & (vv < c.height)
+    return float(ok.mean()) >= min_share
 
 
 def fuse_depth_maps(rec: Reconstruction, clouds: List[Tuple[int, np.ndarray, np.ndarray]], *,
@@ -273,7 +286,7 @@ def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, st
             out = None                                 # one awkward pair must not stop the cloud
         if out is None:
             skipped += 1
-        if out is not None and not isinstance(out, str) and len(out[0]):
+        if out is not None and not isinstance(out, str) and len(out[0]) and _lands_in_view(rec, ref, out[0]):
             clouds.append((ref, out[0], out[1]))
         pr(0.5 * (n + 1) / len(pairs), f"Dense matching {n + 1}/{len(pairs)} pairs")
     if not clouds:
