@@ -214,6 +214,8 @@ class IncrementalSfM:
         sequential_window: int = 12,
         focal_px: Optional[float] = None,
         affine="auto",
+        guided: bool = True,
+        complete: bool = True,
         progress: Optional[Callable[[float, str], None]] = None,
     ):
         self.detector_name = detector.lower()
@@ -227,6 +229,8 @@ class IncrementalSfM:
         self.sequential_window = sequential_window
         self.focal_override = focal_px
         self.affine_mode = affine            # True / False / "auto"
+        self.guided = guided                 # epipolar-guided matching after verification
+        self.complete = complete             # track completion before the final refinement
         self.affine = affine is True
         self._progress = progress
         self.log: List[str] = []
@@ -492,6 +496,54 @@ class IncrementalSfM:
             m = m[np.sort(first)]
         return m
 
+    def _guided(self, views, g: TwoViewGeometry, index, desc, k: int = 8, px: float = 1.0,
+                ratio: float = 0.8) -> TwoViewGeometry:
+        """Guided matching: once a pair's geometry is known, a feature can only
+        match along its epipolar line in the other photo. Among descriptor
+        neighbours on that line, the best must still beat the runner-up, but
+        look-alikes elsewhere (repeating floors, tiles, fabric) no longer
+        count as ambiguity — many more true matches survive."""
+        i, j = g.i, g.j
+        pi, pj = views[i].keypoints, views[j].keypoints
+        F, _ = cv2.findFundamentalMat(pi[g.matches[:, 0]], pj[g.matches[:, 1]], cv2.FM_LMEDS)
+        if F is None or F.shape != (3, 3):
+            return g
+
+        def one_way(idx_b, d_a, pa, pb, Fab):
+            nn, dd = idx_b.knnSearch(d_a, k, params=dict(checks=64))
+            nn = nn.astype(np.int64)
+            la = np.c_[pa, np.ones(len(pa))] @ Fab.T                    # epipolar lines in b
+            la /= np.linalg.norm(la[:, :2], axis=1, keepdims=True) + 1e-12
+            pbn = pb[nn]                                                   # (n,k,2)
+            dist = np.abs(la[:, None, 0] * pbn[..., 0] + la[:, None, 1] * pbn[..., 1] + la[:, None, 2])
+            on = dist < px
+            dd = np.where(on, dd, np.inf)
+            o = np.argsort(dd, axis=1)
+            best = o[:, 0]; second = o[:, 1]
+            r = np.arange(len(nn))
+            d1, d2 = dd[r, best], dd[r, second]
+            # runner-up on the line at the same spot (affine duplicates) doesn't count
+            same = np.linalg.norm(pbn[r, best] - pbn[r, second], axis=1) < 3.0
+            d2 = np.where(same, np.inf, d2)
+            ok = np.isfinite(d1) & (d1 < (ratio ** 2) * d2)
+            return np.where(ok, nn[r, best], -1)
+
+        ab = one_way(index[j], desc[i], pi, pj, F)
+        ba = one_way(index[i], desc[j], pj, pi, F.T)
+        a = np.nonzero(ab >= 0)[0]
+        b = ab[a]
+        mutual = ba[b] == a
+        if self.affine:                                                    # same spot, other description
+            mutual |= np.linalg.norm(pi[np.maximum(ba[b], 0)] - pi[a], axis=1) < 3.0
+        new = np.stack([a[mutual], b[mutual]], 1)
+        allm = np.unique(np.vstack([g.matches, new]), axis=0)
+        # one partner per feature on each side (keep the original matches first)
+        _, fi = np.unique(allm[:, 0], return_index=True); allm = allm[np.sort(fi)]
+        _, fj = np.unique(allm[:, 1], return_index=True); allm = allm[np.sort(fj)]
+        if len(allm) <= len(g.matches):
+            return g
+        return TwoViewGeometry(i, j, allm, len(allm), g.h_ratio)
+
     def _verify_pair(self, cameras, views, i, j, m) -> Optional[TwoViewGeometry]:
         vi, vj = views[i], views[j]
         if len(m) < self.min_inliers:
@@ -541,7 +593,10 @@ class IncrementalSfM:
                     mm = self._flann_matches(index[j], desc[i], index[i], desc[j], views[i].keypoints, views[j].keypoints)
                 else:
                     mm = self._flann_matches(index[j], desc[i], index[i], desc[j])
-                return self._verify_pair(cameras, views, i, j, mm)
+                g = self._verify_pair(cameras, views, i, j, mm)
+                if g is not None and self.guided:
+                    g = self._guided(views, g, index, desc)
+                return g
 
             workers = max(1, min(8, (os.cpu_count() or 2)))
             # progress is reported here, on the calling thread: UIs such as
@@ -730,6 +785,52 @@ class IncrementalSfM:
         return None
 
     # -- 7 triangulation -----------------------------------------------------
+    def complete_tracks(self, cams, views, tracks, radius: float = 3.0, max_desc: float = 0.35) -> int:
+        """Track completion: project every 3D point into every placed photo that
+        doesn't use it yet, and attach the feature found right there if it
+        looks like the point (descriptor close to the track's own). Points are
+        then seen — and pinned down — by more photos, like professional
+        pipelines do after matching."""
+        from scipy.spatial import cKDTree
+        reg = [v for v in views if v.registered]
+        used = {v.id: np.zeros(len(v.keypoints), bool) for v in reg}
+        for t in tracks:
+            for vid, k in t.obs.items():
+                if vid in used:
+                    used[vid][k] = True
+        live = [t for t in tracks if t.xyz is not None]
+        if not live:
+            return 0
+        X = np.array([t.xyz for t in live])
+        # one reference descriptor per track (its first observation)
+        ref = np.array([views[next(iter(t.obs))].descriptors[t.obs[next(iter(t.obs))]] for t in live], np.float32)
+        added = 0
+        for v in reg:
+            cam = cams[v.camera_id]
+            px, depth = project(cam, v.rvec, v.tvec, X)
+            inside = (depth > 1e-6) & (px[:, 0] >= 0) & (px[:, 0] < cam.width) & (px[:, 1] >= 0) & (px[:, 1] < cam.height)
+            cand = np.array([i for i in np.nonzero(inside)[0] if v.id not in live[i].obs], np.int64)
+            if not len(cand):
+                continue
+            tree = cKDTree(v.keypoints)
+            d, nb = tree.query(px[cand], k=4, distance_upper_bound=radius)
+            best_k = np.full(len(cand), -1); best_d = np.full(len(cand), np.inf)
+            for c in range(nb.shape[1]):
+                kk = nb[:, c]; ok = np.isfinite(d[:, c]) & (kk < len(v.keypoints))
+                if not ok.any():
+                    continue
+                dd = np.full(len(cand), np.inf)
+                dd[ok] = np.linalg.norm(v.descriptors[kk[ok]].astype(np.float32) - ref[cand[ok]], axis=1)
+                better = ok & (dd < best_d) & ~used[v.id][np.where(ok, kk, 0)]
+                best_d[better] = dd[better]; best_k[better] = kk[better]
+            take = (best_k >= 0) & (best_d < max_desc)
+            # a feature may be claimed by one track only (the closest descriptor wins)
+            order = np.argsort(best_d[take])
+            for ti, kk in zip(cand[take][order], best_k[take][order]):
+                if not used[v.id][kk]:
+                    live[ti].obs[v.id] = int(kk); used[v.id][kk] = True; added += 1
+        return added
+
     def triangulate(self, cams, views, tracks, only_new: bool = True) -> int:
         P = {}
         for v in views:
@@ -1120,6 +1221,9 @@ class IncrementalSfM:
                 since_global = 0
             self._p(0.5 + 0.45 * nreg / n_total, f"Registered {nreg}/{n_total} images")
         # final refinement: converged tightly (intermediate ones stop at 0.1 % gain)
+        if self.complete:
+            added = self.complete_tracks(cams, views, tracks)
+            self._note(f"track completion: {added:,} more observations of existing points")
         for _ in range(2):
             self.bundle_adjust(cams, views, tracks, max_nfev=80, tol=1e-5)
             self.filter_points(cams, views, tracks)
