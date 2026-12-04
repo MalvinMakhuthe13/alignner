@@ -37,7 +37,13 @@ class Splats:
         self.colour = np.clip(SH_C0 * sp["f_dc"].astype(np.float64) + 0.5, 0, 1)
         self.opa_logit = sp["opacity"].astype(np.float64)
         self.size = np.zeros(len(self.xyz))                               # extra log-size, learned
+        self.xyz0 = self.xyz.copy()
+        self.pos_u = np.zeros((len(self.xyz), 3))                          # offset in units of the splat's own size
+        self.unit = np.exp(np.sort(self.log_scale, axis=1)[:, 1:].mean(1))  # its disc radius
         self._R = _rotmats(self.rot / np.linalg.norm(self.rot, axis=1, keepdims=True))
+
+    def set_pos(self) -> None:
+        self.xyz = self.xyz0 + self.pos_u * self.unit[:, None]
 
     def to_dict(self) -> Dict[str, np.ndarray]:
         sc = self.log_scale + self.size[:, None]
@@ -73,7 +79,7 @@ def _fragments(s: Splats, K, R, t, w, h, rmax: int = 10):
     lam = 0.5 * (a + d) + np.sqrt(np.maximum(0.25 * (a - d) ** 2 + b * b, 0))
     rad = np.minimum(np.ceil(3 * np.sqrt(lam)), rmax).astype(np.int64)
     opa = 1.0 / (1.0 + np.exp(-s.opa_logit[idx]))
-    P, A, Pw, Sid, Z, E = [], [], [], [], [], []
+    P, A, Pw, Sid, Z, E, QX, QY = [], [], [], [], [], [], [], []
     for r in np.unique(rad):
       gall = np.nonzero(rad == r)[0]
       off = np.arange(-r, r + 1)
@@ -90,14 +96,19 @@ def _fragments(s: Splats, K, R, t, w, h, rmax: int = 10):
         rows = np.nonzero(ok)[0]
         P.append((py[ok] * w + px[ok]).astype(np.int64)); A.append(al[ok]); Pw.append(pw[ok])
         Sid.append(idx[g][rows]); Z.append(zs[g][rows]); E.append(0.3 * (qx * qx + qy * qy)[ok])
+        QX.append(qx[ok]); QY.append(qy[ok])
     pix = np.concatenate(P)
     if not len(pix):
         return None
     al = np.concatenate(A); pw = np.concatenate(Pw); sid = np.concatenate(Sid); fz = np.concatenate(Z)
-    e = np.concatenate(E)
+    e = np.concatenate(E); qx = np.concatenate(QX); qy = np.concatenate(QY)
     o = np.lexsort((fz, pix))
     # d p / d m (exact with the 0.3 px low-pass): −2p − 0.3·|Σ'⁻¹d|²
-    return pix[o], np.minimum(al[o], 0.99), -2.0 * pw[o] - e[o], sid[o]
+    # d p / d μ2D = Σ'⁻¹ d = q   (moving the centre towards the pixel raises p)
+    # d μ2D / d X_world = J R  (per splat, rows 2×3)
+    Jw = np.zeros((len(s.xyz), 2, 3))
+    Jw[idx] = J @ R
+    return pix[o], np.minimum(al[o], 0.99), -2.0 * pw[o] - e[o], sid[o], qx[o], qy[o], Jw
 
 
 def _composite(pix, al, col, npx, bg):
@@ -141,6 +152,7 @@ class _Adam:
 
 def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: int = 300, width: int = 400,
            lr_colour: float = 0.02, lr_opacity: float = 0.05, lr_size: float = 0.02, prune: float = 0.03,
+           lr_position: float = 0.02, max_move: float = 3.0,
            seed: int = 0, crop: int = 0,
            progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Adjust colour, opacity and size of every splat to match the training photos."""
@@ -148,6 +160,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
     s = Splats(sp)
     n = len(s.xyz)
     opt_c, opt_o, opt_s = _Adam((n, 3), lr_colour), _Adam((n,), lr_opacity), _Adam((n,), lr_size)
+    opt_p = _Adam((n, 3), lr_position)
     rng = np.random.default_rng(seed)
     photos = {}
     for i in train:
@@ -173,7 +186,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         fr = _fragments(s, K, scene.R[i], scene.t[i], w, h)
         if fr is None:
             continue
-        pix, al, dpdm, sid = fr
+        pix, al, dpdm, sid, qx, qy, Jw = fr
         col = s.colour[sid]
         img, T, wgt, after = _composite(pix, al, col, h * w, 0.0)
         res = img - gt.reshape(-1, 3)
@@ -188,10 +201,18 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         o_ = 1.0 / (1.0 + np.exp(-s.opa_logit[sid]))
         g_logit = dalpha * al * (1 - o_)
         g_m = dalpha * al * dpdm
+        # position: α depends on the projected centre; moving in units of the splat's size
+        ga = dalpha * al
+        gX = ga[:, None] * (qx[:, None] * Jw[sid, 0] + qy[:, None] * Jw[sid, 1])
         rows, inv = np.unique(sid, return_inverse=True)
         Gc = np.stack([np.bincount(inv, weights=gc[:, ch]) for ch in range(3)], 1)
         Go = np.bincount(inv, weights=g_logit); Gm = np.bincount(inv, weights=g_m)
+        Gp = np.stack([np.bincount(inv, weights=gX[:, ch]) for ch in range(3)], 1) * s.unit[rows][:, None]
         opt_c.step(s.colour, Gc, rows); opt_o.step(s.opa_logit, Go, rows); opt_s.step(s.size, Gm, rows)
+        if lr_position > 0:
+            opt_p.step(s.pos_u, Gp, rows)
+            np.clip(s.pos_u, -max_move, max_move, out=s.pos_u)
+            s.xyz[rows] = s.xyz0[rows] + s.pos_u[rows] * s.unit[rows][:, None]
         np.clip(s.colour, 0, 1, out=s.colour)
         np.clip(s.size, -1.5, 0.4, out=s.size)
         if (k + 1) % 10 == 0:
