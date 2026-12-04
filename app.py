@@ -403,10 +403,11 @@ with t_scene:
         precise = st.toggle("Precise surfaces (photo-consistency refinement)", True,
                             help="About 5× more accurate surfaces; takes a few times longer.")
         if st.button("Build dense cloud", type="primary"):
-            side, step = {"Preview": (700, 3), "Normal": (1000, 2), "High": (1600, 1)}[dq]
+            # (photo size, pixel step, point spacing across the scene)
+            side, step, vox_n = {"Preview": (700, 2, 500), "Normal": (1000, 1, 1000), "High": (1600, 1, 1400)}[dq]
             bar = st.progress(0.0)
             try:
-                ss["dense"] = densify(rec, max_side=side, step=step, refine=precise, progress=lambda f, m: bar.progress(min(1.0, f), m))
+                ss["dense"] = densify(rec, max_side=side, step=step, voxels_across=vox_n, refine=precise, progress=lambda f, m: bar.progress(min(1.0, f), m))
                 ss["dense_log_len"] = len(log)
                 log.append(f"Dense cloud: {len(ss['dense']):,} points from {ss['dense'].pairs_used} photo pairs")
             except ValueError as e:
