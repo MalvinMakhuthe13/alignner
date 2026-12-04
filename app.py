@@ -223,7 +223,8 @@ def set_rec(rec, out_dir):
 
 
 # ─────────────────────────────────────────── tabs
-t_in, t_align, t_inspect, t_scene, t_export, t_clean = st.tabs(["① Inputs", "② Align", "③ Inspect", "④ Scene", "⑤ Export", "⑥ Clean splats"])
+t_in, t_align, t_inspect, t_scene, t_export, t_splat, t_clean = st.tabs(
+    ["① Inputs", "② Align", "③ Inspect", "④ Scene", "⑤ Export", "⑥ Make splats", "⑦ Clean splats"])
 
 with t_in:
     st.markdown('<div class="an-step">Add the photos (or a video) of one subject or site. 60–80 % overlap between neighbouring shots works best.</div>', unsafe_allow_html=True)
@@ -517,6 +518,91 @@ with t_export:
 st.markdown("---")
 st.caption("Alignner · incremental SfM + bundle adjustment · RootSIFT · MAGSAC · Schur-complement LM · COLMAP export")
 
+
+with t_splat:
+    st.markdown('<div class="an-step">Alignner makes the splats itself from the exported COLMAP folder — the same '
+                'folder Brush trains on — so the two can be compared fairly. Every point of the dense cloud becomes a '
+                'flat disc on the surface, coloured from the photos; polishing then trains colour, opacity, size and '
+                'position against the photos on the CPU.</div>', unsafe_allow_html=True)
+    exp_dir = Path(ss["out_dir"]) if ss.get("out_dir") else None
+    if not ss.get("export_zip") or exp_dir is None or not exp_dir.exists():
+        st.info("Prepare the export in ⑤ first (with the dense cloud built in ④ for solid splats).")
+    else:
+        if not (exp_dir / "dense_points.ply").exists():
+            st.warning("This export has no dense cloud — splats will be thin. Build the dense cloud in ④ Scene and "
+                       "prepare the export again.")
+        c1, c2 = st.columns(2)
+        quality = c1.radio("Quality", ["Quick (seconds)", "Polished", "Polished — long"], index=1,
+                           help="Polishing trains every splat against the photos on the CPU. More steps = closer to the photos.")
+        steps = {"Quick (seconds)": 0, "Polished": 300, "Polished — long": 1000}[quality]
+        hold = c2.toggle("Score on unseen photos", True,
+                         help="Every 8th photo is kept out of splat making and used to score the result "
+                              "(the standard test for splat trainers). Turn off to use every photo.")
+        cleanup = c2.toggle("Trim spikes", True, help="Cuts needle-shaped splats back. (Floater removal is in ⑦; "
+                                                  "on Alignner's own splats it removed splats that help.)")
+        n_pts = None
+        try:
+            from src.splat_make import read_point_ply
+            if (exp_dir / "dense_points.ply").exists():
+                n_pts = len(read_point_ply(str(exp_dir / "dense_points.ply"))[0])
+        except Exception:  # noqa: BLE001
+            pass
+        if steps and n_pts:
+            est = steps * 5 * max(0.3, n_pts / 1_000_000) / max(1, (os.cpu_count() or 2) / 2)
+            c1.caption(f"About {est / 60:.0f} min for {n_pts:,} points (estimate) · needs ~4 GB free memory")
+        other = st.file_uploader("Compare with another splat (.ply from Brush, Postshot, …) — optional", type=["ply"],
+                                 key="cmp_ply")
+        if st.button("Make splats", type="primary"):
+            from src.splat_make import splats_from_export, write_splat_ply, load_colmap
+            from src.splat_eval import score
+            bar = st.progress(0.0)
+            try:
+                sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
+                                               progress=lambda f, m: bar.progress(min(1.0, f), m))
+                out_ply = exp_dir / "alignner_splats.ply"
+                write_splat_ply(str(out_ply), sp)
+                ss["splat_out"] = {"path": str(out_ply), "info": sinfo}
+                if hold:
+                    files = {"Alignner": str(out_ply)}
+                    if other is not None:
+                        op = exp_dir / "compare_other.ply"
+                        op.write_bytes(other.getvalue())
+                        files[Path(other.name).stem] = str(op)
+                    cmp_dir = exp_dir / "splat_scores"
+                    with st.spinner("Scoring on the unseen photos…"):
+                        ss["splat_out"]["score"] = score(load_colmap(str(exp_dir)), files, width=480,
+                                                         save_dir=str(cmp_dir))
+                    ss["splat_out"]["cmp_dir"] = str(cmp_dir)
+            except ValueError as e:
+                st.error(str(e))
+        res = ss.get("splat_out")
+        if res:
+            info = res["info"]
+            if info.get("warning"):
+                st.warning(info["warning"])
+            st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
+                       f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
+                       + (f" · {info['clean']}" if info.get("clean") else ""))
+            if res.get("score"):
+                rows = [{"Splat": n, "PSNR (dB, higher = better)": round(r["psnr"], 2),
+                         "SSIM (0–1, higher = better)": round(r["ssim"], 3), "Splats": f"{r['splats']:,}"}
+                        for n, r in sorted(res["score"].items(), key=lambda x: -x[1]["psnr"])]
+                st.dataframe(rows, hide_index=True, **FULL)
+                imgs = sorted(Path(res["cmp_dir"]).glob("compare_*.jpg"))[:3]
+                if imgs:
+                    st.caption("Unseen photo │ " + " │ ".join(res["score"].keys()))
+                    for im in imgs:
+                        st.image(str(im), **FULL)
+            data = Path(res["path"]).read_bytes()
+            cc = st.columns(2)
+            cc[0].download_button("⬇️ Alignner splats (.ply)", data, "alignner_splats.ply", type="primary")
+            if DESKTOP and cc[1].button("📂 Save to folder & open it", key="save_splats"):
+                dst = save_folder("alignner_splats")
+                (dst / "alignner_splats.ply").write_bytes(data)
+                ss["saved_splats"] = str(dst)
+                open_folder(dst)
+            if ss.get("saved_splats"):
+                st.info(f"Saved to {ss['saved_splats']} — opens in Fumoca, SuperSplat or Brush.")
 
 with t_clean:
     st.markdown('<div class="an-step">After Brush has trained, drop its splat .ply here. Spikes and needles are trimmed, '

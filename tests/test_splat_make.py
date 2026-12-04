@@ -54,10 +54,10 @@ def test_polish_gradients_match_finite_differences():
     Wt = rng.normal(0, 1, (h * w, 3))
 
     def loss(s):
-        pix, al, _, sid = _fragments(s, K, R, t, w, h)
+        pix, al, _, sid = _fragments(s, K, R, t, w, h)[:4]
         return (_composite(pix, al, s.colour[sid], h * w, 0.2)[0] * Wt).sum()
     s = Splats(sp)
-    pix, al, dpdm, sid = _fragments(s, K, R, t, w, h); col = s.colour[sid]
+    pix, al, dpdm, sid, qx, qy, Jw = _fragments(s, K, R, t, w, h); col = s.colour[sid]
     _, T, wgt, after = _composite(pix, al, col, h * w, 0.2)
     g = Wt[pix]
     da = np.einsum("fc,fc->f", g, T[:, None] * col - after / (1 - al)[:, None])
@@ -70,6 +70,15 @@ def test_polish_gradients_match_finite_differences():
         for j in range(n):
             old = a[j]; a[j] = old + 1e-5; lp = loss(s); a[j] = old - 1e-5; lm = loss(s); a[j] = old
             assert abs((lp - lm) / 2e-5 - G[j]) < 1e-4 * max(1, abs(G[j])), (name, j)
+    # position: the sideways part (what one photo can tell) is exact to the
+    # shape-change term, which is ignored as in 3DGS-style trainers
+    gX = (da * al)[:, None] * (qx[:, None] * Jw[sid, 0] + qy[:, None] * Jw[sid, 1])
+    for ax in (0, 1):
+        G = np.bincount(sid, weights=gX[:, ax], minlength=n)
+        for j in range(n):
+            old = s.xyz[j, ax]; s.xyz[j, ax] = old + 1e-5; lp = loss(s); s.xyz[j, ax] = old - 1e-5; lm = loss(s)
+            s.xyz[j, ax] = old
+            assert abs((lp - lm) / 2e-5 - G[j]) < 0.05 * max(1, abs(G[j])), ("xyz", ax, j)
 
 
 def test_polish_improves_unseen_views():
@@ -87,3 +96,19 @@ def test_polish_improves_unseen_views():
         res = score(scene, {"made": td + "/a.ply", "polished": td + "/b.ply"}, width=320)
         print(res)
         assert res["polished"]["psnr"] > res["made"]["psnr"] + 0.2
+
+
+def test_splats_from_export_uses_dense_cloud_and_warns_when_thin():
+    from src.dense import write_ply
+    from src.splat_make import splats_from_export
+    with tempfile.TemporaryDirectory() as td:
+        paths, _, _ = make_scene(td + "/img", n=16)
+        rec = IncrementalSfM(max_features=4000, focal_px=1100.0).run(paths)
+        export_colmap(rec, td + "/colmap")
+        sp, info = splats_from_export(td + "/colmap")
+        assert info["source"] == "points3D" and "warning" in info          # sparse only: thin, and says so
+        cloud = densify(rec, max_side=700, step=2, voxels_across=500, refine=False)
+        write_ply(td + "/colmap/dense_points.ply", cloud)
+        sp, info = splats_from_export(td + "/colmap")
+        assert info["source"] == "dense cloud" and info["points"] == len(cloud)
+        assert info["splats"] > 0.8 * len(cloud) and info["test"] == 2

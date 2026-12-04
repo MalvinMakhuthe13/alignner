@@ -268,3 +268,75 @@ def write_splat_ply(path: str, s: Dict[str, np.ndarray]) -> None:
            "".join(f"property float {k}\n" for k in names) + "end_header\n"
     with open(path, "wb") as f:
         f.write(head.encode("ascii")); f.write(arr.tobytes())
+
+
+# ───────────────────────────────────────────── whole pipeline (app + command line)
+def read_point_ply(path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """x y z red green blue binary PLY (Alignner's dense / Brush-ready clouds)."""
+    data = Path(path).read_bytes()
+    end = data.index(b"end_header\n") + len(b"end_header\n")
+    rec = np.frombuffer(data[end:], dtype=[("p", "<f4", 3), ("c", "u1", 3)])
+    return rec["p"].astype(np.float64), rec["c"].copy()
+
+
+MIN_POINTS = 50_000
+
+
+def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = True, clean: bool = True,
+                       progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
+    """COLMAP export folder → finished splats. Uses the export's dense cloud
+    (dense_points.ply) when it has one, otherwise points3D. Returns
+    (splats, info); info["warning"] says when there are too few points to
+    expect good splats."""
+    pr = progress or (lambda f, m: None)
+    scene = load_colmap(folder)
+    info: dict = {"source": "points3D"}
+    dense = Path(folder) / "dense_points.ply"
+    if dense.exists():
+        P, C = read_point_ply(str(dense))
+        if len(P) > len(scene.xyz):
+            scene.xyz, scene.rgb = P, C
+            info["source"] = "dense cloud"
+    info["points"] = len(scene.xyz)
+    if len(scene.xyz) < MIN_POINTS:
+        info["warning"] = (f"Only {len(scene.xyz):,} points: splats will have gaps. Build the dense cloud in "
+                           "④ Scene and export again for solid splats.")
+    train, test = split_views(len(scene.names), 8 if hold_out else 0)
+    info["train"], info["test"] = len(train), len(test)
+    sp = make_splats(scene, train, progress=lambda f, m: pr(0.3 * f, m))
+    if polish_steps:
+        from .splat_polish import polish
+        sp = polish(scene, sp, train, steps=polish_steps, width=480, crop=200,
+                    progress=lambda f, m: pr(0.3 + 0.65 * f, m))
+    if clean:
+        from .splat_clean import clean_splats
+        arr = _as_struct(sp)
+        # spikes only: floater removal deleted splats that help (−0.8 dB on the real cap set)
+        cl, rep = clean_splats(arr, strength=60, remove_floaters=False)
+        sp = _from_struct(cl)
+        info["clean"] = rep.as_text()
+    info["splats"] = len(sp["xyz"])
+    pr(1.0, f"{len(sp['xyz']):,} splats")
+    return sp, info
+
+
+_NAMES = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
+          "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+
+
+def _as_struct(s: Dict[str, np.ndarray]) -> np.ndarray:
+    arr = np.zeros(len(s["xyz"]), dtype=[(k, "<f4") for k in _NAMES])
+    arr["x"], arr["y"], arr["z"] = s["xyz"].T
+    arr["nx"], arr["ny"], arr["nz"] = s["normal"].T
+    arr["f_dc_0"], arr["f_dc_1"], arr["f_dc_2"] = s["f_dc"].T
+    arr["opacity"] = s["opacity"]
+    arr["scale_0"], arr["scale_1"], arr["scale_2"] = s["scale"].T
+    arr["rot_0"], arr["rot_1"], arr["rot_2"], arr["rot_3"] = s["rot"].T
+    return arr
+
+
+def _from_struct(a: np.ndarray) -> Dict[str, np.ndarray]:
+    st = lambda *k: np.stack([a[x] for x in k], 1)
+    return {"xyz": st("x", "y", "z"), "normal": st("nx", "ny", "nz"), "f_dc": st("f_dc_0", "f_dc_1", "f_dc_2"),
+            "opacity": a["opacity"].copy(), "scale": st("scale_0", "scale_1", "scale_2"),
+            "rot": st("rot_0", "rot_1", "rot_2", "rot_3")}
