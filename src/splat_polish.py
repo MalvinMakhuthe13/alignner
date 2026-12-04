@@ -1,0 +1,201 @@
+"""
+Polish splats against the training photos — CPU, NumPy only.
+
+The splats from splat_make.py sit on the right surfaces but their colour,
+opacity and size are first guesses. This pass renders them from one training
+photo at a time, compares with the photo, and nudges every splat that
+contributed (Adam on per-splat colour, opacity and size), like a splat
+trainer — but starting from a finished surface, so far fewer steps are
+needed. Held-out photos are never used.
+
+The renderer is the same as src/splat_eval.render (EWA projection, depth-
+sorted alpha compositing), written so it also returns what the backward
+pass needs:
+
+    C = Σ_k T_k α_k c_k + T_{K+1} bg,     T_k = Π_{i<k} (1 − α_i)
+    ∂C/∂c_k = T_k α_k
+    ∂C/∂α_k = T_k c_k − S_k / (1 − α_k),   S_k = Σ_{i>k} T_i α_i c_i + T_{K+1} bg
+    α_k = o · exp(p),  p = −½ dᵀ Σ'⁻¹ d,  and scaling the splat by e^m makes p ≈ p₀ e^(−2m)
+"""
+from __future__ import annotations
+
+from typing import Callable, Dict, List, Optional
+
+import cv2
+import numpy as np
+
+from .splat_eval import _rotmats
+from .splat_make import SH_C0, Scene
+
+
+class Splats:
+    def __init__(self, sp: Dict[str, np.ndarray]):
+        self.xyz = sp["xyz"].astype(np.float64)
+        self.normal = sp.get("normal", np.zeros_like(self.xyz)).astype(np.float32)
+        self.rot = sp["rot"].astype(np.float64)
+        self.log_scale = sp["scale"].astype(np.float64)                   # log σ per axis
+        self.colour = np.clip(SH_C0 * sp["f_dc"].astype(np.float64) + 0.5, 0, 1)
+        self.opa_logit = sp["opacity"].astype(np.float64)
+        self.size = np.zeros(len(self.xyz))                               # extra log-size, learned
+        self._R = _rotmats(self.rot / np.linalg.norm(self.rot, axis=1, keepdims=True))
+
+    def to_dict(self) -> Dict[str, np.ndarray]:
+        sc = self.log_scale + self.size[:, None]
+        return {"xyz": self.xyz.astype(np.float32), "normal": self.normal,
+                "f_dc": ((np.clip(self.colour, 0, 1) - 0.5) / SH_C0).astype(np.float32),
+                "opacity": self.opa_logit.astype(np.float32), "scale": sc.astype(np.float32),
+                "rot": self.rot.astype(np.float32)}
+
+
+def _fragments(s: Splats, K, R, t, w, h, rmax: int = 10):
+    """Everything the forward and backward passes need, per (pixel, splat) fragment."""
+    Xc = s.xyz @ R.T + t
+    z = Xc[:, 2]
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    zz = np.maximum(z, 1e-6)
+    u = fx * Xc[:, 0] / zz + cx; v = fy * Xc[:, 1] / zz + cy
+    vis = (z > 0.01) & (u > -rmax) & (u < w + rmax) & (v > -rmax) & (v < h + rmax)
+    idx = np.nonzero(vis)[0]
+    if not len(idx):
+        return None
+    Xs, zs, us, vs = Xc[idx], z[idx], u[idx], v[idx]
+    S = np.exp(s.log_scale[idx] + s.size[idx][:, None])
+    M = R @ s._R[idx] * S[:, None, :]
+    cov = M @ np.transpose(M, (0, 2, 1))
+    J = np.zeros((len(idx), 2, 3))
+    J[:, 0, 0] = fx / zs; J[:, 0, 2] = -fx * Xs[:, 0] / zs ** 2
+    J[:, 1, 1] = fy / zs; J[:, 1, 2] = -fy * Xs[:, 1] / zs ** 2
+    c2 = J @ cov @ np.transpose(J, (0, 2, 1))
+    c2[:, 0, 0] += 0.3; c2[:, 1, 1] += 0.3
+    a, b, d = c2[:, 0, 0], c2[:, 0, 1], c2[:, 1, 1]
+    det = a * d - b * b
+    ia, ib, id_ = d / det, -b / det, a / det
+    lam = 0.5 * (a + d) + np.sqrt(np.maximum(0.25 * (a - d) ** 2 + b * b, 0))
+    rad = np.minimum(np.ceil(3 * np.sqrt(lam)), rmax).astype(np.int64)
+    opa = 1.0 / (1.0 + np.exp(-s.opa_logit[idx]))
+    P, A, Pw, Sid, Z, E = [], [], [], [], [], []
+    for r in np.unique(rad):
+      gall = np.nonzero(rad == r)[0]
+      off = np.arange(-r, r + 1)
+      ox, oy = np.meshgrid(off, off); ox, oy = ox.ravel(), oy.ravel()
+      chunk = max(1, 3_000_000 // len(ox))                  # bounded memory per pass
+      for c0 in range(0, len(gall), chunk):
+        g = gall[c0:c0 + chunk]
+        px = np.round(us[g])[:, None] + ox[None, :]; py = np.round(vs[g])[:, None] + oy[None, :]
+        dx = px - us[g][:, None]; dy = py - vs[g][:, None]
+        pw = -0.5 * (ia[g][:, None] * dx * dx + 2 * ib[g][:, None] * dx * dy + id_[g][:, None] * dy * dy)
+        al = opa[g][:, None] * np.exp(pw)
+        qx = ia[g][:, None] * dx + ib[g][:, None] * dy; qy = ib[g][:, None] * dx + id_[g][:, None] * dy
+        ok = (al > 1 / 255) & (px >= 0) & (px < w) & (py >= 0) & (py < h)
+        rows = np.nonzero(ok)[0]
+        P.append((py[ok] * w + px[ok]).astype(np.int64)); A.append(al[ok]); Pw.append(pw[ok])
+        Sid.append(idx[g][rows]); Z.append(zs[g][rows]); E.append(0.3 * (qx * qx + qy * qy)[ok])
+    pix = np.concatenate(P)
+    if not len(pix):
+        return None
+    al = np.concatenate(A); pw = np.concatenate(Pw); sid = np.concatenate(Sid); fz = np.concatenate(Z)
+    e = np.concatenate(E)
+    o = np.lexsort((fz, pix))
+    # d p / d m (exact with the 0.3 px low-pass): −2p − 0.3·|Σ'⁻¹d|²
+    return pix[o], np.minimum(al[o], 0.99), -2.0 * pw[o] - e[o], sid[o]
+
+
+def _composite(pix, al, col, npx, bg):
+    """Front-to-back compositing with the quantities the backward pass needs."""
+    la = np.log1p(-al)
+    start = np.r_[True, pix[1:] != pix[:-1]]
+    seg = np.cumsum(start) - 1
+    first = np.nonzero(start)[0]
+    cs = np.cumsum(la)
+    T = np.exp(cs - la - (cs[first] - la[first])[seg])               # transmittance in front of each fragment
+    wgt = T * al
+    img = np.zeros((npx, 3))
+    for ch in range(3):
+        img[:, ch] = np.bincount(pix, weights=wgt * col[:, ch], minlength=npx)
+    Tend = np.ones(npx)
+    Tend[pix[first]] = np.exp(np.bincount(seg, weights=la))
+    img += Tend[:, None] * bg
+    # S_k: what is drawn behind fragment k (incl. background), per channel
+    after = np.zeros((len(pix), 3))
+    for ch in range(3):
+        c = wgt * col[:, ch]
+        tot = np.bincount(seg, weights=c)
+        incl = np.cumsum(c)
+        before_incl = incl - (incl[first] - c[first])[seg]           # Σ_{i≤k} within the pixel
+        after[:, ch] = tot[seg] - before_incl + Tend[pix] * bg
+    return img, T, wgt, after
+
+
+class _Adam:
+    def __init__(self, shape, lr):
+        self.m = np.zeros(shape); self.v = np.zeros(shape); self.lr = lr; self.t = np.zeros(shape[0])
+
+    def step(self, p, g, rows, b1=0.9, b2=0.999):
+        self.t[rows] += 1
+        self.m[rows] = b1 * self.m[rows] + (1 - b1) * g
+        self.v[rows] = b2 * self.v[rows] + (1 - b2) * g * g
+        tt = self.t[rows].reshape((-1,) + (1,) * (g.ndim - 1))
+        mh = self.m[rows] / (1 - b1 ** tt); vh = self.v[rows] / (1 - b2 ** tt)
+        p[rows] -= self.lr * mh / (np.sqrt(vh) + 1e-8)
+
+
+def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: int = 300, width: int = 400,
+           lr_colour: float = 0.02, lr_opacity: float = 0.05, lr_size: float = 0.02, prune: float = 0.03,
+           seed: int = 0, crop: int = 0,
+           progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
+    """Adjust colour, opacity and size of every splat to match the training photos."""
+    pr = progress or (lambda f, m: None)
+    s = Splats(sp)
+    n = len(s.xyz)
+    opt_c, opt_o, opt_s = _Adam((n, 3), lr_colour), _Adam((n,), lr_opacity), _Adam((n,), lr_size)
+    rng = np.random.default_rng(seed)
+    photos = {}
+    for i in train:
+        w0, h0 = scene.size[i]
+        sc = width / w0
+        img = cv2.imread(scene.paths[i], cv2.IMREAD_COLOR)
+        photos[i] = (cv2.resize(img, (width, round(h0 * sc)), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0, sc)
+    order = []
+    loss_hist = []
+    for k in range(steps):
+        if not order:
+            order = list(rng.permutation(train))
+        i = order.pop()
+        gt, sc = photos[i]
+        h, w = gt.shape[:2]
+        K = scene.K[i].copy(); K[:2] *= sc
+        if crop and crop < min(h, w):
+            # a random window: only splats inside it are rendered, so steps are much cheaper
+            x0 = int(rng.integers(0, w - crop + 1)); y0 = int(rng.integers(0, h - crop + 1))
+            K[0, 2] -= x0; K[1, 2] -= y0
+            gt = gt[y0:y0 + crop, x0:x0 + crop]
+            h = w = crop
+        fr = _fragments(s, K, scene.R[i], scene.t[i], w, h)
+        if fr is None:
+            continue
+        pix, al, dpdm, sid = fr
+        col = s.colour[sid]
+        img, T, wgt, after = _composite(pix, al, col, h * w, 0.0)
+        res = img - gt.reshape(-1, 3)
+        dC = np.sign(res) / (h * w)                                    # L1 loss
+        loss_hist.append(float(np.abs(res).mean()))
+        g_pix = dC[pix]                                                # (F,3)
+        # colour
+        gc = wgt[:, None] * g_pix
+        # alpha
+        dalpha = np.einsum("fc,fc->f", g_pix, T[:, None] * col - after / (1 - al)[:, None])
+        # alpha = o * exp(pw): d/d logit(o) = alpha * (1 - o);  d/d m = alpha * (-2 pw)
+        o_ = 1.0 / (1.0 + np.exp(-s.opa_logit[sid]))
+        g_logit = dalpha * al * (1 - o_)
+        g_m = dalpha * al * dpdm
+        rows, inv = np.unique(sid, return_inverse=True)
+        Gc = np.stack([np.bincount(inv, weights=gc[:, ch]) for ch in range(3)], 1)
+        Go = np.bincount(inv, weights=g_logit); Gm = np.bincount(inv, weights=g_m)
+        opt_c.step(s.colour, Gc, rows); opt_o.step(s.opa_logit, Go, rows); opt_s.step(s.size, Gm, rows)
+        np.clip(s.colour, 0, 1, out=s.colour)
+        np.clip(s.size, -1.5, 0.4, out=s.size)
+        if (k + 1) % 10 == 0:
+            pr((k + 1) / steps, f"Polishing {k + 1}/{steps} · photo error {np.mean(loss_hist[-10:]) * 255:.1f}")
+    keep = 1.0 / (1.0 + np.exp(-s.opa_logit)) >= prune
+    out = s.to_dict()
+    return {k_: v[keep] for k_, v in out.items()}
