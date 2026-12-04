@@ -206,7 +206,7 @@ def _pinhole_gray(rec: Reconstruction, vid: int, s: float):
 
 
 def _plane_sweep(rec: Reconstruction, ref: int, srcs: List[int], max_side: int, step: int,
-                 planes: int = 96, win: int = 7, min_ncc: float = 0.45, cache=None):
+                 planes: int = 96, win: int = 7, min_ncc: float = 0.45, cache=None, fill: bool = True):
     """Depth for the reference photo by sweeping fronto-parallel planes and
     warping its neighbours onto it (no rectification, so any camera motion
     works — sideways, forward, rolled). Cost: windowed NCC, averaged over the
@@ -278,6 +278,10 @@ def _plane_sweep(rec: Reconstruction, ref: int, srcs: List[int], max_side: int, 
     ok = (cb > min_ncc) & texture & (best > 0) & (best < planes - 1)
     # a confident minimum is a peak, not a plateau
     ok &= (c1 - 0.5 * (c0 + c2)) > 0.01
+    filled = np.zeros_like(ok)
+    if fill:
+        dinv, filled = _fill_plain(dinv, ok, G, texture, S, K, Kinv, inv[0], inv[-1])
+        ok = ok | filled
     sel = np.zeros_like(ok); sel[::step, ::step] = True
     ok &= sel
     if ok.sum() < 50:
@@ -287,7 +291,88 @@ def _plane_sweep(rec: Reconstruction, ref: int, srcs: List[int], max_side: int, 
     Xc = (pix @ Kinv.T) * zz[:, None]
     Xw = (Xc - tr) @ Rr
     C = BGR[ok][:, ::-1]
-    return Xw.astype(np.float32), C.astype(np.uint8)
+    return Xw.astype(np.float32), C.astype(np.uint8), filled[ok]
+
+
+def _sample(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Bilinear samples at many points (OpenCV maps must stay under 32767 per side)."""
+    n = len(u)
+    if not n:
+        return np.zeros(0, np.float32)
+    W = 4096; H = (n + W - 1) // W
+    mu = np.full(H * W, -1, np.float32); mv = np.full(H * W, -1, np.float32)
+    mu[:n] = u; mv[:n] = v
+    return cv2.remap(img, mu.reshape(H, W), mv.reshape(H, W), cv2.INTER_LINEAR).ravel()[:n]
+
+
+def _fill_plain(dinv: np.ndarray, ok: np.ndarray, G: np.ndarray, texture: np.ndarray, S, K: np.ndarray,
+                Kinv: np.ndarray, dmin: float, dmax: float, max_area: float = 0.15, iters: int = 250,
+                sigma: float = 6.0, max_diff: float = 10.0):
+    """Fill plain, featureless holes in a depth map (black fabric, painted
+    walls, flat colour) — places where no window can be matched.
+
+    Only holes that are enclosed (don't touch the photo border), not too big
+    and featureless are filled. Inverse depth is spread from the confident
+    pixels around the hole by colour-aware diffusion: across a flat surface
+    1/depth changes linearly in the image, and diffusion reproduces exactly
+    that, while a colour edge (object outline) stops it. Every filled pixel
+    must then look the same (local mean brightness) in at least two
+    neighbouring photos at that depth; multi-view fusion checks it again."""
+    h, w = ok.shape
+    hole = (~ok) & (~texture)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8), connectivity=4)
+    if n <= 1:
+        return dinv, np.zeros_like(ok)
+    x0, y0, ww, hh, area = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3], stats[:, 4]
+    inner = (x0 > 0) & (y0 > 0) & (x0 + ww < w) & (y0 + hh < h) & (area <= max_area * h * w) & (area >= 9)
+    inner[0] = False
+    fillable = inner[lab]
+    if not fillable.any():
+        return dinv, np.zeros_like(ok)
+    # start from a smooth guess, then colour-aware Jacobi diffusion with the good pixels held fixed
+    D = np.where(ok, dinv, 0).astype(np.float32)
+    init = cv2.inpaint(D, (~ok).astype(np.uint8), 5, cv2.INPAINT_NS)
+    D = np.where(ok, dinv, init).astype(np.float32)
+    Gs = cv2.GaussianBlur(G, (5, 5), 0)
+    def wgt(a, b):
+        return np.exp(-((a - b) / sigma) ** 2).astype(np.float32)
+    wl = np.zeros((h, w), np.float32); wr = np.zeros_like(wl); wu = np.zeros_like(wl); wd = np.zeros_like(wl)
+    wl[:, 1:] = wgt(Gs[:, 1:], Gs[:, :-1]); wr[:, :-1] = wgt(Gs[:, :-1], Gs[:, 1:])
+    wu[1:, :] = wgt(Gs[1:, :], Gs[:-1, :]); wd[:-1, :] = wgt(Gs[:-1, :], Gs[1:, :])
+    wsum = wl + wr + wu + wd + 1e-6
+    upd = fillable
+    for _ in range(iters):
+        acc = np.zeros_like(D)
+        acc[:, 1:] += wl[:, 1:] * D[:, :-1]; acc[:, :-1] += wr[:, :-1] * D[:, 1:]
+        acc[1:, :] += wu[1:, :] * D[:-1, :]; acc[:-1, :] += wd[:-1, :] * D[1:, :]
+        D = np.where(upd, acc / wsum, D)
+    cand = fillable & (D >= dmin) & (D <= dmax)
+    if not cand.any():
+        return dinv, np.zeros_like(ok)
+    # photometric check in the neighbouring photos (local mean brightness)
+    ys, xs = np.nonzero(cand)
+    z = 1.0 / D[ys, xs].astype(np.float64)
+    Xr = (np.stack([xs, ys, np.ones_like(xs)], 1).astype(np.float64) @ Kinv.T) * z[:, None]
+    box = lambda a: cv2.boxFilter(a, -1, (7, 7), normalize=True, borderType=cv2.BORDER_REFLECT)
+    mref = box(G)[ys, xs]
+    agree = np.zeros(len(ys), np.int32); seen = np.zeros(len(ys), np.int32)
+    for Gs_, Ks, R, t in S:
+        Xs = Xr @ R.T + t
+        zs = Xs[:, 2]
+        u = Ks[0, 0] * Xs[:, 0] / np.maximum(zs, 1e-6) + Ks[0, 2]
+        v = Ks[1, 1] * Xs[:, 1] / np.maximum(zs, 1e-6) + Ks[1, 2]
+        hs, ws = Gs_.shape
+        inside = (zs > 1e-6) & (u >= 3) & (u < ws - 4) & (v >= 3) & (v < hs - 4)
+        ms = box(Gs_)
+        vals = _sample(ms, u, v)
+        seen += inside
+        agree += inside & (np.abs(vals - mref) < max_diff)
+    good = (agree >= 2) & (agree >= 0.6 * np.maximum(seen, 1))
+    filled = np.zeros_like(ok)
+    filled[ys[good], xs[good]] = True
+    out = dinv.copy()
+    out[filled] = D[filled]
+    return out, filled
 
 
 # ───────────────────────────────────────────── multi-view depth fusion
@@ -358,25 +443,32 @@ def fuse_depth_maps(rec: Reconstruction, clouds: List[Tuple[int, np.ndarray, np.
     the same surface at the same depth (within rel_tol); its position becomes
     the average of all agreeing measurements. Independent errors average out,
     one-off mismatches (no agreement) are dropped."""
-    maps = [_depth_map(rec, vid, P, map_side) for vid, P, _ in clouds]
+    # Matched depth and filled depth (plain areas) get separate maps, so a
+    # filled surface can never hide or out-vote a matched one.
+    norm = [(c[0], c[1], c[2], c[3] if len(c) > 3 else np.zeros(len(c[1]), bool)) for c in clouds]
+    maps = [_depth_map(rec, vid, P[~F], map_side) for vid, P, _, F in norm]
+    fmaps = [_depth_map(rec, vid, P[F], map_side) if F.any() else None for vid, P, _, F in norm]
     out_P, out_C, out_n = [], [], []
-    for i, (vid, P, C) in enumerate(clouds):
+    for i, (vid, P, C, F) in enumerate(norm):
         X = P.astype(np.float64)
         acc = X.copy(); n = np.ones(len(X), np.int32)
-        for j, m in enumerate(maps):
+        for j in range(len(norm)):
             if j == i:
                 continue
-            u, v, z = _project(X, m.R, m.t, m.K, m.D)
-            h, w = m.depth.shape
-            ui = np.round(np.clip(np.nan_to_num(u, nan=-1.0), -1, w)).astype(np.int64)
-            vi = np.round(np.clip(np.nan_to_num(v, nan=-1.0), -1, h)).astype(np.int64)
-            ok = (z > 1e-6) & (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
-            idx = np.nonzero(ok)[0]
-            zj = m.depth[vi[idx], ui[idx]]
-            agree = np.abs(zj - z[idx]) < rel_tol * z[idx]
-            idx = idx[agree]
-            acc[idx] += m.xyz[vi[idx], ui[idx]]
-            n[idx] += 1
+            hit = np.zeros(len(X), bool)
+            for m in (maps[j], fmaps[j]):
+                if m is None:
+                    continue
+                u, v, z = _project(X, m.R, m.t, m.K, m.D)
+                h, w = m.depth.shape
+                ui = np.round(np.clip(np.nan_to_num(u, nan=-1.0), -1, w)).astype(np.int64)
+                vi = np.round(np.clip(np.nan_to_num(v, nan=-1.0), -1, h)).astype(np.int64)
+                ok = (z > 1e-6) & (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h) & ~hit
+                idx = np.nonzero(ok)[0]
+                zj = m.depth[vi[idx], ui[idx]]
+                idx = idx[np.abs(zj - z[idx]) < rel_tol * z[idx]]
+                acc[idx] += m.xyz[vi[idx], ui[idx]]
+                n[idx] += 1; hit[idx] = True
         keep = n >= 1 + min_views
         out_P.append((acc[keep] / n[keep, None]).astype(np.float32)); out_C.append(C[keep]); out_n.append(n[keep])
     return np.concatenate(out_P), np.concatenate(out_C), np.concatenate(out_n)
@@ -384,7 +476,7 @@ def fuse_depth_maps(rec: Reconstruction, clouds: List[Tuple[int, np.ndarray, np.
 
 def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, step: int = 1,
             voxel: Optional[float] = None, min_views: int = 2, refine: bool = True, min_ncc: float = 0.45,
-            voxels_across: int = 1000,
+            voxels_across: int = 1000, fill_plain: bool = False,
             progress: Optional[Callable[[float, str], None]] = None) -> DenseCloud:
     """Stereo depth for every photo → multi-view fusion → photometric refinement.
 
@@ -412,11 +504,12 @@ def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, st
             for i in [ref] + neigh[ref]:
                 if i not in cache:
                     cache[i] = _pinhole_gray(rec, i, sc)
-            out = _plane_sweep(rec, ref, neigh[ref], sweep_side, step, planes=planes, min_ncc=min_ncc, cache=cache)
+            out = _plane_sweep(rec, ref, neigh[ref], sweep_side, step, planes=planes, min_ncc=min_ncc, cache=cache,
+                               fill=fill_plain)
         except (cv2.error, MemoryError, ValueError):
             out = None                                 # one awkward photo must not stop the cloud
         if out is not None and len(out[0]):
-            clouds.append((ref, out[0], out[1]))
+            clouds.append((ref, out[0], out[1], out[2]))
         # keep memory bounded: drop images no later photo needs
         later = set(r for r in refs[n + 1:]) | set(j for r in refs[n + 1:] for j in neigh[r])
         for i in list(cache):

@@ -89,3 +89,11 @@ def test_depth_map_of_a_view_that_sees_nothing():
     assert np.isinf(m.depth).all()
     m = _depth_map(rec, 0, np.zeros((0, 3), np.float32), 320)
     assert np.isinf(m.depth).all()
+
+
+def test_sample_many_points():
+    # OpenCV remap maps must stay < 32767 per side: 100k samples in one call
+    from src.dense import _sample
+    img = np.arange(100 * 100, dtype=np.float32).reshape(100, 100)
+    u = np.full(100_000, 10.0); v = np.full(100_000, 20.0)
+    assert np.allclose(_sample(img, u, v), img[20, 10])
