@@ -153,7 +153,7 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
     for name, path in splat_paths.items():
         sp = load_splats(path)
         ps, ss, pc, cov = [], [], [], []
-        row = []
+        row, per_view = [], []
         for n, i in enumerate(test):
             w0, h0 = scene.size[i]
             s = width / w0
@@ -169,10 +169,12 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
             if m.any():
                 pc.append(10 * np.log10(1.0 / max(float(np.mean((ren[m] - gt[m]) ** 2)), 1e-10)))
             row.append((ren * 255).astype(np.uint8)[:, :, ::-1])
+            per_view.append({"image": scene.names[i], "psnr": ps[-1], "ssim": ss[-1], "coverage": cov[-1]})
             if progress:
                 progress(f"{name}: view {n + 1}/{len(test)}")
         res[name] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "views": len(test), "splats": len(sp["xyz"]),
-                     "psnr_covered": float(np.mean(pc)) if pc else 0.0, "coverage": float(np.mean(cov))}
+                     "psnr_covered": float(np.mean(pc)) if pc else 0.0, "coverage": float(np.mean(cov)),
+                     "per_view": per_view}
         rows.append(row)
     if save_dir:
         out = Path(save_dir); out.mkdir(parents=True, exist_ok=True)
@@ -180,4 +182,8 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
             w0, h0 = scene.size[i]
             gt = cv2.resize(cv2.imread(scene.paths[i]), (width, round(h0 * width / w0)), interpolation=cv2.INTER_AREA)
             cv2.imwrite(str(out / f"compare_{Path(scene.names[i]).stem}.jpg"), np.hstack([gt] + [r[n] for r in rows]))
+        import json
+        report = {"width": width, "held_out_every": every,
+                  "results": {k: {**v, "file": str(splat_paths[k])} for k, v in res.items()}}
+        (out / "score_report.json").write_text(json.dumps(report, indent=2))
     return res

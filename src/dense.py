@@ -713,13 +713,23 @@ def brush_cloud(rec: Reconstruction, dense: Optional[DenseCloud] = None, target:
 
 # ───────────────────────────────────────────── photometric refinement
 def estimate_normals(P: np.ndarray, k: int = 16) -> np.ndarray:
+    """PCA normals in bounded chunks, preserving float32 inputs to save RAM."""
     from scipy.spatial import cKDTree
-    _, nb = cKDTree(P).query(P, k=k, workers=-1)
-    Q = P[nb].astype(np.float64)
-    Q -= Q.mean(1, keepdims=True)
-    cov = np.einsum("nki,nkj->nij", Q, Q)
-    _, vec = np.linalg.eigh(cov)
-    return vec[:, :, 0]                               # smallest eigenvector
+    P = np.asarray(P, dtype=np.float32 if np.asarray(P).dtype == np.float32 else np.float64)
+    tree = cKDTree(P)
+    normals = np.empty((len(P), 3), dtype=P.dtype)
+    # A million-point cloud no longer needs full N×k neighbour-index and
+    # N×k×3 coordinate tensors alive at once.
+    chunk = 100_000
+    for start in range(0, len(P), chunk):
+        stop = min(len(P), start + chunk)
+        _, nb = tree.query(P[start:stop], k=k, workers=-1)
+        Q = P[nb].copy()
+        Q -= Q.mean(1, keepdims=True)
+        cov = np.einsum("nki,nkj->nij", Q, Q)
+        _, vec = np.linalg.eigh(cov)
+        normals[start:stop] = vec[:, :, 0]
+    return normals                               # smallest eigenvector
 
 
 def refine_points(rec: Reconstruction, P: np.ndarray, *, patch: int = 5, hyps: int = 11, search_px: float = 4.0,

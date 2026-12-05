@@ -522,10 +522,7 @@ st.caption("Alignner · incremental SfM + bundle adjustment · RootSIFT · MAGSA
 
 
 with t_splat:
-    st.markdown('<div class="an-step">Alignner makes the splats itself from the exported COLMAP folder — the same '
-                'folder Brush trains on — so the two can be compared fairly. Every point of the dense cloud becomes a '
-                'flat disc on the surface, coloured from the photos; polishing then trains colour, opacity, size and '
-                'position against the photos on the CPU.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="an-step">CPU-first splat creation and refinement. Alignner builds oriented surface discs from the dense cloud, then improves colour, opacity, scale, position and view-dependent colour against the training photos — without requiring a GPU.</div>', unsafe_allow_html=True)
     exp_dir = Path(ss["out_dir"]) if ss.get("out_dir") else None
     if not ss.get("export_zip") or exp_dir is None or not exp_dir.exists():
         st.info("Prepare the export in ⑤ first (with the dense cloud built in ④ for solid splats).")
@@ -534,11 +531,27 @@ with t_splat:
             st.warning("This export has no dense cloud — splats will be thin. Build the dense cloud in ④ Scene and "
                        "prepare the export again.")
         c1, c2 = st.columns(2)
-        quality = c1.radio("Quality", ["Quick (seconds)", "Polished (~20 min)", "Photo finish (~1.5 h)"], index=1,
-                           help="Polishing trains every splat against the photos on the CPU. Photo finish trains "
-                                "longer on bigger, sharper views: closest to the photos.")
-        steps, pw, pc = {"Quick (seconds)": (0, 480, 200), "Polished (~20 min)": (300, 480, 200),
-                         "Photo finish (~1.5 h)": (800, 640, 256)}[quality]
+        quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"], index=1,
+                           help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
+        profiles = {
+            "Quick preview": (0, 480, 200, 1.0),
+            "Balanced": (300, 480, 200, 1.4),
+            "High quality": (1000, 480, 240, 1.6),
+            # best measured on held-out photos of a real capture (~1.5 h on a laptop)
+            "Photo finish": (800, 640, 256, 1.6),
+            "Maximum": (1800, 560, 280, 1.8),
+        }
+        steps, polish_width, polish_crop, max_growth = profiles[quality]
+        with st.expander("CPU performance and quality controls"):
+            polish_width = st.select_slider("Refinement image width", [320, 400, 480, 560, 640],
+                                            value=polish_width,
+                                            help="Lower widths are faster and use less RAM. Keep this identical when comparing refinement settings.")
+            polish_crop = st.select_slider("Random training crop", [160, 200, 240, 280, 320],
+                                           value=polish_crop,
+                                           help="Smaller crops reduce CPU work per step. Larger crops give each step more scene context.")
+            max_growth = st.select_slider("Maximum splat growth", [1.0, 1.2, 1.4, 1.6, 1.8],
+                                          value=max_growth,
+                                          help="Caps CPU densification relative to the initial splat count. Higher values use more RAM.")
         hold = c2.toggle("Score on unseen photos", True,
                          help="Every 8th photo is kept out of splat making and used to score the result "
                               "(the standard test for splat trainers). Turn off to use every photo.")
@@ -556,8 +569,11 @@ with t_splat:
         except Exception:  # noqa: BLE001
             pass
         if steps and n_pts:
-            est = steps * 3.3 * max(0.3, n_pts / 1_000_000) / max(1, (os.cpu_count() or 2) / 2)
-            c1.caption(f"About {est / 60:.0f} min for {n_pts:,} points (estimate) · needs ~4 GB free memory")
+            est = steps * 3.3 * max(0.3, n_pts / 1_000_000) * (polish_width / 480) ** 2 * (polish_crop / 200) ** 2 / max(1, (os.cpu_count() or 2) / 2)
+            c1.caption(f"About {est / 60:.0f} min for {n_pts:,} points (rough CPU estimate) · {polish_width}px · {steps:,} steps")
+        score_width = st.select_slider("Held-out scoring resolution", [320, 400, 480, 640],
+                                       value=480, key="splat_score_width",
+                                       help="Higher is more discriminating but takes longer on the CPU. Keep fixed across comparisons.")
         other = st.file_uploader("Compare with another splat (.ply from Brush, Postshot, …) — optional", type=["ply"],
                                  key="cmp_ply")
         if st.button("Make splats", type="primary"):
@@ -566,7 +582,8 @@ with t_splat:
             bar = st.progress(0.0)
             try:
                 sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
-                                               surroundings=surround, polish_width=pw, polish_crop=pc,
+                                               surroundings=surround, polish_width=polish_width,
+                                               polish_crop=polish_crop, max_growth=max_growth,
                                                progress=lambda f, m: bar.progress(min(1.0, f), m))
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)
@@ -578,9 +595,11 @@ with t_splat:
                         op.write_bytes(other.getvalue())
                         files[Path(other.name).stem] = str(op)
                     cmp_dir = exp_dir / "splat_scores"
-                    with st.spinner("Scoring on the unseen photos…"):
-                        ss["splat_out"]["score"] = score(load_colmap(str(exp_dir)), files, width=480,
+                    score_width = st.session_state.get("splat_score_width", 480)
+                    with st.spinner(f"Scoring on the unseen photos at {score_width}px…"):
+                        ss["splat_out"]["score"] = score(load_colmap(str(exp_dir)), files, width=score_width,
                                                          save_dir=str(cmp_dir))
+                    ss["splat_out"]["score_width"] = score_width
                     ss["splat_out"]["cmp_dir"] = str(cmp_dir)
             except ValueError as e:
                 st.error(str(e))
@@ -593,14 +612,25 @@ with t_splat:
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
             if res.get("score"):
-                rows = [{"Splat": n, "PSNR (whole photo)": round(r["psnr"], 2),
-                         "SSIM (0–1)": round(r["ssim"], 3),
+                rows = [{"Splat": n, "PSNR avg": round(r["psnr"], 2), "PSNR worst": round(r.get("psnr_min", r["psnr"]), 2),
+                         "SSIM avg": round(r["ssim"], 3), "SSIM worst": round(r.get("ssim_min", r["ssim"]), 3),
                          "PSNR where it draws": round(r.get("psnr_covered", 0), 2),
                          "Coverage": f"{r.get('coverage', 0):.0%}", "Splats": f"{r['splats']:,}"}
                         for n, r in sorted(res["score"].items(), key=lambda x: -x[1]["psnr"])]
                 st.dataframe(rows, hide_index=True, **FULL)
-                st.caption("Higher is better. Whole-photo scores also count background nobody reconstructed; "
-                           "'where it draws' shows how true the splats are, 'coverage' how much of the photo they fill.")
+                st.caption(f"CPU evaluation at {res.get('score_width', 480)}px. Higher is better. Keep the held-out split and resolution identical across runs.")
+                with st.expander("Per-photo held-out diagnostics"):
+                    per_rows = [{"Splat": name, "Photo": view["image"], "PSNR": round(view["psnr"], 2),
+                                 "SSIM": round(view["ssim"], 3),
+                                 "PSNR where it draws": round(view["psnr_covered"], 2),
+                                 "Coverage": f"{view['coverage']:.0%}"}
+                                for name, result in res["score"].items() for view in result.get("per_view", [])]
+                    if per_rows:
+                        st.dataframe(per_rows, hide_index=True, **FULL)
+                    report_file = Path(res["cmp_dir"]) / "score_report.json"
+                    if report_file.exists():
+                        st.download_button("Download held-out score report (.json)", report_file.read_bytes(),
+                                           "alignner_score_report.json")
                 imgs = sorted(Path(res["cmp_dir"]).glob("compare_*.jpg"))[:3]
                 if imgs:
                     st.caption("Unseen photo │ " + " │ ".join(res["score"].keys()))
