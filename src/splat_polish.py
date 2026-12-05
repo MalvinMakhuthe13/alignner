@@ -298,7 +298,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
                     o.grow(len(pick))
                 grad_acc = np.zeros(len(s.xyz)); seen_acc = np.zeros(len(s.xyz))
         if (k + 1) % 10 == 0:
-            pr((k + 1) / steps, f"Polishing {k + 1}/{steps} · photo error {np.mean(loss_hist[-10:]) * 255:.1f}")
+            pr((k + 1) / steps, f"Polishing {k + 1}/{steps} · training loss {np.mean(loss_hist[-10:]):.4f}")
     keep = 1.0 / (1.0 + np.exp(-s.opa_logit)) >= prune
     out = s.to_dict()
     return {k_: v[keep] for k_, v in out.items()}
