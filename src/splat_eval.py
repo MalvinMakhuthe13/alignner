@@ -69,7 +69,7 @@ def _rotmats(q: np.ndarray) -> np.ndarray:
 
 
 def render(sp: Dict[str, np.ndarray], K: np.ndarray, R: np.ndarray, t: np.ndarray, w: int, h: int,
-           *, rmax: int = 12, batch: int = 150_000, bg: float = 0.0, with_alpha: bool = False):
+           *, rmax: int = 12, batch: int = 60_000, bg: float = 0.0, with_alpha: bool = False):
     """Render splats → float RGB image (h, w, 3) in [0, 1]."""
     Xc = sp["xyz"] @ R.T + t
     z = Xc[:, 2]
@@ -115,6 +115,9 @@ def render(sp: Dict[str, np.ndarray], K: np.ndarray, R: np.ndarray, t: np.ndarra
             pw = -0.5 * (ia[g][:, None] * dx * dx + 2 * ib[g][:, None] * dx * dy + id_[g][:, None] * dy * dy)
             alpha = np.minimum(0.99, al[g][:, None] * np.exp(pw))
             ok = (alpha > 1 / 255) & (px >= 0) & (px < w) & (py >= 0) & (py < h)
+            # pixels already covered by nearer splats: nothing behind them shows
+            pxi = np.clip(py, 0, h - 1) * w + np.clip(px, 0, w - 1)
+            ok &= T[pxi.astype(np.int64)] > 1e-3
             rows = np.nonzero(ok)[0]
             pix_l.append((py[ok] * w + px[ok]).astype(np.int64))
             a_l.append(alpha[ok]); c_l.append(col[g][rows]); z_l.append(zs[g][rows])
