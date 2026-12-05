@@ -176,12 +176,14 @@ def snap_to_surface(P: np.ndarray, N: np.ndarray, spacing: np.ndarray, k: int = 
     Only the off-surface offset is removed (points never slide sideways), and the
     move is capped at max_move x the local spacing so real edges and corners survive."""
     from scipy.spatial import cKDTree
-    _, nb = cKDTree(P).query(P, k=k, workers=-1)
+    tree = cKDTree(P)
     out = P.copy()
+    # Query neighbours in blocks rather than retaining an N×k index matrix.
     for a in range(0, len(P), 200_000):
         b = min(len(P), a + 200_000)
-        c = P[nb[a:b]].mean(1)
-        off = np.einsum("ni,ni->n", P[a:b] - c, N[a:b])
+        _, nb = tree.query(P[a:b], k=k, workers=-1)
+        centre = P[nb].mean(1)
+        off = np.einsum("ni,ni->n", P[a:b] - centre, N[a:b])
         off = np.clip(off, -max_move * spacing[a:b], max_move * spacing[a:b])
         out[a:b] = P[a:b] - off[:, None] * N[a:b]
     return out
