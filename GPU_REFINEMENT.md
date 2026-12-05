@@ -8,7 +8,7 @@ The optional **GPU · 2DGS (experimental)** refinement uses the CUDA rasterizer 
 
 - NVIDIA GPU with a working CUDA-enabled PyTorch build.
 - A PyTorch version supported by the installed gsplat release.
-- gsplat with the \`rasterization_2dgs\` API.
+- gsplat with the `rasterization_2dgs` API.
 - On Windows, use the official gsplat Windows installation guide. Depending on the selected wheel/build path, Visual Studio C++ Build Tools and a compatible CUDA toolkit may be required.
 
 Install PyTorch first using the official selector for the machine's driver and CUDA compatibility:
@@ -16,9 +16,9 @@ https://pytorch.org/get-started/locally/
 
 Then install gsplat in the same Python environment:
 
-\`\`\`powershell
+```powershell
 python -m pip install gsplat
-\`\`\`
+```
 
 Windows installation guidance and prebuilt-wheel indexes:
 https://github.com/nerfstudio-project/gsplat/blob/main/docs/INSTALL_WIN.md
