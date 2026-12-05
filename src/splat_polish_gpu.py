@@ -24,10 +24,9 @@ def gpu_status() -> tuple[bool, str]:
         return False, f"PyTorch is not installed: {exc}"
     if not torch.cuda.is_available():
         return False, "PyTorch is installed, but CUDA is not available."
-    try:
-        from gsplat import rasterization_2dgs  # noqa: F401
-    except Exception as exc:  # noqa: BLE001
-        return False, f"gsplat's CUDA 2DGS rasterizer is unavailable: {exc}"
+    import importlib.util
+    if importlib.util.find_spec("gsplat") is None:
+        return False, "gsplat is not installed in this Python environment."
     return True, f"{torch.cuda.get_device_name(0)} · {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB VRAM"
 
 
@@ -102,8 +101,6 @@ def polish_gpu(
 
     if not torch.cuda.is_available():
         raise RuntimeError("GPU refinement was selected, but torch.cuda.is_available() is false.")
-    if not hasattr(__import__("gsplat"), "rasterization_2dgs"):
-        raise RuntimeError("The installed gsplat version does not expose rasterization_2dgs; update gsplat.")
     if not train:
         raise ValueError("GPU refinement needs at least one training photo.")
     if steps < 1 or width < 128:
@@ -122,7 +119,9 @@ def polish_gpu(
 
     # One view per iteration keeps the rasterizer's activation memory bounded.
     free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-    effective_width = min(width, 960 if free_bytes < 5 * 1024**3 else width)
+    effective_width = min(width, 960 if n >= 1_000_000 or free_bytes < 5 * 1024**3 else width)
+    if free_bytes < 4 * 1024**3:
+        effective_width = min(effective_width, 800)
     if free_bytes < 2 * 1024**3:
         effective_width = min(effective_width, 640)
     pr(0.01, f"GPU 2DGS · {n:,} splats · {effective_width}px · {steps:,} steps")
