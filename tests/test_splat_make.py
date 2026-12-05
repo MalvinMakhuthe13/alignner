@@ -36,10 +36,12 @@ def test_make_and_score_splats_from_colmap():
         write_splat_ply(td + "/ours.ply", sp)
         loaded = load_splats(td + "/ours.ply")
         assert len(loaded["xyz"]) > 0.8 * len(cloud)
-        res = score(scene, {"ours": td + "/ours.ply"}, width=320)
+        score_dir = Path(td) / "score_report"
+        res = score(scene, {"ours": td + "/ours.ply"}, width=320, save_dir=str(score_dir))
         print(res)
         assert len(res["ours"]["per_view"]) == len(test)
         assert all("image" in row and "psnr" in row and "ssim" in row for row in res["ours"]["per_view"])
+        assert (score_dir / "score_report.json").exists()
         # baseline today (plain-colour areas still have no dense points): ~13 dB
         assert res["ours"]["psnr"] > 11.5
         out = subprocess.run([sys.executable, str(ROOT / "score_splats.py"), td + "/colmap", f"ours={td}/ours.ply",
