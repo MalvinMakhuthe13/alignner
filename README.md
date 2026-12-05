@@ -70,6 +70,8 @@ python align.py photos out_colmap --dense --brush 300000   # even, gap-filled st
 # then open out_colmap in Brush
 ```
 
+CPU splat colour fusion can balance per-photo exposure and white balance from shared visible points before rejecting inconsistent colour samples. The correction is robust, bounded per channel, and can be disabled in the splat workflow when lighting differences are intentional.
+
 ## Capture tips
 
 - 60–80 % overlap between neighbouring photos; walk around the object instead of rotating in place
