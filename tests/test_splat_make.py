@@ -51,6 +51,39 @@ def test_colour_observations_stream_one_photo_at_a_time(tmp_path):
     assert next(samples, None) is None
 
 
+
+def test_cpu_colour_fusion_balances_per_photo_exposure(tmp_path):
+    import cv2
+    from src.splat_make import Scene, make_splats, SH_C0
+
+    h = w = 64
+    K = np.array([[40.0, 0, 32], [0, 40.0, 32], [0, 0, 1]])
+    image_paths = []
+    for i, level in enumerate((80, 100, 160)):
+        path = tmp_path / f"exposure_{i}.jpg"
+        assert cv2.imwrite(str(path), np.full((h, w, 3), level, np.uint8))
+        image_paths.append(str(path))
+
+    xy = np.linspace(-0.6, 0.6, 10)
+    xx, yy = np.meshgrid(xy, xy)
+    points = np.c_[xx.ravel(), yy.ravel(), np.full(xx.size, 3.0)]
+    scene = Scene(
+        names=[f"exposure_{i}.jpg" for i in range(3)], paths=image_paths,
+        K=[K.copy() for _ in range(3)], R=[np.eye(3) for _ in range(3)],
+        t=[np.zeros(3) for _ in range(3)], size=[(w, h) for _ in range(3)],
+        xyz=points, rgb=np.full((len(points), 3), 128, np.uint8),
+    )
+
+    balanced = make_splats(scene, [0, 1, 2], snap=False, exposure_balance=True)
+    unbalanced = make_splats(scene, [0, 1, 2], snap=False, exposure_balance=False)
+    balanced_rgb = (SH_C0 * balanced["f_dc"] + 0.5) * 255
+    unbalanced_rgb = (SH_C0 * unbalanced["f_dc"] + 0.5) * 255
+    balanced_level = float(np.median(balanced_rgb))
+    unbalanced_level = float(np.median(unbalanced_rgb))
+    assert abs(balanced_level - 113.3) < 8, balanced_level
+    assert balanced_level > unbalanced_level + 8, (balanced_level, unbalanced_level)
+
+
 def test_render_single_splat_lands_where_expected():
     # one red splat straight ahead of a camera at the origin → red centre pixel
     sp = {"xyz": np.array([[0.0, 0.0, 5.0]]), "scale": np.full((1, 3), 0.05), "rot": np.array([[1.0, 0, 0, 0]]),
