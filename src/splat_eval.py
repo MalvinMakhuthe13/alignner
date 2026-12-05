@@ -149,6 +149,11 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
     """Score held-out photos and retain per-view diagnostics for honest comparisons."""
     from skimage.metrics import structural_similarity
     _, test = split_views(len(scene.names), every)
+    if not test:
+        raise ValueError(
+            "Held-out scoring needs at least one photo outside the training set. "
+            "Add more views or turn off held-out scoring for this reconstruction."
+        )
     res: Dict[str, Dict[str, float]] = {}
     rows = []
     for name, path in splat_paths.items():
