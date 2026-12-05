@@ -635,6 +635,10 @@ with t_splat:
                                 for name, result in res["score"].items() for view in result.get("per_view", [])]
                     if per_rows:
                         st.dataframe(per_rows, hide_index=True, **FULL)
+                    report_file = Path(res["cmp_dir"]) / "score_report.json"
+                    if report_file.exists():
+                        st.download_button("Download held-out score report (.json)", report_file.read_bytes(),
+                                           "alignner_score_report.json")
                 imgs = sorted(Path(res["cmp_dir"]).glob("compare_*.jpg"))[:3]
                 if imgs:
                     st.caption("Unseen photo │ " + " │ ".join(res["score"].keys()))
