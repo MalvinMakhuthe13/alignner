@@ -277,7 +277,8 @@ MIN_POINTS = 50_000
 
 def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = True, clean: bool = True,
                        surroundings: bool = True, polish_width: int = 480, polish_crop: int = 200,
-                       max_growth: float = 1.6,
+                       max_growth: float = 1.6, structural_weight: float = 0.20,
+                       device: str = "auto",
                        progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
@@ -286,6 +287,10 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     pr = progress or (lambda f, m: None)
     scene = load_colmap(folder)
     info: dict = {"source": "points3D"}
+    from .splat_loss import backend_info
+    info["training_loss"] = (backend_info(device) if polish_steps and structural_weight > 0 else
+                             {"loss_backend": "numpy-l1", "loss_device": "cpu", "structural_loss": False})
+    info["structural_weight"] = float(structural_weight)
     dense = Path(folder) / "dense_points.ply"
     if dense.exists():
         P, C = read_point_ply(str(dense))
@@ -305,6 +310,7 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     if polish_steps:
         from .splat_polish import polish
         sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop, max_growth=max_growth,
+                    structural_weight=structural_weight, device=device,
                     progress=lambda f, m: pr(0.3 + 0.65 * f, m))
     if clean:
         from .splat_clean import clean_splats

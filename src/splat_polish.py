@@ -199,6 +199,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
            lr_position: float = 0.02, max_move: float = 3.0, lr_sh: float = 0.004,
            densify: bool = True, densify_every: int = 50, densify_frac: float = 0.04, max_growth: float = 1.6,
            seed: int = 0, crop: int = 0, settle: bool = True,
+           structural_weight: float = 0.20, device: str = "auto",
            progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Adjust colour, opacity and size of every splat to match the training photos."""
     pr = progress or (lambda f, m: None)
@@ -249,9 +250,10 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         B = _sh1_basis(dirs)                                          # (F,3)
         col = np.clip(s.colour[sid] + np.einsum("fk,fkc->fc", B, s.sh1[sid]), 0, 1)
         img, T, wgt, after = _composite(pix, al, col, h * w, 0.0)
-        res = img - gt.reshape(-1, 3)
-        dC = np.sign(res) / (h * w)                                    # L1 loss
-        loss_hist.append(float(np.abs(res).mean()))
+        from .splat_loss import image_loss_gradient
+        loss, dC = image_loss_gradient(img.reshape(h, w, 3), gt, structural_weight=structural_weight, device=device)
+        dC = dC.reshape(-1, 3)
+        loss_hist.append(float(loss))
         g_pix = dC[pix]                                                # (F,3)
         # colour
         gc = wgt[:, None] * g_pix
@@ -296,7 +298,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
                     o.grow(len(pick))
                 grad_acc = np.zeros(len(s.xyz)); seen_acc = np.zeros(len(s.xyz))
         if (k + 1) % 10 == 0:
-            pr((k + 1) / steps, f"Polishing {k + 1}/{steps} · photo error {np.mean(loss_hist[-10:]) * 255:.1f}")
+            pr((k + 1) / steps, f"Polishing {k + 1}/{steps} · training loss {np.mean(loss_hist[-10:]):.4f}")
     keep = 1.0 / (1.0 + np.exp(-s.opa_logit)) >= prune
     out = s.to_dict()
     return {k_: v[keep] for k_, v in out.items()}

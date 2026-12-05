@@ -535,8 +535,10 @@ with t_splat:
                        "prepare the export again.")
         c1, c2 = st.columns(2)
         quality = c1.radio("Quality", ["Quick (seconds)", "Polished", "Polished — long"], index=1,
-                           help="Polishing trains every splat against the photos on the CPU. More steps = closer to the photos.")
+                           help="Polishing trains every splat against the photos. The renderer is CPU-based; optional PyTorch computes the structural image loss on CUDA when available.")
         steps = {"Quick (seconds)": 0, "Polished": 300, "Polished — long": 1000}[quality]
+        structural_weight = c1.slider("Structure / edge preservation (D-SSIM)", 0.0, 0.5, 0.20, 0.05,
+                                       help="Adds a structural image loss to colour matching. Requires optional PyTorch; without it Alignner safely falls back to L1.") if steps else 0.0
         hold = c2.toggle("Score on unseen photos", True,
                          help="Every 8th photo is kept out of splat making and used to score the result "
                               "(the standard test for splat trainers). Turn off to use every photo.")
@@ -564,7 +566,8 @@ with t_splat:
             bar = st.progress(0.0)
             try:
                 sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
-                                               surroundings=surround,
+                                               surroundings=surround, structural_weight=structural_weight,
+                                               device="auto",
                                                progress=lambda f, m: bar.progress(min(1.0, f), m))
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)
@@ -590,6 +593,8 @@ with t_splat:
             st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
+            loss_info = info.get("training_loss", {})
+            st.caption("Training objective: " + str(loss_info.get("loss_backend", "unknown")) + " on " + str(loss_info.get("loss_device", "unknown")) + " · D-SSIM weight " + f"{info.get('structural_weight', 0):.2f}" + ("" if loss_info.get("structural_loss", False) else " · structural term unavailable; NumPy L1 fallback active"))
             if res.get("score"):
                 rows = [{"Splat": n, "PSNR (whole photo)": round(r["psnr"], 2),
                          "SSIM (0–1)": round(r["ssim"], 3),
