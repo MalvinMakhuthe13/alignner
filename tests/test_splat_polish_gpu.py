@@ -44,39 +44,38 @@ def test_torch_ssim_loss_is_differentiable_when_torch_is_installed():
     assert _ssim_loss(torch, target, target).item() < loss.item()
 
 
-@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="CUDA is not available")
-def test_gpu_backend_runs_one_step_on_tiny_scene():
+try:
+    import torch as _torch
+    _CUDA_AVAILABLE = _torch.cuda.is_available()
+except Exception:  # noqa: BLE001
+    _CUDA_AVAILABLE = False
+
+
+@pytest.mark.skipif(not _CUDA_AVAILABLE, reason="CUDA is not available")
+def test_gpu_backend_runs_one_step_on_tiny_scene(tmp_path):
     # This integration test is intentionally tiny; the real cap benchmark is
     # an acceptance test run on the user's CUDA workstation, not CI hardware.
     import cv2
-    import torch
-    from pathlib import Path
     from src.splat_polish_gpu import polish_gpu
     from src.splat_make import Scene
 
-    with pytest.MonkeyPatch.context() as mp:
-        tmp = Path(".") / ".gpu_polish_test_image.jpg"
-        image = np.full((32, 32, 3), 127, np.uint8)
-        cv2.imwrite(str(tmp), image)
-        mp.setattr("builtins.open", open)
-        try:
-            scene = Scene(
-                names=["view.jpg"], paths=[str(tmp)],
-                K=[np.array([[20., 0, 16], [0, 20., 16], [0, 0, 1.]])],
-                R=[np.eye(3)], t=[np.zeros(3)],
-                size=[(32, 32)], xyz=np.array([[0., 0., 2.]], np.float32),
-                rgb=np.array([[127, 127, 127]], np.uint8),
-            )
-            sp = {
-                "xyz": np.array([[0., 0., 2.]], np.float32),
-                "rot": np.array([[1., 0., 0., 0.]], np.float32),
-                "scale": np.log(np.array([[0.1, 0.1, 0.005]], np.float32)),
-                "opacity": np.array([2.0], np.float32),
-                "f_dc": np.zeros((1, 3), np.float32),
-            }
-            out = polish_gpu(scene, sp, [0], steps=1, width=32)
-            assert out["xyz"].shape == (1, 3)
-            assert out["f_rest"].shape == (1, 9)
-            assert np.isfinite(out["xyz"]).all()
-        finally:
-            tmp.unlink(missing_ok=True)
+    tmp = tmp_path / "gpu_polish_test_image.jpg"
+    cv2.imwrite(str(tmp), np.full((32, 32, 3), 127, np.uint8))
+    scene = Scene(
+        names=["view.jpg"], paths=[str(tmp)],
+        K=[np.array([[20., 0, 16], [0, 20., 16], [0, 0, 1.]])],
+        R=[np.eye(3)], t=[np.zeros(3)],
+        size=[(32, 32)], xyz=np.array([[0., 0., 2.]], np.float32),
+        rgb=np.array([[127, 127, 127]], np.uint8),
+    )
+    sp = {
+        "xyz": np.array([[0., 0., 2.]], np.float32),
+        "rot": np.array([[1., 0., 0., 0.]], np.float32),
+        "scale": np.log(np.array([[0.1, 0.1, 0.005]], np.float32)),
+        "opacity": np.array([2.0], np.float32),
+        "f_dc": np.zeros((1, 3), np.float32),
+    }
+    out = polish_gpu(scene, sp, [0], steps=1, width=32)
+    assert out["xyz"].shape == (1, 3)
+    assert out["f_rest"].shape == (1, 9)
+    assert np.isfinite(out["xyz"]).all()
