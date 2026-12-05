@@ -57,6 +57,7 @@ On synthetic scenes with known cameras it recovers poses to <0.02 % of the scene
    - **Dense cloud** — stereo matching between neighbouring photos fused into a dense, clean, coloured cloud that already looks like the object (covers ~98 % of the surface in the test scene, median error 0.1 % of its size)
 5. **Export** — COLMAP folder for Brush (.zip), point clouds (.ply), report (.json). Starting points for Brush:
    - **Brush-ready (default)** — dense surface plus reliable sparse points, cleaned, evenly spaced to a size you pick (100k–800k) and with small holes closed: Brush starts from an even, object-shaped cloud and trains faster and cleaner
+- CPU splat colour fusion streams one training photo at a time and recomputes the robust outlier-rejection pass, avoiding a points × views observation cache in RAM
    - **Everything** — sparse + the full dense cloud
    - **Sparse only**
 
