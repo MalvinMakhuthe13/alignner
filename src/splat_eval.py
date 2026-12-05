@@ -11,6 +11,7 @@ photo: PSNR (higher = better, dB) and SSIM (0–1, higher = better).
 from __future__ import annotations
 
 from pathlib import Path
+import json
 from typing import Dict, List, Optional
 
 import cv2
@@ -144,8 +145,8 @@ def render(sp: Dict[str, np.ndarray], K: np.ndarray, R: np.ndarray, t: np.ndarra
 
 
 def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: int = 640,
-          save_dir: Optional[str] = None, progress=None) -> Dict[str, Dict[str, float]]:
-    """PSNR / SSIM of each splat file on the held-out photos."""
+          save_dir: Optional[str] = None, progress=None) -> Dict[str, dict]:
+    """Score held-out photos and retain per-view diagnostics for honest comparisons."""
     from skimage.metrics import structural_similarity
     _, test = split_views(len(scene.names), every)
     res: Dict[str, Dict[str, float]] = {}
@@ -153,6 +154,7 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
     for name, path in splat_paths.items():
         sp = load_splats(path)
         ps, ss, pc, cov = [], [], [], []
+        per_view = []
         row = []
         for n, i in enumerate(test):
             w0, h0 = scene.size[i]
@@ -162,17 +164,29 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
             ren, alpha = render(sp, K, scene.R[i], scene.t[i], w, h, with_alpha=True)
             gt = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0
             mse = float(np.mean((ren - gt) ** 2))
-            ps.append(10 * np.log10(1.0 / max(mse, 1e-10)))
-            ss.append(float(structural_similarity(gt, ren, channel_axis=2, data_range=1.0)))
+            view_psnr = float(10 * np.log10(1.0 / max(mse, 1e-10)))
+            view_ssim = float(structural_similarity(gt, ren, channel_axis=2, data_range=1.0))
+            ps.append(view_psnr)
+            ss.append(view_ssim)
             m = alpha > 0.5                                         # where the splats actually draw
-            cov.append(float(m.mean()))
+            view_coverage = float(m.mean())
+            cov.append(view_coverage)
+            view_covered_psnr = 0.0
             if m.any():
-                pc.append(10 * np.log10(1.0 / max(float(np.mean((ren[m] - gt[m]) ** 2)), 1e-10)))
+                view_covered_psnr = float(10 * np.log10(1.0 / max(float(np.mean((ren[m] - gt[m]) ** 2)), 1e-10)))
+                pc.append(view_covered_psnr)
+            per_view.append({"image": scene.names[i], "psnr": view_psnr, "ssim": view_ssim,
+                             "psnr_covered": view_covered_psnr, "coverage": view_coverage})
             row.append((ren * 255).astype(np.uint8)[:, :, ::-1])
             if progress:
                 progress(f"{name}: view {n + 1}/{len(test)}")
-        res[name] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "views": len(test), "splats": len(sp["xyz"]),
-                     "psnr_covered": float(np.mean(pc)) if pc else 0.0, "coverage": float(np.mean(cov))}
+        res[name] = {
+            "psnr": float(np.mean(ps)), "psnr_median": float(np.median(ps)), "psnr_min": float(np.min(ps)),
+            "ssim": float(np.mean(ss)), "ssim_median": float(np.median(ss)), "ssim_min": float(np.min(ss)),
+            "views": len(test), "splats": len(sp["xyz"]),
+            "psnr_covered": float(np.mean(pc)) if pc else 0.0, "coverage": float(np.mean(cov)),
+            "per_view": per_view,
+        }
         rows.append(row)
     if save_dir:
         out = Path(save_dir); out.mkdir(parents=True, exist_ok=True)
@@ -180,4 +194,7 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
             w0, h0 = scene.size[i]
             gt = cv2.resize(cv2.imread(scene.paths[i]), (width, round(h0 * width / w0)), interpolation=cv2.INTER_AREA)
             cv2.imwrite(str(out / f"compare_{Path(scene.names[i]).stem}.jpg"), np.hstack([gt] + [r[n] for r in rows]))
+        (out / "score_report.json").write_text(json.dumps({
+            "width": width, "held_out_images": [scene.names[i] for i in test], "results": res
+        }, indent=2))
     return res
