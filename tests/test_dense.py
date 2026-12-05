@@ -53,6 +53,19 @@ if __name__ == "__main__":
     print("dense: all tests passed")
 
 
+
+def test_normal_estimation_preserves_float32_and_unit_normals():
+    from src.dense import estimate_normals
+    rng = np.random.default_rng(4)
+    xy = rng.uniform(-1, 1, (1200, 2)).astype(np.float32)
+    points = np.c_[xy, 0.002 * rng.standard_normal(len(xy)).astype(np.float32)]
+    normals = estimate_normals(points, k=16)
+    assert normals.dtype == np.float32
+    assert np.isfinite(normals).all()
+    assert np.allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-4)
+    assert np.median(np.abs(normals[:, 2])) > 0.995
+
+
 def test_brush_cloud_even_and_on_target(tmp_path):
     import numpy as np
     from src.dense import even_cloud, fill_small_gaps, remove_outliers
