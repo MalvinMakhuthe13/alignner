@@ -713,9 +713,14 @@ def brush_cloud(rec: Reconstruction, dense: Optional[DenseCloud] = None, target:
 
 # ───────────────────────────────────────────── photometric refinement
 def estimate_normals(P: np.ndarray, k: int = 16) -> np.ndarray:
+    """PCA normals, preserving float32 inputs to avoid doubling dense-cloud RAM."""
     from scipy.spatial import cKDTree
+    P = np.asarray(P, dtype=np.float32 if np.asarray(P).dtype == np.float32 else np.float64)
     _, nb = cKDTree(P).query(P, k=k, workers=-1)
-    Q = P[nb].astype(np.float64)
+    # Keep the neighbourhood tensor in the input precision. The covariance is
+    # local and centred, so float32 is sufficient for the normal direction in
+    # the normalised reconstruction coordinates used by the splat pipeline.
+    Q = P[nb].copy()
     Q -= Q.mean(1, keepdims=True)
     cov = np.einsum("nki,nkj->nij", Q, Q)
     _, vec = np.linalg.eigh(cov)
