@@ -55,9 +55,11 @@ st.markdown(f"""
 
 # ─────────────────────────────────────────── sidebar: quality presets
 PRESETS = {
-    "Preview (fast)": dict(detector="sift", max_features=4000, ratio=0.8, min_inliers=25),
-    "Normal": dict(detector="sift", max_features=8000, ratio=0.8, min_inliers=30),
-    "High detail": dict(detector="sift", max_features=14000, ratio=0.78, min_inliers=40),
+    # measured on a real 52-photo phone set: 8k → 16k features placed 52/52 instead of 51/52,
+    # 17k → 27k points (1,479 per photo), slightly lower reprojection error
+    "Preview (fast)": dict(detector="sift", max_features=6000, ratio=0.8, min_inliers=25),
+    "Normal": dict(detector="sift", max_features=16000, ratio=0.8, min_inliers=30),
+    "High detail": dict(detector="sift", max_features=24000, ratio=0.78, min_inliers=40),
 }
 with st.sidebar:
     st.header("Alignment")
@@ -65,7 +67,7 @@ with st.sidebar:
                       help="Preview is quick for checking a capture; High detail finds more points for big or detailed scenes.")
     p = dict(PRESETS[preset])
     with st.expander("Advanced"):
-        p["max_features"] = st.slider("Features per image", 2000, 20000, p["max_features"], 1000)
+        p["max_features"] = st.slider("Features per image", 2000, 30000, p["max_features"], 1000)
         p["ratio"] = st.slider("Match strictness (lower = stricter)", 0.6, 0.9, p["ratio"], 0.02)
         p["min_inliers"] = st.slider("Min verified matches per pair", 15, 100, p["min_inliers"])
         focal = st.number_input("Focal length (px) — 0 = from photo EXIF, then refined", 0.0, step=50.0)
@@ -584,10 +586,14 @@ with t_splat:
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
             if res.get("score"):
-                rows = [{"Splat": n, "PSNR (dB, higher = better)": round(r["psnr"], 2),
-                         "SSIM (0–1, higher = better)": round(r["ssim"], 3), "Splats": f"{r['splats']:,}"}
+                rows = [{"Splat": n, "PSNR (whole photo)": round(r["psnr"], 2),
+                         "SSIM (0–1)": round(r["ssim"], 3),
+                         "PSNR where it draws": round(r.get("psnr_covered", 0), 2),
+                         "Coverage": f"{r.get('coverage', 0):.0%}", "Splats": f"{r['splats']:,}"}
                         for n, r in sorted(res["score"].items(), key=lambda x: -x[1]["psnr"])]
                 st.dataframe(rows, hide_index=True, **FULL)
+                st.caption("Higher is better. Whole-photo scores also count background nobody reconstructed; "
+                           "'where it draws' shows how true the splats are, 'coverage' how much of the photo they fill.")
                 imgs = sorted(Path(res["cmp_dir"]).glob("compare_*.jpg"))[:3]
                 if imgs:
                     st.caption("Unseen photo │ " + " │ ".join(res["score"].keys()))

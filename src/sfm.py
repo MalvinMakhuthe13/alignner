@@ -204,7 +204,7 @@ class IncrementalSfM:
     def __init__(
         self,
         detector: str = "sift",
-        max_features: int = 8000,
+        max_features: int = 16000,
         feature_max_side: int = 2400,
         ratio: float = 0.8,
         min_inliers: int = 30,

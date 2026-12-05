@@ -69,7 +69,7 @@ def _rotmats(q: np.ndarray) -> np.ndarray:
 
 
 def render(sp: Dict[str, np.ndarray], K: np.ndarray, R: np.ndarray, t: np.ndarray, w: int, h: int,
-           *, rmax: int = 12, batch: int = 150_000, bg: float = 0.0) -> np.ndarray:
+           *, rmax: int = 12, batch: int = 150_000, bg: float = 0.0, with_alpha: bool = False):
     """Render splats → float RGB image (h, w, 3) in [0, 1]."""
     Xc = sp["xyz"] @ R.T + t
     z = Xc[:, 2]
@@ -80,7 +80,8 @@ def render(sp: Dict[str, np.ndarray], K: np.ndarray, R: np.ndarray, t: np.ndarra
     vis &= (u > -rmax) & (u < w + rmax) & (v > -rmax) & (v < h + rmax)
     idx = np.nonzero(vis)[0]
     if not len(idx):
-        return np.full((h, w, 3), bg)
+        img0 = np.full((h, w, 3), bg)
+        return (img0, np.zeros((h, w))) if with_alpha else img0
     Xs, zs, us, vs = Xc[idx], z[idx], u[idx], v[idx]
     Rm = _rotmats(sp["rot"][idx])
     S = sp["scale"][idx]
@@ -134,6 +135,8 @@ def render(sp: Dict[str, np.ndarray], K: np.ndarray, R: np.ndarray, t: np.ndarra
             img[:, ch] += np.bincount(pix, weights=contrib[:, ch], minlength=h * w)
         T[pix[first]] *= np.exp(np.bincount(seg, weights=la))
     img += T[:, None] * bg
+    if with_alpha:
+        return img.reshape(h, w, 3), (1.0 - T).reshape(h, w)
     return img.reshape(h, w, 3)
 
 
@@ -146,22 +149,27 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
     rows = []
     for name, path in splat_paths.items():
         sp = load_splats(path)
-        ps, ss = [], []
+        ps, ss, pc, cov = [], [], [], []
         row = []
         for n, i in enumerate(test):
             w0, h0 = scene.size[i]
             s = width / w0
             w, h = width, round(h0 * s)
             K = scene.K[i].copy(); K[:2] *= s
-            ren = render(sp, K, scene.R[i], scene.t[i], w, h)
+            ren, alpha = render(sp, K, scene.R[i], scene.t[i], w, h, with_alpha=True)
             gt = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0
             mse = float(np.mean((ren - gt) ** 2))
             ps.append(10 * np.log10(1.0 / max(mse, 1e-10)))
             ss.append(float(structural_similarity(gt, ren, channel_axis=2, data_range=1.0)))
+            m = alpha > 0.5                                         # where the splats actually draw
+            cov.append(float(m.mean()))
+            if m.any():
+                pc.append(10 * np.log10(1.0 / max(float(np.mean((ren[m] - gt[m]) ** 2)), 1e-10)))
             row.append((ren * 255).astype(np.uint8)[:, :, ::-1])
             if progress:
                 progress(f"{name}: view {n + 1}/{len(test)}")
-        res[name] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "views": len(test), "splats": len(sp["xyz"])}
+        res[name] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "views": len(test), "splats": len(sp["xyz"]),
+                     "psnr_covered": float(np.mean(pc)) if pc else 0.0, "coverage": float(np.mean(cov))}
         rows.append(row)
     if save_dir:
         out = Path(save_dir); out.mkdir(parents=True, exist_ok=True)
