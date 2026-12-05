@@ -41,6 +41,27 @@ class Splats:
         self.pos_u = np.zeros((len(self.xyz), 3))                          # offset in units of the splat's own size
         self.unit = np.exp(np.sort(self.log_scale, axis=1)[:, 1:].mean(1))  # its disc radius
         self._R = _rotmats(self.rot / np.linalg.norm(self.rot, axis=1, keepdims=True))
+        # view-dependent colour, degree 1: colour += Σ_k B_k(view dir) · sh1[k]
+        self.sh1 = np.zeros((len(self.xyz), 3, 3))
+
+    PER_SPLAT = ("xyz", "normal", "rot", "log_scale", "colour", "opa_logit", "size", "xyz0", "pos_u", "unit", "_R", "sh1")
+
+    def split(self, idx: np.ndarray, factor: float = 1.6) -> None:
+        """Replace each chosen splat by two smaller ones side by side along its
+        long surface axis (3DGS-style densification)."""
+        if not len(idx):
+            return
+        axis = self._R[idx][:, :, 0]                       # first surface axis (world)
+        off = (0.5 * self.unit[idx])[:, None] * axis
+        new = {k: getattr(self, k)[idx].copy() for k in self.PER_SPLAT}
+        for k in ("xyz", "xyz0"):
+            getattr(self, k)[idx] -= off
+            new[k] += off
+        self.pos_u[idx] = 0; new["pos_u"][:] = 0
+        self.log_scale[idx] -= np.log(factor); new["log_scale"] -= np.log(factor)
+        self.unit[idx] /= factor; new["unit"] /= factor
+        for k in self.PER_SPLAT:
+            setattr(self, k, np.concatenate([getattr(self, k), new[k]]))
 
     def set_pos(self) -> None:
         self.xyz = self.xyz0 + self.pos_u * self.unit[:, None]
@@ -50,7 +71,15 @@ class Splats:
         return {"xyz": self.xyz.astype(np.float32), "normal": self.normal,
                 "f_dc": ((np.clip(self.colour, 0, 1) - 0.5) / SH_C0).astype(np.float32),
                 "opacity": self.opa_logit.astype(np.float32), "scale": sc.astype(np.float32),
-                "rot": self.rot.astype(np.float32)}
+                "rot": self.rot.astype(np.float32),
+                # INRIA layout: channel-major, coefficients 1..3 per channel
+                "f_rest": np.transpose(self.sh1, (0, 2, 1)).reshape(len(self.xyz), 9).astype(np.float32)}
+
+
+def _sh1_basis(d: np.ndarray) -> np.ndarray:
+    """Degree-1 real SH basis (same sign convention as splat_eval / 3DGS)."""
+    from .splat_eval import _SH1
+    return np.stack([-_SH1 * d[:, 1], _SH1 * d[:, 2], -_SH1 * d[:, 0]], 1)
 
 
 def _fragments(s: Splats, K, R, t, w, h, rmax: int = 10):
@@ -103,6 +132,16 @@ def _fragments(s: Splats, K, R, t, w, h, rmax: int = 10):
     al = np.concatenate(A); pw = np.concatenate(Pw); sid = np.concatenate(Sid); fz = np.concatenate(Z)
     e = np.concatenate(E); qx = np.concatenate(QX); qy = np.concatenate(QY)
     o = np.lexsort((fz, pix))
+    # stop going deeper once a pixel is covered (like 3DGS): fragments behind
+    # T < 1/1000 change nothing visible, and dropping them saves most memory
+    ps_, as_ = pix[o], np.minimum(al[o], 0.99)
+    la = np.log1p(-as_)
+    start = np.r_[True, ps_[1:] != ps_[:-1]]
+    seg = np.cumsum(start) - 1
+    cs = np.cumsum(la)
+    first = np.nonzero(start)[0]
+    Tin = np.exp(cs - la - (cs[first] - la[first])[seg])
+    o = o[Tin > 1e-3]
     # d p / d m (exact with the 0.3 px low-pass): −2p − 0.3·|Σ'⁻¹d|²
     # d p / d μ2D = Σ'⁻¹ d = q   (moving the centre towards the pixel raises p)
     # d μ2D / d X_world = J R  (per splat, rows 2×3)
@@ -141,6 +180,11 @@ class _Adam:
     def __init__(self, shape, lr):
         self.m = np.zeros(shape); self.v = np.zeros(shape); self.lr = lr; self.t = np.zeros(shape[0])
 
+    def grow(self, n_new: int) -> None:
+        self.m = np.concatenate([self.m, np.zeros((n_new,) + self.m.shape[1:])])
+        self.v = np.concatenate([self.v, np.zeros((n_new,) + self.v.shape[1:])])
+        self.t = np.concatenate([self.t, np.zeros(n_new)])
+
     def step(self, p, g, rows, b1=0.9, b2=0.999):
         self.t[rows] += 1
         self.m[rows] = b1 * self.m[rows] + (1 - b1) * g
@@ -152,7 +196,8 @@ class _Adam:
 
 def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: int = 300, width: int = 400,
            lr_colour: float = 0.02, lr_opacity: float = 0.05, lr_size: float = 0.02, prune: float = 0.03,
-           lr_position: float = 0.02, max_move: float = 3.0,
+           lr_position: float = 0.02, max_move: float = 3.0, lr_sh: float = 0.004,
+           densify: bool = True, densify_every: int = 50, densify_frac: float = 0.04, max_growth: float = 1.6,
            seed: int = 0, crop: int = 0,
            progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Adjust colour, opacity and size of every splat to match the training photos."""
@@ -161,6 +206,10 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
     n = len(s.xyz)
     opt_c, opt_o, opt_s = _Adam((n, 3), lr_colour), _Adam((n,), lr_opacity), _Adam((n,), lr_size)
     opt_p = _Adam((n, 3), lr_position)
+    opt_h = _Adam((n, 3, 3), lr_sh)
+    opts = (opt_c, opt_o, opt_s, opt_p, opt_h)
+    n0 = n
+    grad_acc = np.zeros(n); seen_acc = np.zeros(n)
     rng = np.random.default_rng(seed)
     photos = {}
     for i in train:
@@ -187,7 +236,11 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         if fr is None:
             continue
         pix, al, dpdm, sid, qx, qy, Jw = fr
-        col = s.colour[sid]
+        centre = -scene.R[i].T @ scene.t[i]
+        dirs = s.xyz[sid] - centre
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True) + 1e-12
+        B = _sh1_basis(dirs)                                          # (F,3)
+        col = np.clip(s.colour[sid] + np.einsum("fk,fkc->fc", B, s.sh1[sid]), 0, 1)
         img, T, wgt, after = _composite(pix, al, col, h * w, 0.0)
         res = img - gt.reshape(-1, 3)
         dC = np.sign(res) / (h * w)                                    # L1 loss
@@ -208,6 +261,14 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         Gc = np.stack([np.bincount(inv, weights=gc[:, ch]) for ch in range(3)], 1)
         Go = np.bincount(inv, weights=g_logit); Gm = np.bincount(inv, weights=g_m)
         Gp = np.stack([np.bincount(inv, weights=gX[:, ch]) for ch in range(3)], 1) * s.unit[rows][:, None]
+        Gh = np.zeros((len(rows), 3, 3))
+        for kk in range(3):
+            for ch in range(3):
+                Gh[:, kk, ch] = np.bincount(inv, weights=gc[:, ch] * B[:, kk])
+        opt_h.step(s.sh1, Gh, rows)
+        # densification statistics: how hard each splat is pulled across the screen
+        pull = np.hypot(np.bincount(inv, weights=ga * qx), np.bincount(inv, weights=ga * qy))
+        grad_acc[rows] += pull; seen_acc[rows] += 1
         opt_c.step(s.colour, Gc, rows); opt_o.step(s.opa_logit, Go, rows); opt_s.step(s.size, Gm, rows)
         if lr_position > 0:
             opt_p.step(s.pos_u, Gp, rows)
@@ -215,6 +276,18 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
             s.xyz[rows] = s.xyz0[rows] + s.pos_u[rows] * s.unit[rows][:, None]
         np.clip(s.colour, 0, 1, out=s.colour)
         np.clip(s.size, -1.5, 0.4, out=s.size)
+        if densify and (k + 1) % densify_every == 0 and densify_every <= k + 1 <= 0.7 * steps \
+                and len(s.xyz) < max_growth * n0:
+            mean = np.where(seen_acc >= 2, grad_acc / np.maximum(seen_acc, 1), 0)
+            room = int(max_growth * n0) - len(s.xyz)
+            cnt = min(room, int(densify_frac * len(s.xyz)))
+            if cnt > 0:
+                pick = np.argpartition(-mean, cnt)[:cnt]
+                pick = pick[mean[pick] > 0]
+                s.split(pick)
+                for o in opts:
+                    o.grow(len(pick))
+                grad_acc = np.zeros(len(s.xyz)); seen_acc = np.zeros(len(s.xyz))
         if (k + 1) % 10 == 0:
             pr((k + 1) / steps, f"Polishing {k + 1}/{steps} · photo error {np.mean(loss_hist[-10:]) * 255:.1f}")
     keep = 1.0 / (1.0 + np.exp(-s.opa_logit)) >= prune

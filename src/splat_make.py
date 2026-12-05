@@ -255,15 +255,8 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
 
 def write_splat_ply(path: str, s: Dict[str, np.ndarray]) -> None:
     n = len(s["xyz"])
-    names = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
-             "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
-    arr = np.zeros(n, dtype=[(k, "<f4") for k in names])
-    arr["x"], arr["y"], arr["z"] = s["xyz"].T
-    arr["nx"], arr["ny"], arr["nz"] = s["normal"].T
-    arr["f_dc_0"], arr["f_dc_1"], arr["f_dc_2"] = s["f_dc"].T
-    arr["opacity"] = s["opacity"]
-    arr["scale_0"], arr["scale_1"], arr["scale_2"] = s["scale"].T
-    arr["rot_0"], arr["rot_1"], arr["rot_2"], arr["rot_3"] = s["rot"].T
+    arr = _as_struct(s)
+    names = list(arr.dtype.names)
     head = "ply\nformat binary_little_endian 1.0\n" + f"element vertex {n}\n" + \
            "".join(f"property float {k}\n" for k in names) + "end_header\n"
     with open(path, "wb") as f:
@@ -325,7 +318,11 @@ _NAMES = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2", "opacit
 
 
 def _as_struct(s: Dict[str, np.ndarray]) -> np.ndarray:
-    arr = np.zeros(len(s["xyz"]), dtype=[(k, "<f4") for k in _NAMES])
+    n_rest = s["f_rest"].shape[1] if "f_rest" in s else 0
+    names = _NAMES[:9] + [f"f_rest_{i}" for i in range(n_rest)] + _NAMES[9:]
+    arr = np.zeros(len(s["xyz"]), dtype=[(k, "<f4") for k in names])
+    for i in range(n_rest):
+        arr[f"f_rest_{i}"] = s["f_rest"][:, i]
     arr["x"], arr["y"], arr["z"] = s["xyz"].T
     arr["nx"], arr["ny"], arr["nz"] = s["normal"].T
     arr["f_dc_0"], arr["f_dc_1"], arr["f_dc_2"] = s["f_dc"].T
@@ -337,6 +334,10 @@ def _as_struct(s: Dict[str, np.ndarray]) -> np.ndarray:
 
 def _from_struct(a: np.ndarray) -> Dict[str, np.ndarray]:
     st = lambda *k: np.stack([a[x] for x in k], 1)
-    return {"xyz": st("x", "y", "z"), "normal": st("nx", "ny", "nz"), "f_dc": st("f_dc_0", "f_dc_1", "f_dc_2"),
-            "opacity": a["opacity"].copy(), "scale": st("scale_0", "scale_1", "scale_2"),
-            "rot": st("rot_0", "rot_1", "rot_2", "rot_3")}
+    out = {"xyz": st("x", "y", "z"), "normal": st("nx", "ny", "nz"), "f_dc": st("f_dc_0", "f_dc_1", "f_dc_2"),
+           "opacity": a["opacity"].copy(), "scale": st("scale_0", "scale_1", "scale_2"),
+           "rot": st("rot_0", "rot_1", "rot_2", "rot_3")}
+    rest = sorted([k for k in a.dtype.names if k.startswith("f_rest_")], key=lambda k: int(k.split("_")[-1]))
+    if rest:
+        out["f_rest"] = st(*rest)
+    return out

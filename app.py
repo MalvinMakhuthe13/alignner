@@ -550,7 +550,7 @@ with t_splat:
         except Exception:  # noqa: BLE001
             pass
         if steps and n_pts:
-            est = steps * 5 * max(0.3, n_pts / 1_000_000) / max(1, (os.cpu_count() or 2) / 2)
+            est = steps * 3.3 * max(0.3, n_pts / 1_000_000) / max(1, (os.cpu_count() or 2) / 2)
             c1.caption(f"About {est / 60:.0f} min for {n_pts:,} points (estimate) · needs ~4 GB free memory")
         other = st.file_uploader("Compare with another splat (.ply from Brush, Postshot, …) — optional", type=["ply"],
                                  key="cmp_ply")
