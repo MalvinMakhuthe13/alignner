@@ -558,6 +558,9 @@ with t_splat:
         hold = c2.toggle("Score on unseen photos", True,
                          help="Every 8th photo is kept out of splat making and used to score the result "
                               "(the standard test for splat trainers). Turn off to use every photo.")
+        score_width = c2.select_slider("Held-out score resolution", [320, 480, 640, 800, 960],
+                                       value=960 if polish_backend == "gpu" else 480,
+                                       help="Use the same resolution when comparing CPU, GPU and external splat files.")
         surround = c2.toggle("Whole scene (floor and room)", True,
                              help="Also makes splats for what's around the object: the floor is continued as a "
                                   "plane and the room as a distant backdrop, coloured from the photos. Without it "
@@ -598,8 +601,9 @@ with t_splat:
                         files[Path(other.name).stem] = str(op)
                     cmp_dir = exp_dir / "splat_scores"
                     with st.spinner("Scoring on the unseen photos…"):
-                        ss["splat_out"]["score"] = score(load_colmap(str(exp_dir)), files, width=480,
+                        ss["splat_out"]["score"] = score(load_colmap(str(exp_dir)), files, width=score_width,
                                                          save_dir=str(cmp_dir))
+                    ss["splat_out"]["score_width"] = score_width
                     ss["splat_out"]["cmp_dir"] = str(cmp_dir)
             except (ValueError, RuntimeError) as e:
                 st.error(str(e))
@@ -618,8 +622,8 @@ with t_splat:
                          "Coverage": f"{r.get('coverage', 0):.0%}", "Splats": f"{r['splats']:,}"}
                         for n, r in sorted(res["score"].items(), key=lambda x: -x[1]["psnr"])]
                 st.dataframe(rows, hide_index=True, **FULL)
-                st.caption("Higher is better. Whole-photo scores also count background nobody reconstructed; "
-                           "'where it draws' shows how true the splats are, 'coverage' how much of the photo they fill.")
+                st.caption(f"Held-out evaluation at {res.get('score_width', 480)}px. Higher is better. Whole-photo scores also count background nobody reconstructed; "
+                           "'where it draws' shows how true the splats are, 'coverage' how much of the photo they fill. Keep this resolution identical when comparing runs.")
                 imgs = sorted(Path(res["cmp_dir"]).glob("compare_*.jpg"))[:3]
                 if imgs:
                     st.caption("Unseen photo │ " + " │ ".join(res["score"].keys()))
