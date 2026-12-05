@@ -614,6 +614,7 @@ with t_splat:
                 st.warning(info["warning"])
             st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
+                       + (f" · {info['polish_backend']}" if info.get("polish_backend") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
             if res.get("score"):
                 rows = [{"Splat": n, "PSNR (whole photo)": round(r["psnr"], 2),
