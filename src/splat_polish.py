@@ -43,8 +43,25 @@ class Splats:
         self._R = _rotmats(self.rot / np.linalg.norm(self.rot, axis=1, keepdims=True))
         # view-dependent colour, degree 1: colour += Σ_k B_k(view dir) · sh1[k]
         self.sh1 = np.zeros((len(self.xyz), 3, 3))
+        # shape: stretch each surface axis (log) and turn the disc about its normal,
+        # so splats can line up with edges instead of staying round
+        self.stretch = np.zeros((len(self.xyz), 2))
+        self.spin = np.zeros(len(self.xyz))
+        self._R0 = self._R.copy()
 
-    PER_SPLAT = ("xyz", "normal", "rot", "log_scale", "colour", "opa_logit", "size", "xyz0", "pos_u", "unit", "_R", "sh1")
+    PER_SPLAT = ("xyz", "normal", "rot", "log_scale", "colour", "opa_logit", "size", "xyz0", "pos_u", "unit", "_R",
+                 "sh1", "stretch", "spin", "_R0")
+
+    def scales(self, idx=slice(None)) -> np.ndarray:
+        ls = self.log_scale[idx] + self.size[idx][:, None]
+        ls[:, :2] += self.stretch[idx]
+        return np.exp(ls)
+
+    def set_spin(self, rows) -> None:
+        c, s_ = np.cos(self.spin[rows]), np.sin(self.spin[rows])
+        Rz = np.zeros((len(c), 3, 3)); Rz[:, 0, 0] = c; Rz[:, 0, 1] = -s_; Rz[:, 1, 0] = s_; Rz[:, 1, 1] = c
+        Rz[:, 2, 2] = 1
+        self._R[rows] = self._R0[rows] @ Rz
 
     def split(self, idx: np.ndarray, factor: float = 1.6) -> None:
         """Replace each chosen splat by two smaller ones side by side along its
@@ -68,12 +85,52 @@ class Splats:
 
     def to_dict(self) -> Dict[str, np.ndarray]:
         sc = self.log_scale + self.size[:, None]
+        sc[:, :2] += self.stretch
         return {"xyz": self.xyz.astype(np.float32), "normal": self.normal,
                 "f_dc": ((np.clip(self.colour, 0, 1) - 0.5) / SH_C0).astype(np.float32),
                 "opacity": self.opa_logit.astype(np.float32), "scale": sc.astype(np.float32),
-                "rot": self.rot.astype(np.float32),
+                "rot": _quat(self._R).astype(np.float32),
                 # INRIA layout: channel-major, coefficients 1..3 per channel
                 "f_rest": np.transpose(self.sh1, (0, 2, 1)).reshape(len(self.xyz), 9).astype(np.float32)}
+
+
+def _quat(M: np.ndarray) -> np.ndarray:
+    """Rotation matrices → unit quaternions (w, x, y, z), robust for any angle."""
+    n = len(M); q = np.zeros((n, 4))
+    m00, m11, m22 = M[:, 0, 0], M[:, 1, 1], M[:, 2, 2]
+    tr = m00 + m11 + m22
+    cases = np.argmax(np.stack([tr, m00, m11, m22], 1), 1)
+    for c in range(4):
+        i = np.nonzero(cases == c)[0]
+        if not len(i):
+            continue
+        A = M[i]
+        if c == 0:
+            r = np.sqrt(1 + tr[i]) * 2
+            q[i] = np.stack([0.25 * r, (A[:, 2, 1] - A[:, 1, 2]) / r, (A[:, 0, 2] - A[:, 2, 0]) / r,
+                             (A[:, 1, 0] - A[:, 0, 1]) / r], 1)
+        elif c == 1:
+            r = np.sqrt(np.maximum(1 + m00[i] - m11[i] - m22[i], 1e-12)) * 2
+            q[i] = np.stack([(A[:, 2, 1] - A[:, 1, 2]) / r, 0.25 * r, (A[:, 0, 1] + A[:, 1, 0]) / r,
+                             (A[:, 0, 2] + A[:, 2, 0]) / r], 1)
+        elif c == 2:
+            r = np.sqrt(np.maximum(1 + m11[i] - m00[i] - m22[i], 1e-12)) * 2
+            q[i] = np.stack([(A[:, 0, 2] - A[:, 2, 0]) / r, (A[:, 0, 1] + A[:, 1, 0]) / r, 0.25 * r,
+                             (A[:, 1, 2] + A[:, 2, 1]) / r], 1)
+        else:
+            r = np.sqrt(np.maximum(1 + m22[i] - m00[i] - m11[i], 1e-12)) * 2
+            q[i] = np.stack([(A[:, 1, 0] - A[:, 0, 1]) / r, (A[:, 0, 2] + A[:, 2, 0]) / r,
+                             (A[:, 1, 2] + A[:, 2, 1]) / r, 0.25 * r], 1)
+    return q / np.linalg.norm(q, axis=1, keepdims=True)
+
+
+def shape_grads(s, sid, qx, qy, Jw):
+    """d p / d stretch_a and d p / d spin per fragment (exact, incl. the low-pass)."""
+    S2 = s.scales(sid)[:, :2] ** 2
+    Rl = s._R[sid]
+    v0 = np.einsum("fij,fj->fi", Jw[sid], Rl[:, :, 0]); v1 = np.einsum("fij,fj->fi", Jw[sid], Rl[:, :, 1])
+    a0 = qx * v0[:, 0] + qy * v0[:, 1]; a1 = qx * v1[:, 0] + qy * v1[:, 1]
+    return S2[:, 0] * a0 * a0, S2[:, 1] * a1 * a1, (S2[:, 0] - S2[:, 1]) * a0 * a1
 
 
 def _sh1_basis(d: np.ndarray) -> np.ndarray:
@@ -94,7 +151,7 @@ def _fragments(s: Splats, K, R, t, w, h, rmax: int = 10):
     if not len(idx):
         return None
     Xs, zs, us, vs = Xc[idx], z[idx], u[idx], v[idx]
-    S = np.exp(s.log_scale[idx] + s.size[idx][:, None])
+    S = s.scales(idx)
     M = R @ s._R[idx] * S[:, None, :]
     cov = M @ np.transpose(M, (0, 2, 1))
     J = np.zeros((len(idx), 2, 3))
@@ -224,6 +281,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
            lr_position: float = 0.02, max_move: float = 3.0, lr_sh: float = 0.004,
            densify: bool = True, densify_every: int = 50, densify_frac: float = 0.04, max_growth: float = 1.6,
            seed: int = 0, crop: int = 0, settle: bool = True, structure: float = 0.2,
+           shape: bool = True, lr_spin: float = 0.03,
            progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Adjust colour, opacity and size of every splat to match the training photos."""
     pr = progress or (lambda f, m: None)
@@ -232,10 +290,11 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
     opt_c, opt_o, opt_s = _Adam((n, 3), lr_colour), _Adam((n,), lr_opacity), _Adam((n,), lr_size)
     opt_p = _Adam((n, 3), lr_position)
     opt_h = _Adam((n, 3, 3), lr_sh)
-    opts = (opt_c, opt_o, opt_s, opt_p, opt_h)
+    opt_st, opt_sp = _Adam((n, 2), lr_size), _Adam((n,), lr_spin)
+    opts = (opt_c, opt_o, opt_s, opt_p, opt_h, opt_st, opt_sp)
     base_lr = [o.lr for o in opts]
     # learning rates settle over training (like 3DGS): positions to 1 %, the rest to 30 %
-    end_frac = (0.3, 0.3, 0.3, 0.01, 0.3)
+    end_frac = (0.3, 0.3, 0.3, 0.01, 0.3, 0.3, 0.3)
     n0 = n
     grad_acc = np.zeros(n); seen_acc = np.zeros(n)
     rng = np.random.default_rng(seed)
@@ -305,6 +364,12 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         pull = np.hypot(np.bincount(inv, weights=ga * qx), np.bincount(inv, weights=ga * qy))
         grad_acc[rows] += pull; seen_acc[rows] += 1
         opt_c.step(s.colour, Gc, rows); opt_o.step(s.opa_logit, Go, rows); opt_s.step(s.size, Gm, rows)
+        if shape:
+            d0, d1, dsp = shape_grads(s, sid, qx, qy, Jw)
+            Gst = np.stack([np.bincount(inv, weights=ga * d0), np.bincount(inv, weights=ga * d1)], 1)
+            opt_st.step(s.stretch, Gst, rows); np.clip(s.stretch, -1.2, 1.2, out=s.stretch)
+            opt_sp.step(s.spin, np.bincount(inv, weights=ga * dsp), rows)
+            s.set_spin(rows)
         if lr_position > 0:
             opt_p.step(s.pos_u, Gp, rows)
             np.clip(s.pos_u, -max_move, max_move, out=s.pos_u)

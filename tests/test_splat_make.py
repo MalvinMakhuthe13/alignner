@@ -83,6 +83,23 @@ def test_polish_gradients_match_finite_differences():
             old = s.xyz[j, ax]; s.xyz[j, ax] = old + 1e-5; lp = loss(s); s.xyz[j, ax] = old - 1e-5; lm = loss(s)
             s.xyz[j, ax] = old
             assert abs((lp - lm) / 2e-5 - G[j]) < 0.05 * max(1, abs(G[j])), ("xyz", ax, j)
+    # shape: stretching each surface axis and turning about the normal (exact)
+    from src.splat_polish import shape_grads
+    s.stretch[:] = rng.normal(0, 0.3, (n, 2)); s.spin[:] = rng.normal(0, 0.5, n); s.set_spin(np.arange(n))
+    pix, al, dpdm, sid, qx, qy, Jw = _fragments(s, K, R, t, w, h); col = s.colour[sid]
+    _, T, wgt, after = _composite(pix, al, col, h * w, 0.2)
+    g = Wt[pix]
+    da = np.einsum("fc,fc->f", g, T[:, None] * col - after / (1 - al)[:, None]) * al
+    d0, d1, dsp = shape_grads(s, sid, qx, qy, Jw)
+    for name, dd, get in (("stretch0", d0, lambda: s.stretch[:, 0]), ("stretch1", d1, lambda: s.stretch[:, 1]),
+                          ("spin", dsp, lambda: s.spin)):
+        G = np.bincount(sid, weights=da * dd, minlength=n)
+        for j in range(n):
+            a = get(); old = a[j]
+            a[j] = old + 1e-6; s.set_spin(np.arange(n)); lp = loss(s)
+            a[j] = old - 1e-6; s.set_spin(np.arange(n)); lm = loss(s)
+            a[j] = old; s.set_spin(np.arange(n))
+            assert abs((lp - lm) / 2e-6 - G[j]) < 1e-3 * max(1, abs(G[j])), (name, j)
 
 
 def test_polish_improves_unseen_views():

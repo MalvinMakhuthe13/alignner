@@ -531,12 +531,14 @@ with t_splat:
             st.warning("This export has no dense cloud — splats will be thin. Build the dense cloud in ④ Scene and "
                        "prepare the export again.")
         c1, c2 = st.columns(2)
-        quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Maximum"], index=1,
+        quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"], index=1,
                            help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
         profiles = {
             "Quick preview": (0, 480, 200, 1.0),
             "Balanced": (300, 480, 200, 1.4),
             "High quality": (1000, 480, 240, 1.6),
+            # best measured on held-out photos of a real capture (~1.5 h on a laptop)
+            "Photo finish": (800, 640, 256, 1.6),
             "Maximum": (1800, 560, 280, 1.8),
         }
         steps, polish_width, polish_crop, max_growth = profiles[quality]
