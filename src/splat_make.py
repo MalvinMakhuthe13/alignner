@@ -276,6 +276,7 @@ MIN_POINTS = 50_000
 
 
 def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = True, clean: bool = True,
+                       surroundings: bool = True,
                        progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
@@ -296,7 +297,10 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
                            "④ Scene and export again for solid splats.")
     train, test = split_views(len(scene.names), 8 if hold_out else 0)
     info["train"], info["test"] = len(train), len(test)
-    sp = make_splats(scene, train, progress=lambda f, m: pr(0.3 * f, m))
+    sp = make_splats(scene, train, progress=lambda f, m: pr(0.25 * f, m))
+    if surroundings:
+        sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
+        info["surroundings"] = binfo["added"]
     if polish_steps:
         from .splat_polish import polish
         sp = polish(scene, sp, train, steps=polish_steps, width=480, crop=200,
@@ -341,3 +345,133 @@ def _from_struct(a: np.ndarray) -> Dict[str, np.ndarray]:
     if rest:
         out["f_rest"] = st(*rest)
     return out
+
+
+# ───────────────────────────────────────────── the rest of the scene
+def _floor_plane(scene: Scene, train: List[int]) -> Optional[Tuple[np.ndarray, float]]:
+    """The lowest big horizontal plane under the cameras (the floor), as (n, d)
+    with n·x + d = 0 and n pointing up. RANSAC over the points."""
+    up = -np.mean([scene.R[i][1] for i in train], axis=0)            # image "up" in the world
+    up /= np.linalg.norm(up)
+    P = scene.xyz[:: max(1, len(scene.xyz) // 200_000)]
+    if len(P) < 500:
+        return None
+    ext = float(np.ptp(np.percentile(P, [5, 95], axis=0), axis=0).max())
+    rng = np.random.default_rng(0)
+    best = None
+    h = P @ up
+    for _ in range(400):
+        a, b, c = P[rng.choice(len(P), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        nn = np.linalg.norm(n)
+        if nn < 1e-12:
+            continue
+        n /= nn
+        if n @ up < 0:
+            n = -n
+        if n @ up < np.cos(np.radians(25)):
+            continue
+        d = -n @ a
+        inl = np.abs(P @ n + d) < 0.01 * ext
+        cnt = int(inl.sum())
+        if cnt < 0.03 * len(P):
+            continue
+        height = float(np.median(h[inl]))
+        # lowest plane wins among the well-supported ones (floor below the table)
+        key = (-height, cnt)
+        if best is None or key > best[0]:
+            best = (key, n, d, inl)
+    if best is None:
+        return None
+    _, n, d, inl = best
+    Q = P[inl]
+    c = Q.mean(0)
+    _, _, vt = np.linalg.svd(Q - c, full_matrices=False)               # refine on the inliers
+    n2 = vt[2] * (1 if vt[2] @ up > 0 else -1)
+    return n2, float(-n2 @ c)
+
+
+def add_background(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, width: int = 320, grid: int = 3,
+                   cover: float = 0.9,
+                   progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
+    """Splats for everything the photos show but the surface splats don't
+    cover: the floor (continued as a plane) and the surroundings (a distant
+    backdrop around the scene), coloured from the photos. Polishing then
+    trains them with the rest."""
+    from scipy.spatial import cKDTree
+    from .splat_eval import load_splats, render
+    pr = progress or (lambda f, m: None)
+    import tempfile, os
+    fd, path = tempfile.mkstemp(suffix=".ply"); os.close(fd)
+    write_splat_ply(path, sp)
+    view = load_splats(path); os.unlink(path)
+    centre = np.median(scene.xyz, axis=0)
+    cams = np.array([scene.centre(i) for i in train])
+    r_back = 2.5 * float(np.max(np.linalg.norm(cams - centre, axis=1)))
+    floor = _floor_plane(scene, train)
+    pts, cols, nrm, size = [], [], [], []
+    for k, i in enumerate(train):
+        w0, h0 = scene.size[i]
+        s = width / w0
+        w, h = width, round(h0 * s)
+        K = scene.K[i].copy(); K[:2] *= s
+        _, alpha = render(view, K, scene.R[i], scene.t[i], w, h, with_alpha=True)
+        img = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)[:, :, ::-1]
+        ys, xs = np.mgrid[grid // 2:h:grid, grid // 2:w:grid]
+        ys, xs = ys.ravel(), xs.ravel()
+        hole = alpha[ys, xs] < cover
+        ys, xs = ys[hole], xs[hole]
+        if not len(ys):
+            continue
+        rays_c = np.stack([(xs - K[0, 2]) / K[0, 0], (ys - K[1, 2]) / K[1, 1], np.ones(len(xs))], 1)
+        rays = rays_c @ scene.R[i]                                         # world directions
+        rays /= np.linalg.norm(rays, axis=1, keepdims=True)
+        o = scene.centre(i)
+        hit = np.full(len(rays), np.inf); nn = np.zeros((len(rays), 3))
+        if floor is not None:
+            n, d = floor
+            den = rays @ n
+            tf = -(o @ n + d) / np.where(np.abs(den) > 1e-9, den, np.nan)
+            okf = np.isfinite(tf) & (tf > 0) & (tf < r_back)
+            hit[okf] = tf[okf]; nn[okf] = n
+        # backdrop: sphere around the scene
+        oc = o - centre
+        b = rays @ oc
+        disc = b * b - (oc @ oc - r_back ** 2)
+        ts = -b + np.sqrt(np.maximum(disc, 0))
+        back = ~np.isfinite(hit) | (hit > ts)
+        hit[back] = ts[back]
+        X = o + rays * hit[:, None]
+        nn[back] = -(X[back] - centre) / np.linalg.norm(X[back] - centre, axis=1, keepdims=True)
+        # splat size: the footprint of one grid cell at that distance, seen face-on
+        foot = grid * hit / K[0, 0] / np.maximum(np.abs(np.einsum("ij,ij->i", rays, nn)), 0.25)
+        pts.append(X); cols.append(img[ys, xs].astype(np.float64)); nrm.append(nn); size.append(foot)
+        pr((k + 1) / len(train), f"Surroundings from photo {k + 1}/{len(train)}")
+    info = {"floor": floor is not None}
+    if not pts:
+        return sp, {**info, "added": 0}
+    X = np.concatenate(pts); C = np.concatenate(cols); N = np.concatenate(nrm); F = np.concatenate(size)
+    # merge splats several photos put in the same place (cells about one footprint wide)
+    cell = np.floor(X / np.maximum(F, 1e-9)[:, None]).astype(np.int64)
+    _, first, inv = np.unique(cell, axis=0, return_index=True, return_inverse=True)
+    inv = inv.ravel()
+    cnt = np.bincount(inv)
+    Cm = np.stack([np.bincount(inv, weights=C[:, c]) for c in range(3)], 1) / cnt[:, None]
+    X, N, F = X[first], N[first], F[first]
+    # don't put background where real surface splats already are
+    near_surface = cKDTree(sp["xyz"]).query(X, k=1)[0] < 0.2 * F
+    keep = ~near_surface
+    X, N, F, Cm = X[keep], N[keep], F[keep], Cm[keep]
+    a = np.where(np.abs(N[:, :1]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 1.0, 0]]))
+    T1 = np.cross(N, a); T1 /= np.linalg.norm(T1, axis=1, keepdims=True)
+    T2 = np.cross(N, T1)
+    sig = 0.6 * F
+    bg = {"xyz": X.astype(np.float32), "normal": N.astype(np.float32),
+          "f_dc": ((Cm / 255.0 - 0.5) / SH_C0).astype(np.float32),
+          "opacity": np.full(len(X), np.log(0.97 / 0.03), np.float32),
+          "scale": np.log(np.stack([sig, sig, 0.15 * sig], 1)).astype(np.float32),
+          "rot": _quat_from_basis(T1, T2, N).astype(np.float32)}
+    out = {k: np.concatenate([sp[k], bg[k]]) for k in ("xyz", "normal", "f_dc", "opacity", "scale", "rot")}
+    if "f_rest" in sp:
+        out["f_rest"] = np.concatenate([sp["f_rest"], np.zeros((len(X), sp["f_rest"].shape[1]), np.float32)])
+    return out, {**info, "added": int(len(X))}

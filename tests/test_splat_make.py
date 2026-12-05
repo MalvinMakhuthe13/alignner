@@ -112,3 +112,22 @@ def test_splats_from_export_uses_dense_cloud_and_warns_when_thin():
         sp, info = splats_from_export(td + "/colmap")
         assert info["source"] == "dense cloud" and info["points"] == len(cloud)
         assert info["splats"] > 0.8 * len(cloud) and info["test"] == 2
+
+
+def test_surroundings_fill_the_frame():
+    from src.splat_make import add_background
+    with tempfile.TemporaryDirectory() as td:
+        paths, _, _ = make_scene(td + "/img", n=16)
+        rec = IncrementalSfM(max_features=4000, focal_px=1100.0).run(paths)
+        cloud = densify(rec, max_side=700, step=2, voxels_across=500, refine=False)
+        export_colmap(rec, td + "/colmap", extra_points=(cloud.points, cloud.colors))
+        scene = load_colmap(td + "/colmap")
+        train, _ = split_views(len(scene.names))
+        sp = make_splats(scene, train)
+        full, info = add_background(scene, sp, train)
+        assert info["floor"] and info["added"] > 0
+        write_splat_ply(td + "/a.ply", sp); write_splat_ply(td + "/b.ply", full)
+        res = score(scene, {"object": td + "/a.ply", "scene": td + "/b.ply"}, width=320)
+        print(res)
+        assert res["scene"]["coverage"] > 0.97 > res["object"]["coverage"]
+        assert res["scene"]["psnr"] > res["object"]["psnr"] + 2
