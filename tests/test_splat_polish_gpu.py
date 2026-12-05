@@ -2,7 +2,13 @@
 import numpy as np
 import pytest
 
-from src.splat_polish_gpu import _make_sh, gpu_status
+from src.splat_polish_gpu import _geometry_mask, _make_sh, gpu_status
+
+
+def test_geometry_mask_distinguishes_measured_and_fill_splats():
+    mask = _geometry_mask(6, 4)
+    np.testing.assert_array_equal(mask, np.array([1, 1, 1, 1, 0, 0], np.float32))
+    np.testing.assert_array_equal(_geometry_mask(3, None), np.ones(3, np.float32))
 
 
 def test_make_sh_initializes_degree_one_coefficients():
