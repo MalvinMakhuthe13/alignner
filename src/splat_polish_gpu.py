@@ -160,6 +160,7 @@ def polish_gpu(
         sc = min(1.0, effective_width / w0)
         target_w = max(1, int(round(w0 * sc)))
         target_h = max(1, int(round(h0 * sc)))
+        sx, sy = target_w / w0, target_h / h0
         bgr = cv2.imread(scene.paths[i], cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError(f"Could not read training image: {scene.paths[i]}")
@@ -167,8 +168,8 @@ def polish_gpu(
             bgr = cv2.resize(bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
         gt_np = bgr[:, :, ::-1].copy().astype(np.float32) / 255.0
         K = scene.K[i].astype(np.float32).copy()
-        K[0, :] *= sc
-        K[1, :] *= sc
+        K[0, :] *= sx
+        K[1, :] *= sy
         R = np.asarray(scene.R[i], dtype=np.float32)
         t = np.asarray(scene.t[i], dtype=np.float32).reshape(3)
         view = np.eye(4, dtype=np.float32)
