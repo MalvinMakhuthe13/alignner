@@ -146,7 +146,7 @@ def polish_gpu(
 
     means0 = torch.as_tensor(xyz_np, device=device)
     means = torch.nn.Parameter(means0.clone())
-    q_np = np.asarray(sp["rot"], dtype=np.float32)
+    q_np = np.asarray(sp["rot"], dtype=np.float32).copy()
     q_np /= np.maximum(np.linalg.norm(q_np, axis=1, keepdims=True), 1e-8)
     quats = torch.nn.Parameter(torch.as_tensor(q_np, device=device))
     scale_np = np.exp(np.asarray(sp["scale"], dtype=np.float32))
