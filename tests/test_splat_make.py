@@ -91,6 +91,15 @@ def test_held_out_split_keeps_training_photo_for_single_image():
     assert split_views(0) == ([], [])
 
 
+
+def test_score_rejects_capture_without_held_out_views():
+    from types import SimpleNamespace
+    from src.splat_eval import score
+    scene = SimpleNamespace(names=["only_photo.jpg"])
+    with pytest.raises(ValueError, match="Held-out scoring needs at least one photo"):
+        score(scene, {}, every=8)
+
+
 def test_render_single_splat_lands_where_expected():
     # one red splat straight ahead of a camera at the origin → red centre pixel
     sp = {"xyz": np.array([[0.0, 0.0, 5.0]]), "scale": np.full((1, 3), 0.05), "rot": np.array([[1.0, 0, 0, 0]]),
