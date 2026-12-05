@@ -24,10 +24,19 @@ def gpu_status() -> tuple[bool, str]:
         return False, f"PyTorch is not installed: {exc}"
     if not torch.cuda.is_available():
         return False, "PyTorch is installed, but CUDA is not available."
+    import importlib.metadata
     import importlib.util
     if importlib.util.find_spec("gsplat") is None:
         return False, "gsplat is not installed in this Python environment."
-    return True, f"{torch.cuda.get_device_name(0)} · {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB VRAM"
+    try:
+        version = importlib.metadata.version("gsplat")
+        parts = tuple(int(x) for x in version.split("+", 1)[0].split(".")[:3])
+    except Exception:  # noqa: BLE001
+        parts = (0, 0, 0)
+        version = "unknown"
+    if parts < (1, 5, 3):
+        return False, f"gsplat {version} is too old; install gsplat 1.5.3 or newer for the 2DGS rasterizer."
+    return True, f"{torch.cuda.get_device_name(0)} · {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB VRAM · gsplat {version}"
 
 
 def _ssim_loss(torch, pred, target):
