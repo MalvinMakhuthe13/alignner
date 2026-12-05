@@ -601,7 +601,7 @@ with t_splat:
                         ss["splat_out"]["score"] = score(load_colmap(str(exp_dir)), files, width=480,
                                                          save_dir=str(cmp_dir))
                     ss["splat_out"]["cmp_dir"] = str(cmp_dir)
-            except ValueError as e:
+            except (ValueError, RuntimeError) as e:
                 st.error(str(e))
         res = ss.get("splat_out")
         if res:
