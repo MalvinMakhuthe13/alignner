@@ -50,7 +50,7 @@ st.markdown(f"""
   .thumb.bad .badge {{ color:#ff8a8a }}
   .thumb .name {{ position:absolute; left:4px; top:4px; font:500 10px/1 system-ui; padding:2px 5px; border-radius:5px; background:rgba(0,0,0,.55); color:#ddd; max-width:90%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }}
 </style>
-<div class="an-title"><b>📷 Alignner</b><span>alignment for photogrammetry &amp; Gaussian splatting · CPU only · no AI</span></div>
+<div class="an-title"><b>📷 Alignner</b><span>photogrammetry &amp; Gaussian splatting · CPU-first · optional CUDA refinement</span></div>
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────── sidebar: quality presets
