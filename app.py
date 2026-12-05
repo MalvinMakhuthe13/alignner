@@ -535,7 +535,7 @@ with t_splat:
                        "prepare the export again.")
         c1, c2 = st.columns(2)
         quality = c1.radio("Quality", ["Quick (seconds)", "Polished", "Polished — long"], index=1,
-                           help="Polishing trains every splat against the photos on the CPU. More steps = closer to the photos.")
+                           help="Polishing trains every splat against the photos. The renderer is CPU-based; optional PyTorch computes the structural image loss on CUDA when available.")
         steps = {"Quick (seconds)": 0, "Polished": 300, "Polished — long": 1000}[quality]
         structural_weight = c1.slider("Structure / edge preservation (D-SSIM)", 0.0, 0.5, 0.20, 0.05,
                                        help="Adds a structural image loss to colour matching. Requires optional PyTorch; without it Alignner safely falls back to L1.") if steps else 0.0
