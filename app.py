@@ -628,8 +628,10 @@ with t_splat:
                 st.caption(f"Held-out evaluation at {res.get('score_width', 480)}px. Higher is better. Whole-photo scores also count background nobody reconstructed; "
                            "'where it draws' shows how true the splats are, 'coverage' how much of the photo they fill. Keep this resolution identical when comparing runs.")
                 with st.expander("Per-photo held-out diagnostics"):
-                    per_rows = [{"Splat": name, **view, "PSNR": round(view["psnr"], 2),
-                                 "SSIM": round(view["ssim"], 3), "Coverage": f"{view['coverage']:.0%}"}
+                    per_rows = [{"Splat": name, "Photo": view["image"], "PSNR": round(view["psnr"], 2),
+                                 "SSIM": round(view["ssim"], 3),
+                                 "PSNR where it draws": round(view["psnr_covered"], 2),
+                                 "Coverage": f"{view['coverage']:.0%}"}
                                 for name, result in res["score"].items() for view in result.get("per_view", [])]
                     if per_rows:
                         st.dataframe(per_rows, hide_index=True, **FULL)
