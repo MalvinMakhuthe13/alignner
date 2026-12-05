@@ -234,6 +234,7 @@ def _iter_visible_colour_samples(scene: Scene, P: np.ndarray, N: np.ndarray, spa
 
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.35,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
+                exposure_balance: bool = True,
                 progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Points → surface discs with robust multi-view colour, using bounded photo memory."""
     from scipy.spatial import cKDTree
@@ -275,7 +276,20 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     wsum2 = np.zeros(len(P), dtype=np.float32)
     for n, (i, idx, col, weight) in enumerate(
             _iter_visible_colour_samples(scene, P, N, spacing, train, max_side=max_side, map_side=map_side)):
-        deviation = np.abs(col - mean[idx]).sum(axis=1)
+        reference = mean[idx]
+        if exposure_balance:
+            # Robust per-channel exposure/white-balance estimate from points
+            # shared with the multi-view consensus. Ignore clipped/dark samples
+            # and avoid fitting from tiny overlaps.
+            valid = ((col > 16) & (col < 245) & (reference > 16) & (reference < 245))
+            gain = np.ones(3, dtype=np.float32)
+            for channel in range(3):
+                mask = valid[:, channel]
+                if int(mask.sum()) >= 64:
+                    ratios = reference[mask, channel] / np.maximum(col[mask, channel], 1.0)
+                    gain[channel] = np.clip(np.median(ratios), 0.5, 2.0)
+            col = np.clip(col * gain[None, :], 0, 255)
+        deviation = np.abs(col - reference).sum(axis=1)
         keep_colour = deviation < 60
         good_idx = idx[keep_colour]
         if len(good_idx):
@@ -331,7 +345,8 @@ MIN_POINTS = 50_000
 
 
 def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = True, clean: bool = True,
-                       surroundings: bool = True, polish_width: int = 480, polish_crop: int = 200,
+                       surroundings: bool = True, exposure_balance: bool = True,
+                       polish_width: int = 480, polish_crop: int = 200,
                        max_growth: float = 1.6, structure: float = 0.2,
                        progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
@@ -353,7 +368,8 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
                            "④ Scene and export again for solid splats.")
     train, test = split_views(len(scene.names), 8 if hold_out else 0)
     info["train"], info["test"] = len(train), len(test)
-    sp = make_splats(scene, train, progress=lambda f, m: pr(0.25 * f, m))
+    sp = make_splats(scene, train, exposure_balance=exposure_balance,
+                     progress=lambda f, m: pr(0.25 * f, m))
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
         info["surroundings"] = binfo["added"]
