@@ -593,6 +593,8 @@ with t_splat:
             st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
+            loss_info = info.get("training_loss", {})
+            st.caption("Training objective: " + str(loss_info.get("loss_backend", "unknown")) + " on " + str(loss_info.get("loss_device", "unknown")) + " · D-SSIM weight " + f"{info.get('structural_weight', 0):.2f}" + ("" if loss_info.get("structural_loss", False) else " · structural term unavailable; NumPy L1 fallback active"))
             if res.get("score"):
                 rows = [{"Splat": n, "PSNR (whole photo)": round(r["psnr"], 2),
                          "SSIM (0–1)": round(r["ssim"], 3),
