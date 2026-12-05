@@ -287,6 +287,9 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     pr = progress or (lambda f, m: None)
     scene = load_colmap(folder)
     info: dict = {"source": "points3D"}
+    from .splat_loss import backend_info
+    info["training_loss"] = backend_info(device)
+    info["structural_weight"] = float(structural_weight)
     dense = Path(folder) / "dense_points.ply"
     if dense.exists():
         P, C = read_point_ply(str(dense))
