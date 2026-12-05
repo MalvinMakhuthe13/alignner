@@ -42,6 +42,8 @@ Real incremental Structure-from-Motion on the CPU (no AI, no GPU):
 - **COLMAP export** (`images/` + `sparse/0/` binary and text, full 2D↔3D tracks), undistorting images when the lens needs it — open the folder straight in **Brush**, gsplat or Nerfstudio
 - Video frame extraction and optional near-duplicate removal
 
+CPU-first Gaussian splat creation is available in **⑥ Make splats**. It builds oriented surface splats from the dense cloud, then optionally refines colour, opacity, scale, position and degree-1 view-dependent colour against training photos. The CPU quality profiles range from a fast preview to maximum refinement; held-out photos are scored separately and never used for training. See the per-photo diagnostics and downloadable score report to compare changes fairly.
+
 On synthetic scenes with known cameras it recovers poses to <0.02 % of the scene size at ~0.2 px mean reprojection error, recovers focal length from a 40 % wrong guess, and recovers lens distortion.
 
 ## The app
