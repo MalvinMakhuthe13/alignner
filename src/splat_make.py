@@ -187,10 +187,55 @@ def snap_to_surface(P: np.ndarray, N: np.ndarray, spacing: np.ndarray, k: int = 
     return out
 
 
+def _iter_visible_colour_samples(scene: Scene, P: np.ndarray, N: np.ndarray, spacing: np.ndarray,
+                                  train: List[int], *, max_side: int, map_side: int):
+    """Yield one photo's visible point colours at a time.
+
+    Deliberately recomputes projections when called for the robust second pass:
+    this trades a little CPU time for bounded memory on large point clouds.
+    """
+    for i in train:
+        w0, h0 = scene.size[i]
+        scale = min(1.0, max_side / max(w0, h0))
+        img = cv2.imread(scene.paths[i], cv2.IMREAD_COLOR)
+        if img is None:
+            continue
+        if scale < 1:
+            img = cv2.resize(img, (round(w0 * scale), round(h0 * scale)), interpolation=cv2.INTER_AREA)
+        h, w = img.shape[:2]
+        K = scene.K[i].copy()
+        K[:2] *= scale
+
+        # Coarse z-buffer prevents points behind the visible surface leaking
+        # colour through gaps in the point cloud.
+        zscale = min(1.0, map_side / max(w0, h0)) * 0.5
+        Km = scene.K[i].copy()
+        Km[:2] *= zscale
+        wm, hm = round(w0 * zscale), round(h0 * zscale)
+        um, vm, z, ok, depth = _zbuffer(P, Km, scene.R[i], scene.t[i], wm, hm)
+        idx = np.nonzero(ok)[0]
+        if not len(idx):
+            continue
+        zi = depth[np.round(vm[idx]).astype(int), np.round(um[idx]).astype(int)]
+        idx = idx[z[idx] <= zi * 1.01 + 3 * spacing[idx]]
+        if not len(idx):
+            continue
+
+        Xc = P[idx] @ scene.R[i].T + scene.t[i]
+        u = K[0, 0] * Xc[:, 0] / Xc[:, 2] + K[0, 2]
+        v = K[1, 1] * Xc[:, 1] / Xc[:, 2] + K[1, 2]
+        col = _bilinear(img.astype(np.float32), u, v)[:, ::-1]
+        ray = scene.centre(i)[None, :] - P[idx]
+        ray /= np.linalg.norm(ray, axis=1, keepdims=True)
+        cosv = np.abs(np.einsum("ni,ni->n", ray, N[idx]))
+        weight = np.maximum(cosv, 0.05) ** 2
+        yield i, idx, col, weight
+
+
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.35,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
                 progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
-    """Points → surface discs with colours solved from the training photos."""
+    """Points → surface discs with robust multi-view colour, using bounded photo memory."""
     from scipy.spatial import cKDTree
     from .dense import estimate_normals
     pr = progress or (lambda f, m: None)
@@ -205,61 +250,51 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     if snap:
         # pull each point onto the local surface of its neighbours (depth noise → a thin, crisp surface)
         P = snap_to_surface(P, N, spacing)
-    lonely = spacing > 3.0 * typical                               # strays in the air: no splat at all
-    spacing = np.minimum(spacing, 1.5 * typical)                   # sparse areas don't get huge discs
+    lonely = spacing > 3.0 * typical
+    spacing = np.minimum(spacing, 1.5 * typical)
 
-    # colours from the training photos
-    acc = np.zeros((len(P), 3)); wsum = np.zeros(len(P))
-    samples: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    # Pass 1: accumulate a first colour estimate. Keep only O(points) arrays;
+    # never retain all per-photo observations in RAM.
+    acc = np.zeros((len(P), 3), dtype=np.float32)
+    wsum = np.zeros(len(P), dtype=np.float32)
     cams = np.array([scene.centre(i) for i in train])
-    for n, i in enumerate(train):
-        w0, h0 = scene.size[i]
-        s = min(1.0, max_side / max(w0, h0))
-        img = cv2.imread(scene.paths[i], cv2.IMREAD_COLOR)
-        if img is None:
-            continue
-        if s < 1:
-            img = cv2.resize(img, (round(w0 * s), round(h0 * s)), interpolation=cv2.INTER_AREA)
-        h, w = img.shape[:2]
-        K = scene.K[i].copy(); K[:2] *= s
-        # visibility at a coarser z-buffer (holes between points would leak)
-        sm = min(1.0, map_side / max(w0, h0)) * 0.5
-        Km = scene.K[i].copy(); Km[:2] *= sm
-        wm, hm = round(w0 * sm), round(h0 * sm)
-        um, vm, z, ok, depth = _zbuffer(P, Km, scene.R[i], scene.t[i], wm, hm)
-        idx = np.nonzero(ok)[0]
-        zi = depth[np.round(vm[idx]).astype(int), np.round(um[idx]).astype(int)]
-        idx = idx[z[idx] <= zi * 1.01 + 3 * spacing[idx]]
-        if not len(idx):
-            continue
-        Xc = P[idx] @ scene.R[i].T + scene.t[i]
-        u = K[0, 0] * Xc[:, 0] / Xc[:, 2] + K[0, 2]
-        v = K[1, 1] * Xc[:, 1] / Xc[:, 2] + K[1, 2]
-        col = _bilinear(img.astype(np.float32), u, v)[:, ::-1]          # → RGB
-        ray = scene.centre(i)[None, :] - P[idx]
-        ray /= np.linalg.norm(ray, axis=1, keepdims=True)
-        cosv = np.abs(np.einsum("ni,ni->n", ray, N[idx]))
-        wgt = np.maximum(cosv, 0.05) ** 2
-        samples.append((idx, col, wgt))
-        acc[idx] += col * wgt[:, None]; wsum[idx] += wgt
-        pr(0.05 + 0.75 * (n + 1) / len(train), f"Colours from photo {n + 1}/{len(train)}")
-    seen = wsum > 0
-    mean = np.where(seen[:, None], acc / np.maximum(wsum, 1e-9)[:, None], 0)
-    # second pass: drop samples far from the first estimate (highlights, occluders)
-    acc[:] = 0; wsum2 = np.zeros(len(P))
-    for idx, col, wgt in samples:
-        d = np.abs(col - mean[idx]).sum(1)
-        keep = d < 60
-        acc[idx[keep]] += col[keep] * wgt[keep, None]; wsum2[idx[keep]] += wgt[keep]
-    good = wsum2 > 0
-    colour = np.where(good[:, None], acc / np.maximum(wsum2, 1e-9)[:, None], mean)
+    for n, (i, idx, col, weight) in enumerate(
+            _iter_visible_colour_samples(scene, P, N, spacing, train, max_side=max_side, map_side=map_side)):
+        acc[idx] += col * weight[:, None]
+        wsum[idx] += weight
+        pr(0.05 + 0.35 * (n + 1) / max(1, len(train)), f"Initial colours · photo {n + 1}/{len(train)}")
 
-    # orient normals towards the cameras that see them, build disc frames
+    seen = wsum > 0
+    mean = np.zeros((len(P), 3), dtype=np.float32)
+    np.divide(acc, np.maximum(wsum, 1e-9)[:, None], out=mean, where=seen[:, None])
+
+    # Pass 2: recompute one view at a time and reject inconsistent observations
+    # (specular highlights, transient occluders, exposure outliers). This avoids
+    # the old samples[] list, whose memory grew with points × visible views.
+    acc.fill(0)
+    wsum2 = np.zeros(len(P), dtype=np.float32)
+    for n, (i, idx, col, weight) in enumerate(
+            _iter_visible_colour_samples(scene, P, N, spacing, train, max_side=max_side, map_side=map_side)):
+        deviation = np.abs(col - mean[idx]).sum(axis=1)
+        keep_colour = deviation < 60
+        good_idx = idx[keep_colour]
+        if len(good_idx):
+            good_weight = weight[keep_colour]
+            acc[good_idx] += col[keep_colour] * good_weight[:, None]
+            wsum2[good_idx] += good_weight
+        pr(0.40 + 0.45 * (n + 1) / max(1, len(train)), f"Robust colour pass · photo {n + 1}/{len(train)}")
+
+    good = wsum2 > 0
+    colour = mean.copy()
+    np.divide(acc, np.maximum(wsum2, 1e-9)[:, None], out=colour, where=good[:, None])
+
+    # Orient normals towards the nearest camera and build tangent frames.
     near = cams[cKDTree(cams).query(P)[1]]
     flip = np.einsum("ni,ni->n", near - P, N) < 0
     N[flip] *= -1
     a = np.where(np.abs(N[:, :1]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 1.0, 0]]))
-    T1 = np.cross(N, a); T1 /= np.linalg.norm(T1, axis=1, keepdims=True)
+    T1 = np.cross(N, a)
+    T1 /= np.linalg.norm(T1, axis=1, keepdims=True)
     T2 = np.cross(N, T1)
     sig = overlap * spacing
     scale = np.stack([sig, sig, np.maximum(flat * sig, 1e-6)], 1)
@@ -272,7 +307,6 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
             "f_dc": f_dc[keep].astype(np.float32),
             "opacity": np.full(int(keep.sum()), math.log(a_ / (1 - a_)), np.float32),
             "scale": np.log(scale[keep]).astype(np.float32), "rot": rot[keep].astype(np.float32)}
-
 
 def write_splat_ply(path: str, s: Dict[str, np.ndarray]) -> None:
     n = len(s["xyz"])
