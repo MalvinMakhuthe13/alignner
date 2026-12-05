@@ -36,6 +36,6 @@ Restart Alignner after installing the optional packages. In **⑥ Make splats**,
 
 ## What this backend optimizes
 
-The optional pass refines Gaussian means, quaternions, scales, opacity and degree-1 spherical-harmonic appearance. It uses an L1 + D-SSIM image objective with 2DGS normal-consistency and distortion regularizers.
+The optional pass refines Gaussian means, quaternions, scales, opacity and degree-1 spherical-harmonic appearance. It uses an L1 + D-SSIM image objective with 2DGS normal-consistency and distortion regularizers. When whole-scene completion is enabled, measured surface splats may refine geometrically; synthetic floor/backdrop appearance-fill splats can refine colour and opacity but their synthetic positions and tangent frames are held fixed.
 
 This is an experimental refinement pass, not a guarantee of a photo-finish result. The seven held-out cap photographs and novel camera positions must still be evaluated. Do not compare runs with different held-out splits or image resolutions as if they were equivalent.
