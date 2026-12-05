@@ -31,7 +31,7 @@ macOS / Linux: run `desktop/install_mac_linux.sh`.
 
 ## What it does
 
-Real incremental Structure-from-Motion on the CPU (no AI, no GPU):
+Real incremental Structure-from-Motion on the CPU (no AI or GPU required for alignment):
 
 - SIFT (RootSIFT) features, mutual ratio-test matching, MAGSAC two-view verification
 - Feature **tracks** across all views (not just pairs)
@@ -41,6 +41,8 @@ Real incremental Structure-from-Motion on the CPU (no AI, no GPU):
 - Image retrieval (bag of visual words) so unordered photo sets and revisits still connect
 - **COLMAP export** (`images/` + `sparse/0/` binary and text, full 2D↔3D tracks), undistorting images when the lens needs it — open the folder straight in **Brush**, gsplat or Nerfstudio
 - Video frame extraction and optional near-duplicate removal
+
+Optional final Gaussian refinement is available with an NVIDIA CUDA GPU and gsplat; the CPU splat workflow remains the default and requires no GPU. See [GPU_REFINEMENT.md](GPU_REFINEMENT.md).
 
 On synthetic scenes with known cameras it recovers poses to <0.02 % of the scene size at ~0.2 px mean reprojection error, recovers focal length from a 40 % wrong guess, and recovers lens distortion.
 

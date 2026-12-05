@@ -298,7 +298,7 @@ MIN_POINTS = 50_000
 
 def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = True, clean: bool = True,
                        surroundings: bool = True, polish_width: int = 480, polish_crop: int = 200,
-                       max_growth: float = 1.6, structure: float = 0.2,
+                       max_growth: float = 1.6, structure: float = 0.2, polish_backend: str = "cpu",
                        progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
@@ -320,14 +320,29 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     train, test = split_views(len(scene.names), 8 if hold_out else 0)
     info["train"], info["test"] = len(train), len(test)
     sp = make_splats(scene, train, progress=lambda f, m: pr(0.25 * f, m))
+    geometry_count = len(sp["xyz"])
+    info["surface_splats"] = geometry_count
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
         info["surroundings"] = binfo["added"]
+        info["appearance_completion_splats"] = binfo["added"]
+    else:
+        info["appearance_completion_splats"] = 0
     if polish_steps:
-        from .splat_polish import polish
-        sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop, max_growth=max_growth,
-                    structure=structure,
-                    progress=lambda f, m: pr(0.3 + 0.65 * f, m))
+        if polish_backend == "gpu":
+            from .splat_polish_gpu import polish_gpu
+            sp = polish_gpu(scene, sp, train, steps=polish_steps, width=polish_width, structure=structure,
+                            geometry_count=geometry_count,
+                            progress=lambda f, m: pr(0.3 + 0.65 * f, m))
+            info["polish_backend"] = "GPU · gsplat 2DGS"
+        elif polish_backend == "cpu":
+            from .splat_polish import polish
+            sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop,
+                        max_growth=max_growth, structure=structure,
+                        progress=lambda f, m: pr(0.3 + 0.65 * f, m))
+            info["polish_backend"] = "CPU · Alignner"
+        else:
+            raise ValueError(f"Unknown polish backend: {polish_backend}")
     if clean:
         from .splat_clean import clean_splats
         arr = _as_struct(sp)

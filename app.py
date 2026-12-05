@@ -50,7 +50,7 @@ st.markdown(f"""
   .thumb.bad .badge {{ color:#ff8a8a }}
   .thumb .name {{ position:absolute; left:4px; top:4px; font:500 10px/1 system-ui; padding:2px 5px; border-radius:5px; background:rgba(0,0,0,.55); color:#ddd; max-width:90%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }}
 </style>
-<div class="an-title"><b>📷 Alignner</b><span>alignment for photogrammetry &amp; Gaussian splatting · CPU only · no AI</span></div>
+<div class="an-title"><b>📷 Alignner</b><span>photogrammetry &amp; Gaussian splatting · CPU-first · optional CUDA refinement</span></div>
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────── sidebar: quality presets
@@ -522,10 +522,7 @@ st.caption("Alignner · incremental SfM + bundle adjustment · RootSIFT · MAGSA
 
 
 with t_splat:
-    st.markdown('<div class="an-step">Alignner makes the splats itself from the exported COLMAP folder — the same '
-                'folder Brush trains on — so the two can be compared fairly. Every point of the dense cloud becomes a '
-                'flat disc on the surface, coloured from the photos; polishing then trains colour, opacity, size and '
-                'position against the photos on the CPU.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="an-step">Alignner builds splats from the exported COLMAP folder. Surface-aware GPU refinement is optional; the portable CPU path remains available.</div>', unsafe_allow_html=True)
     exp_dir = Path(ss["out_dir"]) if ss.get("out_dir") else None
     if not ss.get("export_zip") or exp_dir is None or not exp_dir.exists():
         st.info("Prepare the export in ⑤ first (with the dense cloud built in ④ for solid splats).")
@@ -534,12 +531,36 @@ with t_splat:
             st.warning("This export has no dense cloud — splats will be thin. Build the dense cloud in ④ Scene and "
                        "prepare the export again.")
         c1, c2 = st.columns(2)
-        quality = c1.radio("Quality", ["Quick (seconds)", "Polished", "Polished — long"], index=1,
-                           help="Polishing trains every splat against the photos on the CPU. More steps = closer to the photos.")
-        steps = {"Quick (seconds)": 0, "Polished": 300, "Polished — long": 1000}[quality]
+        backend_label = c1.radio("Refinement engine", ["CPU (portable)", "GPU · 2DGS (experimental)"], index=0,
+                                 help="CPU keeps the existing NumPy trainer. GPU uses gsplat's differentiable surface rasterizer.")
+        polish_backend = "gpu" if backend_label.startswith("GPU") else "cpu"
+        gpu_ready, gpu_message = False, "GPU capability has not been checked."
+        if polish_backend == "gpu":
+            try:
+                from src.splat_polish_gpu import gpu_status
+                gpu_ready, gpu_message = gpu_status()
+            except Exception as exc:  # noqa: BLE001
+                gpu_message = str(exc)
+            if gpu_ready:
+                st.success(f"CUDA available: {gpu_message}")
+                gpu_quality = c1.radio("GPU refinement", ["Balanced · 1,500 steps", "High detail · 3,000 steps"], index=0)
+                steps = 1500 if gpu_quality.startswith("Balanced") else 3000
+                polish_width = c1.select_slider("GPU training image width", [640, 800, 960, 1280], value=960)
+            else:
+                st.warning(f"GPU refinement is unavailable: {gpu_message}")
+                st.caption("Install a CUDA-enabled PyTorch build and gsplat. See GPU_REFINEMENT.md; CPU mode does not need these packages.")
+                steps, polish_width = 0, 480
+        else:
+            quality = c1.radio("CPU quality", ["Quick (seconds)", "Polished", "Polished — long"], index=1,
+                               help="CPU refinement trains colour, opacity, size and position. More steps take longer.")
+            steps = {"Quick (seconds)": 0, "Polished": 300, "Polished — long": 1000}[quality]
+            polish_width = 480
         hold = c2.toggle("Score on unseen photos", True,
                          help="Every 8th photo is kept out of splat making and used to score the result "
                               "(the standard test for splat trainers). Turn off to use every photo.")
+        score_width = c2.select_slider("Held-out score resolution", [320, 480, 640, 800, 960],
+                                       value=960 if polish_backend == "gpu" else 480,
+                                       help="Use the same resolution when comparing CPU, GPU and external splat files.")
         surround = c2.toggle("Whole scene (floor and room)", True,
                              help="Also makes splats for what's around the object: the floor is continued as a "
                                   "plane and the room as a distant backdrop, coloured from the photos. Without it "
@@ -553,18 +574,21 @@ with t_splat:
                 n_pts = len(read_point_ply(str(exp_dir / "dense_points.ply"))[0])
         except Exception:  # noqa: BLE001
             pass
-        if steps and n_pts:
+        if steps and n_pts and polish_backend == "cpu":
             est = steps * 3.3 * max(0.3, n_pts / 1_000_000) / max(1, (os.cpu_count() or 2) / 2)
-            c1.caption(f"About {est / 60:.0f} min for {n_pts:,} points (estimate) · needs ~4 GB free memory")
+            c1.caption(f"About {est / 60:.0f} min for {n_pts:,} points (CPU estimate) · needs ~4 GB free memory")
+        elif steps and n_pts and polish_backend == "gpu":
+            c1.caption(f"{steps:,} GPU refinement steps · {polish_width}px input · one camera per iteration")
         other = st.file_uploader("Compare with another splat (.ply from Brush, Postshot, …) — optional", type=["ply"],
                                  key="cmp_ply")
-        if st.button("Make splats", type="primary"):
+        if st.button("Make splats", type="primary", disabled=(polish_backend == "gpu" and not gpu_ready)):
             from src.splat_make import splats_from_export, write_splat_ply, load_colmap
             from src.splat_eval import score
             bar = st.progress(0.0)
             try:
                 sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
-                                               surroundings=surround,
+                                               surroundings=surround, polish_width=polish_width,
+                                               polish_backend=polish_backend,
                                                progress=lambda f, m: bar.progress(min(1.0, f), m))
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)
@@ -577,10 +601,11 @@ with t_splat:
                         files[Path(other.name).stem] = str(op)
                     cmp_dir = exp_dir / "splat_scores"
                     with st.spinner("Scoring on the unseen photos…"):
-                        ss["splat_out"]["score"] = score(load_colmap(str(exp_dir)), files, width=480,
+                        ss["splat_out"]["score"] = score(load_colmap(str(exp_dir)), files, width=score_width,
                                                          save_dir=str(cmp_dir))
+                    ss["splat_out"]["score_width"] = score_width
                     ss["splat_out"]["cmp_dir"] = str(cmp_dir)
-            except ValueError as e:
+            except (ValueError, RuntimeError) as e:
                 st.error(str(e))
         res = ss.get("splat_out")
         if res:
@@ -589,16 +614,31 @@ with t_splat:
                 st.warning(info["warning"])
             st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
+                       + (f" · {info['surface_splats']:,} measured-surface + {info['appearance_completion_splats']:,} appearance-fill splats"
+                          if info.get("surface_splats") is not None else "")
+                       + (f" · {info['polish_backend']}" if info.get("polish_backend") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
             if res.get("score"):
-                rows = [{"Splat": n, "PSNR (whole photo)": round(r["psnr"], 2),
-                         "SSIM (0–1)": round(r["ssim"], 3),
+                rows = [{"Splat": n, "PSNR avg": round(r["psnr"], 2), "PSNR worst": round(r.get("psnr_min", 0), 2),
+                         "SSIM avg": round(r["ssim"], 3), "SSIM worst": round(r.get("ssim_min", 0), 3),
                          "PSNR where it draws": round(r.get("psnr_covered", 0), 2),
                          "Coverage": f"{r.get('coverage', 0):.0%}", "Splats": f"{r['splats']:,}"}
                         for n, r in sorted(res["score"].items(), key=lambda x: -x[1]["psnr"])]
                 st.dataframe(rows, hide_index=True, **FULL)
-                st.caption("Higher is better. Whole-photo scores also count background nobody reconstructed; "
-                           "'where it draws' shows how true the splats are, 'coverage' how much of the photo they fill.")
+                st.caption(f"Held-out evaluation at {res.get('score_width', 480)}px. Higher is better. Whole-photo scores also count background nobody reconstructed; "
+                           "'where it draws' shows how true the splats are, 'coverage' how much of the photo they fill. Keep this resolution identical when comparing runs.")
+                with st.expander("Per-photo held-out diagnostics"):
+                    per_rows = [{"Splat": name, "Photo": view["image"], "PSNR": round(view["psnr"], 2),
+                                 "SSIM": round(view["ssim"], 3),
+                                 "PSNR where it draws": round(view["psnr_covered"], 2),
+                                 "Coverage": f"{view['coverage']:.0%}"}
+                                for name, result in res["score"].items() for view in result.get("per_view", [])]
+                    if per_rows:
+                        st.dataframe(per_rows, hide_index=True, **FULL)
+                    report_file = Path(res["cmp_dir"]) / "score_report.json"
+                    if report_file.exists():
+                        st.download_button("Download held-out score report (.json)", report_file.read_bytes(),
+                                           "alignner_score_report.json")
                 imgs = sorted(Path(res["cmp_dir"]).glob("compare_*.jpg"))[:3]
                 if imgs:
                     st.caption("Unseen photo │ " + " │ ".join(res["score"].keys()))
