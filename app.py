@@ -589,7 +589,7 @@ with t_splat:
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)
                 ss["splat_out"] = {"path": str(out_ply), "info": sinfo}
-                if hold:
+                if hold and sinfo.get("test", 0) > 0:
                     files = {"Alignner": str(out_ply)}
                     if other is not None:
                         op = exp_dir / "compare_other.ply"
@@ -602,6 +602,8 @@ with t_splat:
                                                          save_dir=str(cmp_dir))
                     ss["splat_out"]["score_width"] = score_width
                     ss["splat_out"]["cmp_dir"] = str(cmp_dir)
+                elif hold:
+                    st.info("Splat saved. Held-out scoring was skipped because this capture has no independent test photo.")
             except ValueError as e:
                 st.error(str(e))
         res = ss.get("splat_out")
