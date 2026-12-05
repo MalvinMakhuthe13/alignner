@@ -537,6 +537,8 @@ with t_splat:
         quality = c1.radio("Quality", ["Quick (seconds)", "Polished", "Polished — long"], index=1,
                            help="Polishing trains every splat against the photos on the CPU. More steps = closer to the photos.")
         steps = {"Quick (seconds)": 0, "Polished": 300, "Polished — long": 1000}[quality]
+        structural_weight = c1.slider("Structure / edge preservation (D-SSIM)", 0.0, 0.5, 0.20, 0.05,
+                                       help="Adds a structural image loss to colour matching. Requires optional PyTorch; without it Alignner safely falls back to L1.") if steps else 0.0
         hold = c2.toggle("Score on unseen photos", True,
                          help="Every 8th photo is kept out of splat making and used to score the result "
                               "(the standard test for splat trainers). Turn off to use every photo.")
@@ -564,7 +566,8 @@ with t_splat:
             bar = st.progress(0.0)
             try:
                 sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
-                                               surroundings=surround,
+                                               surroundings=surround, structural_weight=structural_weight,
+                                               device="auto",
                                                progress=lambda f, m: bar.progress(min(1.0, f), m))
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)
