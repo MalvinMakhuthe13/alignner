@@ -31,7 +31,7 @@ macOS / Linux: run `desktop/install_mac_linux.sh`.
 
 ## What it does
 
-Real incremental Structure-from-Motion on the CPU (no AI, no GPU):
+Real incremental Structure-from-Motion on the CPU (no AI required). Gaussian splat polishing uses a hybrid CPU renderer with an optional PyTorch L1 + D-SSIM loss on CUDA when available; without PyTorch it falls back to NumPy L1:
 
 - SIFT (RootSIFT) features, mutual ratio-test matching, MAGSAC two-view verification
 - Feature **tracks** across all views (not just pairs)
