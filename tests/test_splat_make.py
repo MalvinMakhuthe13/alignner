@@ -13,6 +13,44 @@ from src.splat_eval import load_splats, render, score  # noqa: E402
 from tests.synthetic_scene import make_scene  # noqa: E402
 
 
+
+def test_colour_observations_stream_one_photo_at_a_time(tmp_path):
+    import cv2
+    from src.splat_make import Scene, _iter_visible_colour_samples
+
+    h = w = 64
+    K = np.array([[40.0, 0, 32], [0, 40.0, 32], [0, 0, 1]])
+    image_paths = []
+    for i in range(2):
+        img = np.full((h, w, 3), 70 + 40 * i, np.uint8)
+        path = tmp_path / f"view_{i}.jpg"
+        assert cv2.imwrite(str(path), img)
+        image_paths.append(str(path))
+
+    xy = np.linspace(-0.6, 0.6, 10)
+    xx, yy = np.meshgrid(xy, xy)
+    points = np.c_[xx.ravel(), yy.ravel(), np.full(xx.size, 3.0)]
+    normals = np.tile([0.0, 0.0, -1.0], (len(points), 1))
+    scene = Scene(
+        names=["view_0.jpg", "view_1.jpg"], paths=image_paths,
+        K=[K.copy(), K.copy()], R=[np.eye(3), np.eye(3)],
+        t=[np.zeros(3), np.zeros(3)], size=[(w, h), (w, h)],
+        xyz=points, rgb=np.full((len(points), 3), 128, np.uint8),
+    )
+
+    samples = _iter_visible_colour_samples(
+        scene, points, normals, np.full(len(points), 0.1), [0, 1],
+        max_side=64, map_side=64,
+    )
+    first = next(samples)
+    assert first[0] == 0 and len(first[1]) > 0
+    assert first[2].shape == (len(first[1]), 3)
+    assert first[3].shape == (len(first[1]),)
+    second = next(samples)
+    assert second[0] == 1 and len(second[1]) > 0
+    assert next(samples, None) is None
+
+
 def test_render_single_splat_lands_where_expected():
     # one red splat straight ahead of a camera at the origin → red centre pixel
     sp = {"xyz": np.array([[0.0, 0.0, 5.0]]), "scale": np.full((1, 3), 0.05), "rot": np.array([[1.0, 0, 0, 0]]),
