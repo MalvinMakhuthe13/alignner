@@ -131,3 +131,25 @@ def test_surroundings_fill_the_frame():
         print(res)
         assert res["scene"]["coverage"] > 0.97 > res["object"]["coverage"]
         assert res["scene"]["psnr"] > res["object"]["psnr"] + 2
+
+
+def test_structure_gradient_is_exact():
+    from src.splat_polish import ssim_and_grad
+    r = np.random.default_rng(0)
+    y = r.random((20, 20, 3)); x = np.clip(y + 0.1 * r.standard_normal(y.shape), 0, 1)
+    _, g = ssim_and_grad(x, y)
+    for _ in range(4):
+        i = tuple(int(r.integers(0, s)) for s in x.shape); e = 1e-5
+        xp = x.copy(); xp[i] += e; xm = x.copy(); xm[i] -= e
+        num = (ssim_and_grad(xp, y)[0] - ssim_and_grad(xm, y)[0]) / (2 * e) * x.size
+        assert abs(num - g[i]) < 1e-5 * max(1, abs(num))
+
+
+def test_snap_flattens_noisy_plane():
+    from src.splat_make import snap_to_surface
+    r = np.random.default_rng(1)
+    P = np.c_[r.random((4000, 2)), 0.01 * r.standard_normal(4000)]
+    N = np.tile([0.0, 0, 1], (4000, 1))
+    Q = snap_to_surface(P, N, np.full(4000, 0.02))
+    assert np.std(Q[:, 2]) < 0.5 * np.std(P[:, 2])
+    assert np.allclose(Q[:, :2], P[:, :2])

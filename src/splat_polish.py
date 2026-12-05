@@ -194,11 +194,36 @@ class _Adam:
         p[rows] -= self.lr * mh / (np.sqrt(vh) + 1e-8)
 
 
+_C1, _C2 = 0.01 ** 2, 0.03 ** 2
+
+
+def _blur(a: np.ndarray) -> np.ndarray:
+    # 11x11 Gaussian, sigma 1.5 (the SSIM window); symmetric, so it is its own adjoint
+    return cv2.GaussianBlur(a, (11, 11), 1.5, borderType=cv2.BORDER_REFLECT)
+
+
+def ssim_and_grad(x: np.ndarray, y: np.ndarray):
+    """Mean SSIM of image x against y (HxWx3, 0..1) and d(sum of SSIM map)/dx."""
+    x = x.astype(np.float64); y = y.astype(np.float64)
+    mx, my = _blur(x), _blur(y)
+    gxx, gyy, gxy = _blur(x * x), _blur(y * y), _blur(x * y)
+    A1 = 2 * mx * my + _C1
+    A2 = 2 * (gxy - mx * my) + _C2
+    B1 = mx * mx + my * my + _C1
+    B2 = (gxx - mx * mx) + (gyy - my * my) + _C2
+    S = A1 * A2 / (B1 * B2)
+    d_mx = (2 * my * A2 - 2 * my * A1) / (B1 * B2) - S * (2 * mx / B1 - 2 * mx / B2)
+    d_gxy = 2 * A1 / (B1 * B2)
+    d_gxx = -S / B2
+    grad = _blur(d_mx) + 2 * x * _blur(d_gxx) + y * _blur(d_gxy)
+    return float(S.mean()), grad
+
+
 def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: int = 300, width: int = 400,
            lr_colour: float = 0.02, lr_opacity: float = 0.05, lr_size: float = 0.02, prune: float = 0.03,
            lr_position: float = 0.02, max_move: float = 3.0, lr_sh: float = 0.004,
            densify: bool = True, densify_every: int = 50, densify_frac: float = 0.04, max_growth: float = 1.6,
-           seed: int = 0, crop: int = 0, settle: bool = True,
+           seed: int = 0, crop: int = 0, settle: bool = True, structure: float = 0.2,
            progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Adjust colour, opacity and size of every splat to match the training photos."""
     pr = progress or (lambda f, m: None)
@@ -250,7 +275,10 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         col = np.clip(s.colour[sid] + np.einsum("fk,fkc->fc", B, s.sh1[sid]), 0, 1)
         img, T, wgt, after = _composite(pix, al, col, h * w, 0.0)
         res = img - gt.reshape(-1, 3)
-        dC = np.sign(res) / (h * w)                                    # L1 loss
+        dC = (1 - structure) * np.sign(res) / (h * w)                  # L1 loss
+        if structure > 0:                                              # + D-SSIM: crisp edges and texture
+            _, gS = ssim_and_grad(img.reshape(h, w, 3), gt)
+            dC -= structure * gS.reshape(-1, 3) / (h * w)
         loss_hist.append(float(np.abs(res).mean()))
         g_pix = dC[pix]                                                # (F,3)
         # colour
