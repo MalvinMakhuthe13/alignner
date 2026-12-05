@@ -26,7 +26,7 @@ def main(argv=None) -> int:
     ap.add_argument("images", help="folder of photos")
     ap.add_argument("out", help="output COLMAP folder")
     ap.add_argument("--detector", default="sift", choices=["sift", "orb"])
-    ap.add_argument("--features", type=int, default=8000)
+    ap.add_argument("--features", type=int, default=16000)
     ap.add_argument("--ratio", type=float, default=0.8)
     ap.add_argument("--min-inliers", type=int, default=30)
     ap.add_argument("--focal", type=float, default=None, help="focal length in pixels (default: EXIF, then refined)")

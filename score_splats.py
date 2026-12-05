@@ -22,6 +22,7 @@ for s in a.splats:
     name, _, path = s.partition("=") if "=" in s else (Path(s).stem, "", s)
     files[name] = path
 res = score(load_colmap(a.colmap), files, save_dir=a.save, width=a.width)
-print(f"{'splat':20s} {'PSNR dB':>8s} {'SSIM':>6s} {'splats':>10s}")
+print(f"{'splat':20s} {'PSNR dB':>8s} {'SSIM':>6s} {'covered PSNR':>13s} {'coverage':>9s} {'splats':>10s}")
 for n, r in sorted(res.items(), key=lambda x: -x[1]["psnr"]):
-    print(f"{n:20s} {r['psnr']:8.2f} {r['ssim']:6.3f} {r['splats']:>10,}")
+    print(f"{n:20s} {r['psnr']:8.2f} {r['ssim']:6.3f} {r['psnr_covered']:13.2f} {r['coverage']:9.1%} {r['splats']:>10,}")
+print("PSNR / SSIM: whole photo (standard). covered PSNR: only where the splats draw; coverage: how much they draw.")

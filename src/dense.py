@@ -434,7 +434,8 @@ def _lands_in_view(rec: Reconstruction, vid: int, P: np.ndarray, min_share: floa
 
 
 def fuse_depth_maps(rec: Reconstruction, clouds: List[Tuple[int, np.ndarray, np.ndarray]], *,
-                    rel_tol: float = 0.01, min_views: int = 2, map_side: int = 500
+                    rel_tol: float = 0.01, min_views: int = 2, map_side: int = 500,
+                    max_free_space: int = 1
                     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Geometric multi-view check + averaging (COLMAP-style fusion).
 
@@ -447,14 +448,30 @@ def fuse_depth_maps(rec: Reconstruction, clouds: List[Tuple[int, np.ndarray, np.
     # filled surface can never hide or out-vote a matched one.
     norm = [(c[0], c[1], c[2], c[3] if len(c) > 3 else np.zeros(len(c[1]), bool)) for c in clouds]
     maps = [_depth_map(rec, vid, P[~F], map_side) for vid, P, _, F in norm]
+    # nearest surface around each pixel: a point is only "in front" of a
+    # surface if it is in front of everything nearby (keeps object edges)
+    near = [cv2.erode(np.where(np.isfinite(m.depth), m.depth, 1e30).astype(np.float32),
+                      np.ones((5, 5), np.uint8)) for m in maps]
     fmaps = [_depth_map(rec, vid, P[F], map_side) if F.any() else None for vid, P, _, F in norm]
     out_P, out_C, out_n = [], [], []
     for i, (vid, P, C, F) in enumerate(norm):
         X = P.astype(np.float64)
         acc = X.copy(); n = np.ones(len(X), np.int32)
+        free = np.zeros(len(X), np.int32)
         for j in range(len(norm)):
             if j == i:
                 continue
+            # free-space: another photo clearly sees a surface *behind* this point
+            # along the same ray, so nothing can be here (floaters, flakes)
+            m = maps[j]
+            u, v, z = _project(X, m.R, m.t, m.K, m.D)
+            h, w = m.depth.shape
+            ui = np.round(np.clip(np.nan_to_num(u, nan=-1.0), -1, w)).astype(np.int64)
+            vi = np.round(np.clip(np.nan_to_num(v, nan=-1.0), -1, h)).astype(np.int64)
+            okf = (z > 1e-6) & (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+            idf = np.nonzero(okf)[0]
+            zn = near[j][vi[idf], ui[idf]]
+            free[idf[(zn < 1e29) & (z[idf] < zn * (1 - 3 * rel_tol))]] += 1
             hit = np.zeros(len(X), bool)
             for m in (maps[j], fmaps[j]):
                 if m is None:
@@ -469,7 +486,7 @@ def fuse_depth_maps(rec: Reconstruction, clouds: List[Tuple[int, np.ndarray, np.
                 idx = idx[np.abs(zj - z[idx]) < rel_tol * z[idx]]
                 acc[idx] += m.xyz[vi[idx], ui[idx]]
                 n[idx] += 1; hit[idx] = True
-        keep = n >= 1 + min_views
+        keep = (n >= 1 + min_views) & (free <= max_free_space)
         out_P.append((acc[keep] / n[keep, None]).astype(np.float32)); out_C.append(C[keep]); out_n.append(n[keep])
     return np.concatenate(out_P), np.concatenate(out_C), np.concatenate(out_n)
 
