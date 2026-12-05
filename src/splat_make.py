@@ -169,8 +169,26 @@ def _bilinear(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
 
 
 # ───────────────────────────────────────────── splats
+def snap_to_surface(P: np.ndarray, N: np.ndarray, spacing: np.ndarray, k: int = 16,
+                    max_move: float = 1.0) -> np.ndarray:
+    """Move points along their normal onto the plane through their k neighbours.
+
+    Only the off-surface offset is removed (points never slide sideways), and the
+    move is capped at max_move x the local spacing so real edges and corners survive."""
+    from scipy.spatial import cKDTree
+    _, nb = cKDTree(P).query(P, k=k, workers=-1)
+    out = P.copy()
+    for a in range(0, len(P), 200_000):
+        b = min(len(P), a + 200_000)
+        c = P[nb[a:b]].mean(1)
+        off = np.einsum("ni,ni->n", P[a:b] - c, N[a:b])
+        off = np.clip(off, -max_move * spacing[a:b], max_move * spacing[a:b])
+        out[a:b] = P[a:b] - off[:, None] * N[a:b]
+    return out
+
+
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.35,
-                opacity: float = 0.97, max_side: int = 1000, map_side: int = 900,
+                opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
                 progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Points → surface discs with colours solved from the training photos."""
     from scipy.spatial import cKDTree
@@ -184,6 +202,9 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     dist, _ = cKDTree(P).query(P, k=k + 1, workers=-1)
     spacing = np.median(dist[:, 1:], axis=1)
     typical = float(np.median(spacing))
+    if snap:
+        # pull each point onto the local surface of its neighbours (depth noise → a thin, crisp surface)
+        P = snap_to_surface(P, N, spacing)
     lonely = spacing > 3.0 * typical                               # strays in the air: no splat at all
     spacing = np.minimum(spacing, 1.5 * typical)                   # sparse areas don't get huge discs
 
@@ -277,7 +298,7 @@ MIN_POINTS = 50_000
 
 def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = True, clean: bool = True,
                        surroundings: bool = True, polish_width: int = 480, polish_crop: int = 200,
-                       max_growth: float = 1.6,
+                       max_growth: float = 1.6, structure: float = 0.2,
                        progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
@@ -305,6 +326,7 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     if polish_steps:
         from .splat_polish import polish
         sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop, max_growth=max_growth,
+                    structure=structure,
                     progress=lambda f, m: pr(0.3 + 0.65 * f, m))
     if clean:
         from .splat_clean import clean_splats
