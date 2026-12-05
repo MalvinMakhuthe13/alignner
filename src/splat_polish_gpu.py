@@ -83,6 +83,7 @@ def polish_gpu(
     steps: int = 1500,
     width: int = 960,
     structure: float = 0.2,
+    geometry_count: Optional[int] = None,
     normal_weight: float = 0.02,
     distortion_weight: float = 0.01,
     progress: Optional[Callable[[float, str], None]] = None,
@@ -149,7 +150,23 @@ def polish_gpu(
         eps=1e-15,
     )
     means_anchor = means0.detach().clone()
+    geometry_count = n if geometry_count is None else int(np.clip(geometry_count, 0, n))
+    geometry_mask = torch.zeros((n, 1), device=device, dtype=torch.float32)
+    geometry_mask[:geometry_count] = 1.0
+
+    # Appearance-completion splats (floor/backdrop fill) may learn colour and
+    # opacity, but their synthetic positions and tangent frames are not treated
+    # as measured geometry and therefore remain fixed.
+    def mask_geometry_gradient(grad):
+        return grad * geometry_mask
+
+    means.register_hook(mask_geometry_gradient)
+    quats.register_hook(mask_geometry_gradient)
+    log_scales.register_hook(mask_geometry_gradient)
+
+    means_anchor = means0.detach().clone()
     max_displacement = torch.as_tensor(scale_np.max(axis=1) * 2.0, device=device)[:, None]
+    max_displacement[geometry_count:] = 0.0
     min_log_scale = float(np.log(max(1e-6, extent * 1e-7)))
     max_log_scale = float(np.log(extent * 0.25))
 
