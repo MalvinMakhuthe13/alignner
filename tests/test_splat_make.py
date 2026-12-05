@@ -3,6 +3,7 @@ import subprocess, sys, tempfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -11,6 +12,93 @@ from src.dense import densify  # noqa: E402
 from src.splat_make import load_colmap, make_splats, split_views, write_splat_ply  # noqa: E402
 from src.splat_eval import load_splats, render, score  # noqa: E402
 from tests.synthetic_scene import make_scene  # noqa: E402
+
+
+
+def test_colour_observations_stream_one_photo_at_a_time(tmp_path):
+    import cv2
+    from src.splat_make import Scene, _iter_visible_colour_samples
+
+    h = w = 64
+    K = np.array([[40.0, 0, 32], [0, 40.0, 32], [0, 0, 1]])
+    image_paths = []
+    for i in range(2):
+        img = np.full((h, w, 3), 70 + 40 * i, np.uint8)
+        path = tmp_path / f"view_{i}.jpg"
+        assert cv2.imwrite(str(path), img)
+        image_paths.append(str(path))
+
+    xy = np.linspace(-0.6, 0.6, 10)
+    xx, yy = np.meshgrid(xy, xy)
+    points = np.c_[xx.ravel(), yy.ravel(), np.full(xx.size, 3.0)]
+    normals = np.tile([0.0, 0.0, -1.0], (len(points), 1))
+    scene = Scene(
+        names=["view_0.jpg", "view_1.jpg"], paths=image_paths,
+        K=[K.copy(), K.copy()], R=[np.eye(3), np.eye(3)],
+        t=[np.zeros(3), np.zeros(3)], size=[(w, h), (w, h)],
+        xyz=points, rgb=np.full((len(points), 3), 128, np.uint8),
+    )
+
+    samples = _iter_visible_colour_samples(
+        scene, points, normals, np.full(len(points), 0.1), [0, 1],
+        max_side=64, map_side=64,
+    )
+    first = next(samples)
+    assert first[0] == 0 and len(first[1]) > 0
+    assert first[2].shape == (len(first[1]), 3)
+    assert first[3].shape == (len(first[1]),)
+    second = next(samples)
+    assert second[0] == 1 and len(second[1]) > 0
+    assert next(samples, None) is None
+
+
+
+def test_cpu_colour_fusion_balances_per_photo_exposure(tmp_path):
+    import cv2
+    from src.splat_make import Scene, make_splats, SH_C0
+
+    h = w = 64
+    K = np.array([[40.0, 0, 32], [0, 40.0, 32], [0, 0, 1]])
+    image_paths = []
+    for i, level in enumerate((80, 100, 160)):
+        path = tmp_path / f"exposure_{i}.jpg"
+        assert cv2.imwrite(str(path), np.full((h, w, 3), level, np.uint8))
+        image_paths.append(str(path))
+
+    xy = np.linspace(-0.6, 0.6, 10)
+    xx, yy = np.meshgrid(xy, xy)
+    points = np.c_[xx.ravel(), yy.ravel(), np.full(xx.size, 3.0)]
+    scene = Scene(
+        names=[f"exposure_{i}.jpg" for i in range(3)], paths=image_paths,
+        K=[K.copy() for _ in range(3)], R=[np.eye(3) for _ in range(3)],
+        t=[np.zeros(3) for _ in range(3)], size=[(w, h) for _ in range(3)],
+        xyz=points, rgb=np.full((len(points), 3), 128, np.uint8),
+    )
+
+    balanced = make_splats(scene, [0, 1, 2], snap=False, exposure_balance=True)
+    unbalanced = make_splats(scene, [0, 1, 2], snap=False, exposure_balance=False)
+    balanced_rgb = (SH_C0 * balanced["f_dc"] + 0.5) * 255
+    unbalanced_rgb = (SH_C0 * unbalanced["f_dc"] + 0.5) * 255
+    balanced_level = float(np.median(balanced_rgb))
+    unbalanced_level = float(np.median(unbalanced_rgb))
+    assert abs(balanced_level - 113.3) < 8, balanced_level
+    assert balanced_level > unbalanced_level + 8, (balanced_level, unbalanced_level)
+
+
+
+def test_held_out_split_keeps_training_photo_for_single_image():
+    from src.splat_make import split_views
+    assert split_views(1) == ([0], [])
+    assert split_views(0) == ([], [])
+
+
+
+def test_score_rejects_capture_without_held_out_views():
+    from types import SimpleNamespace
+    from src.splat_eval import score
+    scene = SimpleNamespace(names=["only_photo.jpg"])
+    with pytest.raises(ValueError, match="Held-out scoring needs at least one photo"):
+        score(scene, {}, every=8)
 
 
 def test_render_single_splat_lands_where_expected():

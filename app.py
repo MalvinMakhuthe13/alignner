@@ -559,6 +559,8 @@ with t_splat:
                                   "everything the dense cloud missed stays empty (black).")
         cleanup = c2.toggle("Trim spikes", True, help="Cuts needle-shaped splats back. (Floater removal is in ⑦; "
                                                   "on Alignner's own splats it removed splats that help.)")
+        exposure_balance = c2.toggle("Balance exposure and colour", True,
+                                     help="Corrects per-photo brightness and channel gains using shared visible points before rejecting colour outliers.")
         n_pts = None
         try:
             from src.splat_make import read_point_ply
@@ -580,13 +582,14 @@ with t_splat:
             bar = st.progress(0.0)
             try:
                 sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
-                                               surroundings=surround, polish_width=polish_width,
+                                               surroundings=surround, exposure_balance=exposure_balance,
+                                               polish_width=polish_width,
                                                polish_crop=polish_crop, max_growth=max_growth,
                                                progress=lambda f, m: bar.progress(min(1.0, f), m))
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)
                 ss["splat_out"] = {"path": str(out_ply), "info": sinfo}
-                if hold:
+                if hold and sinfo.get("test", 0) > 0:
                     files = {"Alignner": str(out_ply)}
                     if other is not None:
                         op = exp_dir / "compare_other.ply"
@@ -599,6 +602,8 @@ with t_splat:
                                                          save_dir=str(cmp_dir))
                     ss["splat_out"]["score_width"] = score_width
                     ss["splat_out"]["cmp_dir"] = str(cmp_dir)
+                elif hold:
+                    st.info("Splat saved. Held-out scoring was skipped because this capture has no independent test photo.")
             except ValueError as e:
                 st.error(str(e))
         res = ss.get("splat_out")
