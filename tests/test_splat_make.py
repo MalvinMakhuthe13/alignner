@@ -84,6 +84,13 @@ def test_cpu_colour_fusion_balances_per_photo_exposure(tmp_path):
     assert balanced_level > unbalanced_level + 8, (balanced_level, unbalanced_level)
 
 
+
+def test_held_out_split_keeps_training_photo_for_single_image():
+    from src.splat_make import split_views
+    assert split_views(1) == ([0], [])
+    assert split_views(0) == ([], [])
+
+
 def test_render_single_splat_lands_where_expected():
     # one red splat straight ahead of a camera at the origin → red centre pixel
     sp = {"xyz": np.array([[0.0, 0.0, 5.0]]), "scale": np.full((1, 3), 0.05), "rot": np.array([[1.0, 0, 0, 0]]),
