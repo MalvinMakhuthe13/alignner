@@ -118,7 +118,7 @@ def polish_gpu(
     extent = max(extent, 1e-3)
 
     # One view per iteration keeps the rasterizer's activation memory bounded.
-    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+    free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
     effective_width = min(width, 960 if n >= 1_000_000 or free_bytes < 5 * 1024**3 else width)
     if free_bytes < 4 * 1024**3:
         effective_width = min(effective_width, 800)
@@ -175,7 +175,7 @@ def polish_gpu(
         view[:3, :3] = R
         view[:3, 3] = t
         photos[i] = (
-            torch.as_tensor(gt_np[None], device=device),
+            torch.from_numpy(gt_np[None]),  # keep all source images in host RAM, not VRAM
             torch.as_tensor(view[None], device=device),
             torch.as_tensor(K[None], device=device),
             target_w,
@@ -190,7 +190,8 @@ def polish_gpu(
         if not order:
             order = list(rng.permutation(train))
         i = order.pop()
-        gt, viewmat, K, w, h = photos[i]
+        gt_cpu, viewmat, K, w, h = photos[i]
+        gt = gt_cpu.to(device, non_blocking=True)
 
         # Smooth cosine decay without changing the relative parameter-group rates.
         frac = step / max(1, steps - 1)
@@ -214,7 +215,7 @@ def polish_gpu(
             sh_degree=1,
             packed=True,
             sparse_grad=False,
-            absgrad=True,
+            absgrad=False,
             distloss=True,
             backgrounds=torch.zeros((1, 3), device=device, dtype=torch.float32),
         )
