@@ -17,7 +17,7 @@ import numpy as np
 
 
 def gpu_status() -> tuple[bool, str]:
-    """Return whether CUDA + the required gsplat 2DGS API are available."""
+    """Check whether CUDA and the optional gsplat package are available."""
     try:
         import torch
     except Exception as exc:  # noqa: BLE001
@@ -58,6 +58,14 @@ def _ssim_loss(torch, pred, target):
         (mu_x * mu_x + mu_y * mu_y + c1) * (var_x + var_y + c2)
     )
     return 1.0 - ssim.mean()
+
+
+def _geometry_mask(n: int, geometry_count: Optional[int]) -> np.ndarray:
+    """1 for measured surface splats, 0 for appearance-completion splats."""
+    count = n if geometry_count is None else int(np.clip(geometry_count, 0, n))
+    mask = np.zeros(n, dtype=np.float32)
+    mask[:count] = 1.0
+    return mask
 
 
 def _make_sh(sp: Dict[str, np.ndarray]) -> np.ndarray:
@@ -150,9 +158,7 @@ def polish_gpu(
         eps=1e-15,
     )
     means_anchor = means0.detach().clone()
-    geometry_count = n if geometry_count is None else int(np.clip(geometry_count, 0, n))
-    geometry_mask = torch.zeros((n, 1), device=device, dtype=torch.float32)
-    geometry_mask[:geometry_count] = 1.0
+    geometry_mask = torch.as_tensor(_geometry_mask(n, geometry_count)[:, None], device=device)
 
     # Appearance-completion splats (floor/backdrop fill) may learn colour and
     # opacity, but their synthetic positions and tangent frames are not treated
