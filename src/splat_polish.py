@@ -198,7 +198,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
            lr_colour: float = 0.02, lr_opacity: float = 0.05, lr_size: float = 0.02, prune: float = 0.03,
            lr_position: float = 0.02, max_move: float = 3.0, lr_sh: float = 0.004,
            densify: bool = True, densify_every: int = 50, densify_frac: float = 0.04, max_growth: float = 1.6,
-           seed: int = 0, crop: int = 0,
+           seed: int = 0, crop: int = 0, settle: bool = True,
            progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Adjust colour, opacity and size of every splat to match the training photos."""
     pr = progress or (lambda f, m: None)
@@ -208,6 +208,9 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
     opt_p = _Adam((n, 3), lr_position)
     opt_h = _Adam((n, 3, 3), lr_sh)
     opts = (opt_c, opt_o, opt_s, opt_p, opt_h)
+    base_lr = [o.lr for o in opts]
+    # learning rates settle over training (like 3DGS): positions to 1 %, the rest to 30 %
+    end_frac = (0.3, 0.3, 0.3, 0.01, 0.3)
     n0 = n
     grad_acc = np.zeros(n); seen_acc = np.zeros(n)
     rng = np.random.default_rng(seed)
@@ -223,6 +226,10 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         if not order:
             order = list(rng.permutation(train))
         i = order.pop()
+        if settle:
+            fr_ = k / max(1, steps - 1)
+            for o, b, e in zip(opts, base_lr, end_frac):
+                o.lr = b * e ** fr_
         gt, sc = photos[i]
         h, w = gt.shape[:2]
         K = scene.K[i].copy(); K[:2] *= sc
