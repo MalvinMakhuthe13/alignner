@@ -320,13 +320,19 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     train, test = split_views(len(scene.names), 8 if hold_out else 0)
     info["train"], info["test"] = len(train), len(test)
     sp = make_splats(scene, train, progress=lambda f, m: pr(0.25 * f, m))
+    geometry_count = len(sp["xyz"])
+    info["surface_splats"] = geometry_count
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
         info["surroundings"] = binfo["added"]
+        info["appearance_completion_splats"] = binfo["added"]
+    else:
+        info["appearance_completion_splats"] = 0
     if polish_steps:
         if polish_backend == "gpu":
             from .splat_polish_gpu import polish_gpu
             sp = polish_gpu(scene, sp, train, steps=polish_steps, width=polish_width, structure=structure,
+                            geometry_count=geometry_count,
                             progress=lambda f, m: pr(0.3 + 0.65 * f, m))
             info["polish_backend"] = "GPU · gsplat 2DGS"
         elif polish_backend == "cpu":
