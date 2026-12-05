@@ -247,8 +247,13 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
         raise ValueError("Too few points — export with the dense cloud (Everything / Brush-ready).")
     pr(0.02, "Surface normals")
     N = estimate_normals(P.astype(np.float32), k=16).astype(np.float64)
-    dist, _ = cKDTree(P).query(P, k=k + 1, workers=-1)
-    spacing = np.median(dist[:, 1:], axis=1)
+    neighbour_tree = cKDTree(P)
+    spacing = np.empty(len(P), dtype=np.float64)
+    # Keep the k-neighbour distance matrix bounded for million-point clouds.
+    for start in range(0, len(P), 200_000):
+        stop = min(len(P), start + 200_000)
+        dist, _ = neighbour_tree.query(P[start:stop], k=k + 1, workers=-1)
+        spacing[start:stop] = np.median(dist[:, 1:], axis=1)
     typical = float(np.median(spacing))
     if snap:
         # pull each point onto the local surface of its neighbours (depth noise → a thin, crisp surface)
