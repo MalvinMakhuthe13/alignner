@@ -24,7 +24,7 @@ Windows installation guidance and prebuilt-wheel indexes:
 https://github.com/nerfstudio-project/gsplat/blob/main/docs/INSTALL_WIN.md
 https://docs.gsplat.studio/whl
 
-Restart Alignner after installing the optional packages. In **⑥ Make splats**, select **GPU · 2DGS (experimental)**. Alignner checks CUDA and the 2DGS rasterizer before enabling the action.
+Restart Alignner after installing the optional packages. In **⑥ Make splats**, select **GPU · 2DGS (experimental)**. Alignner checks CUDA and package availability before enabling the action; the CUDA rasterizer itself is loaded when refinement starts.
 
 ## Memory behaviour
 
