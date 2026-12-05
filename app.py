@@ -619,14 +619,20 @@ with t_splat:
                        + (f" · {info['polish_backend']}" if info.get("polish_backend") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
             if res.get("score"):
-                rows = [{"Splat": n, "PSNR (whole photo)": round(r["psnr"], 2),
-                         "SSIM (0–1)": round(r["ssim"], 3),
+                rows = [{"Splat": n, "PSNR avg": round(r["psnr"], 2), "PSNR worst": round(r.get("psnr_min", 0), 2),
+                         "SSIM avg": round(r["ssim"], 3), "SSIM worst": round(r.get("ssim_min", 0), 3),
                          "PSNR where it draws": round(r.get("psnr_covered", 0), 2),
                          "Coverage": f"{r.get('coverage', 0):.0%}", "Splats": f"{r['splats']:,}"}
                         for n, r in sorted(res["score"].items(), key=lambda x: -x[1]["psnr"])]
                 st.dataframe(rows, hide_index=True, **FULL)
                 st.caption(f"Held-out evaluation at {res.get('score_width', 480)}px. Higher is better. Whole-photo scores also count background nobody reconstructed; "
                            "'where it draws' shows how true the splats are, 'coverage' how much of the photo they fill. Keep this resolution identical when comparing runs.")
+                with st.expander("Per-photo held-out diagnostics"):
+                    per_rows = [{"Splat": name, **view, "PSNR": round(view["psnr"], 2),
+                                 "SSIM": round(view["ssim"], 3), "Coverage": f"{view['coverage']:.0%}"}
+                                for name, result in res["score"].items() for view in result.get("per_view", [])]
+                    if per_rows:
+                        st.dataframe(per_rows, hide_index=True, **FULL)
                 imgs = sorted(Path(res["cmp_dir"]).glob("compare_*.jpg"))[:3]
                 if imgs:
                     st.caption("Unseen photo │ " + " │ ".join(res["score"].keys()))
