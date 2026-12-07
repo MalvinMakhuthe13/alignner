@@ -1,0 +1,636 @@
+--- a/src/sfm.py
++++ b/src/sfm.py
+@@ -38,6 +38,8 @@
+ from pathlib import Path
+ from typing import Callable, Dict, List, Optional, Tuple
+ 
++from .track_diagnostics import TrackDiagnostics
++
+ import cv2
+ import numpy as np
+ from scipy.sparse import coo_matrix
+@@ -217,6 +219,7 @@
+         guided: bool = True,
+         complete: bool = True,
+         progress: Optional[Callable[[float, str], None]] = None,
++        diagnostics_dir: Optional[str] = None,
+     ):
+         self.detector_name = detector.lower()
+         self.max_features = max_features
+@@ -236,6 +239,8 @@
+         self.log: List[str] = []
+         self.ba_x_scale = "jac"
+         self.ba_tr_options = {}
++        self.diagnostics_dir = diagnostics_dir
++        self._diagnostics = None
+ 
+     # -- helpers ------------------------------------------------------------
+     def _p(self, frac: float, msg: str):
+@@ -612,7 +617,7 @@
+ 
+     # -- 4 tracks ------------------------------------------------------------
+     @staticmethod
+-    def build_tracks(views: List[View], pairs: List[TwoViewGeometry]) -> List[Track]:
++    def build_tracks(views: List[View], pairs: List[TwoViewGeometry], diagnostics=None) -> List[Track]:
+         """Build conflict-aware feature tracks.
+ 
+         A track may contain at most one keypoint from each image.
+@@ -635,7 +640,7 @@
+                 x = int(parent[x])
+             return x
+ 
+-        for pair in pairs:
++        for pair_index, pair in enumerate(pairs):
+             i, j = int(pair.i), int(pair.j)
+ 
+             if i == j or i < 0 or j < 0 or i >= len(views) or j >= len(views):
+@@ -657,6 +662,8 @@
+ 
+                 if ra == rb:
+                     redundant_connections += 1
++                    if diagnostics is not None:
++                        diagnostics.pair_edge_event(pair_index, pair, 'redundant', int(sizes[ra]), int(sizes[rb]))
+                     continue
+ 
+                 obs_a = observations.get(ra, {i: a})
+@@ -669,6 +676,24 @@
+ 
+                 if conflict:
+                     rejected_conflicting_merges += 1
++                    if diagnostics is not None:
++                        conflicts = [
++                            {
++                                "view_id": int(view_id),
++                                "keypoint_a": int(kp),
++                                "keypoint_b": int(obs_b[view_id]),
++                            }
++                            for view_id, kp in obs_a.items()
++                            if view_id in obs_b and obs_b[view_id] != kp
++                        ]
++                        diagnostics.pair_edge_event(pair_index, pair, 'rejected_conflict', int(sizes[ra]), int(sizes[rb]))
++                        diagnostics.rejected_merge(
++                            pair=pair, pair_index=pair_index,
++                            view_i=i, view_j=j, keypoint_i=a, keypoint_j=b,
++                            root_a=int(ra), root_b=int(rb),
++                            size_a=int(sizes[ra]), size_b=int(sizes[rb]),
++                            obs_a=obs_a, obs_b=obs_b, conflicts=conflicts,
++                        )
+                     continue
+ 
+                 if sizes[ra] < sizes[rb]:
+@@ -684,6 +709,8 @@
+                 observations.pop(rb, None)
+ 
+                 accepted_merges += 1
++                if diagnostics is not None:
++                    diagnostics.pair_edge_event(pair_index, pair, 'accepted', int(sizes[ra]), int(sizes[rb]))
+ 
+         tracks = []
+         for root, obs in observations.items():
+@@ -700,6 +727,8 @@
+             "retained_observations": sum(len(t.obs) for t in tracks),
+         }
+ 
++        if diagnostics is not None:
++            diagnostics.track_build_summary(IncrementalSfM._last_track_build_stats)
+         return tracks
+ 
+     # -- 5 initial pair --------------------------------------------------------
+@@ -850,7 +879,10 @@
+                     used[vid][k] = True
+         live = [t for t in tracks if t.xyz is not None]
+         if not live:
++            if self._diagnostics is not None:
++                self._diagnostics.completion_event(0, 0)
+             return 0
++        before_obs = sum(len(t.obs) for t in live)
+         X = np.array([t.xyz for t in live])
+         # one reference descriptor per track (its first observation)
+         ref = np.array([views[next(iter(t.obs))].descriptors[t.obs[next(iter(t.obs))]] for t in live], np.float32)
+@@ -879,6 +911,8 @@
+             for ti, kk in zip(cand[take][order], best_k[take][order]):
+                 if not used[v.id][kk]:
+                     live[ti].obs[v.id] = int(kk); used[v.id][kk] = True; added += 1
++        if self._diagnostics is not None:
++            self._diagnostics.completion_event(added, before_obs)
+         return added
+ 
+     def triangulate(self, cams, views, tracks, only_new: bool = True) -> int:
+@@ -888,26 +922,39 @@
+                 R, _ = cv2.Rodrigues(v.rvec)
+                 P[v.id] = np.hstack([R, v.tvec.reshape(3, 1)])
+         made = 0
++        tri_stats = {k: 0 for k in ('already_xyz', 'not_enough_registered', 'attempted', 'nonfinite_xyz', 'too_few_good_observations', 'insufficient_angle', 'succeeded')}
+         for t in tracks:
+             if only_new and t.xyz is not None:
++                tri_stats['already_xyz'] += 1
+                 continue
+             reg = [vid for vid in t.obs if vid in P]
+             if len(reg) < 2:
++                tri_stats['not_enough_registered'] += 1
+                 continue
++            tri_stats['attempted'] += 1
+             xs = [undistort_points(cams[views[vid].camera_id], views[vid].keypoints[[t.obs[vid]]])[0] for vid in reg]
+             X = triangulate_track([P[vid] for vid in reg], xs)
+             if not np.all(np.isfinite(X)):
++                tri_stats['nonfinite_xyz'] += 1
+                 continue
+             # cheirality, reprojection and angle checks
+             good = []
++            nonpositive_depth = 0
++            reprojection_rejects = 0
+             for vid in reg:
+                 cam, v = cams[views[vid].camera_id], views[vid]
+                 px, z = project(cam, v.rvec, v.tvec, X[None])
+                 if z[0] <= 0:
++                    nonpositive_depth += 1
+                     continue
+                 if np.linalg.norm(px[0] - v.keypoints[t.obs[vid]]) <= self.max_reproj_px:
+                     good.append(vid)
++                else:
++                    reprojection_rejects += 1
+             if len(good) < 2:
++                tri_stats['too_few_good_observations'] += 1
++                if self._diagnostics is not None:
++                    self._diagnostics.triangulation_track_event(t, 'too_few_valid_observations', len(reg), len(good), nonpositive_depth, reprojection_rejects, None)
+                 continue
+             centers = [camera_center(views[vid]) for vid in good]
+             best = 0.0
+@@ -917,9 +964,17 @@
+                     c = np.dot(r1, r2) / (np.linalg.norm(r1) * np.linalg.norm(r2) + 1e-12)
+                     best = max(best, math.acos(max(-1.0, min(1.0, c))))
+             if best < self.min_tri_angle:
++                tri_stats['insufficient_angle'] += 1
++                if self._diagnostics is not None:
++                    self._diagnostics.triangulation_track_event(t, 'insufficient_angle', len(reg), len(good), nonpositive_depth, reprojection_rejects, math.degrees(best))
+                 continue
+             t.xyz = X
++            if self._diagnostics is not None:
++                self._diagnostics.triangulation_track_event(t, 'succeeded', len(reg), len(good), nonpositive_depth, reprojection_rejects, math.degrees(best))
+             made += 1
++            tri_stats['succeeded'] += 1
++        if self._diagnostics is not None:
++            self._diagnostics.triangulation_event(tri_stats, tracks, views)
+         return made
+ 
+     # -- 8 bundle adjustment ---------------------------------------------------
+@@ -941,6 +996,8 @@
+         free_set = {v.id for v in free_views}
+         pts = [t for t in tracks if t.xyz is not None and (view_ids is None or any(v in free_set for v in t.obs))]
+         if not pts:
++            if self._diagnostics is not None:
++                self._diagnostics.bundle_adjust_event(0, 0.0)
+             return 0.0
+         if max_points and len(pts) > max_points:
+             # local refinement: the best-constrained points (longest tracks) pin
+@@ -1158,6 +1215,8 @@
+             t.xyz = X[pi].copy()
+         after = float(np.sqrt(np.mean(res ** 2)))
+         logger.info(f"BA: {nv} views, {npt} points, {nc} cams, rms {before:.2f} → {after:.2f}px f={[round(cams[c].f) for c in cam_ids]} k={[round(cams[c].k,4) for c in cam_ids]}")
++        if self._diagnostics is not None:
++            self._diagnostics.bundle_adjust_event(npt, after)
+         return after
+ 
+     def filter_points(self, cams, views, tracks) -> int:
+@@ -1165,7 +1224,10 @@
+         Vectorised: every registered view projects all of its points in one call."""
+         live = [t for t in tracks if t.xyz is not None]
+         if not live:
++            if self._diagnostics is not None:
++                self._diagnostics.filter_event(0, 0, 0)
+             return 0
++        before_obs = sum(len(t.obs) for t in live)
+         by_view: Dict[int, List[Tuple[int, int]]] = {}
+         for ti, t in enumerate(live):
+             for vid, kp in t.obs.items():
+@@ -1194,6 +1256,9 @@
+                 removed += 1
+             else:
+                 t.error = float(err_sum[k] / err_n[k])
++        after_obs = sum(len(t.obs) for t in live)
++        if self._diagnostics is not None:
++            self._diagnostics.filter_event(len(live), before_obs - after_obs, removed)
+         return removed
+ 
+     def colorize(self, views, tracks):
+@@ -1241,17 +1306,25 @@
+     def _run(self, paths: List[str]) -> Reconstruction:
+         self.log = []
+         self._gauge = None
++        if self.diagnostics_dir:
++            self._diagnostics = TrackDiagnostics(self.diagnostics_dir, paths, self)
++        else:
++            self._diagnostics = None
+         cams, views = self.extract(paths)
+         if len(views) < 2:
+             raise ValueError("Need at least two readable images with features.")
+         pairs = self.match(cams, views)
+-        tracks = self.build_tracks(views, pairs)
++        tracks = self.build_tracks(views, pairs, diagnostics=self._diagnostics)
++        if self._diagnostics is not None:
++            self._diagnostics.stage_snapshot('after_track_build', tracks, views, cams)
+         self._note(f"{len(tracks)} feature tracks across {len(views)} images")
+         if pairs and not self.focal_override and not any(c.f_prior for c in cams.values()):
+             self._sweep_focal(cams, views, pairs, tracks)
+         if not pairs or not self.initialize(cams, views, pairs, tracks):
+             raise ValueError("Could not find a pair of photos with enough overlap and parallax to start. "
+                              "Capture with more overlap (60–80 %) and move between shots instead of rotating in place.")
++        if self._diagnostics is not None:
++            self._diagnostics.stage_snapshot('after_initialization', tracks, views, cams)
+         since_global = 0
+         n_total = len(views)
+         while True:
+@@ -1259,6 +1332,8 @@
+             if vid is None:
+                 break
+             self.triangulate(cams, views, tracks)
++            if self._diagnostics is not None:
++                self._diagnostics.stage_snapshot(f'after_registration_{vid}', tracks, views, cams)
+             neigh = self._neighbours(views, tracks, vid, 8)
+             self.bundle_adjust(cams, views, tracks, view_ids=[vid] + neigh, refine_intrinsics=False, max_nfev=25,
+                                max_points=6000)
+@@ -1268,18 +1343,24 @@
+                 self.bundle_adjust(cams, views, tracks, max_nfev=40)
+                 self.filter_points(cams, views, tracks)
+                 self.triangulate(cams, views, tracks)
++                if self._diagnostics is not None:
++                    self._diagnostics.stage_snapshot(f'after_global_refinement_{nreg}', tracks, views, cams)
+                 since_global = 0
+             self._p(0.5 + 0.45 * nreg / n_total, f"Registered {nreg}/{n_total} images")
+         # final refinement: converged tightly (intermediate ones stop at 0.1 % gain)
+         if self.complete:
+             added = self.complete_tracks(cams, views, tracks)
+             self._note(f"track completion: {added:,} more observations of existing points")
++            if self._diagnostics is not None:
++                self._diagnostics.stage_snapshot("after_track_completion", tracks, views, cams)
+         for _ in range(2):
+             self.bundle_adjust(cams, views, tracks, max_nfev=80, tol=1e-5)
+             self.filter_points(cams, views, tracks)
+             self.triangulate(cams, views, tracks)
+         self.filter_points(cams, views, tracks)
+         self.colorize(views, tracks)
++        if self._diagnostics is not None:
++            self._diagnostics.stage_snapshot('final', tracks, views, cams)
+         rec = Reconstruction(cameras=cams, views=views, tracks=tracks, pairs=pairs, log=self.log)
+         st = rec.stats()
+         unreg = [Path(v.path).name for v in views if not v.registered]
+@@ -1287,6 +1368,8 @@
+             self._note(f"{len(unreg)} image(s) could not be placed: {', '.join(unreg[:10])}{'…' if len(unreg) > 10 else ''}")
+         self._p(1.0, f"Done: {st['registered']}/{st['images']} images, {st['points']} points, "
+                      f"{st['mean_reprojection_error_px'] or 0:.2f}px mean error")
++        if self._diagnostics is not None:
++            self._diagnostics.finalize(tracks, views, cams, pairs, self.log)
+         return rec
+ 
+     @staticmethod
+--- a/tests/test_sfm.py
++++ b/tests/test_sfm.py
+@@ -255,3 +255,30 @@
+ 
+     assert len(tracks) == 1
+     assert tracks[0].obs == {0: 0, 1: 0}
++
++
++def test_conflict_aware_diagnostics_do_not_change_track_decisions():
++    import json
++    import tempfile
++    from src.track_diagnostics import TrackDiagnostics
++
++    views = _track_test_views(3)
++    pairs = [
++        TwoViewGeometry(0, 1, np.array([[0, 0], [1, 1]]), 2, 0.25),
++        TwoViewGeometry(1, 2, np.array([[0, 0], [1, 1]]), 2, 0.30),
++        TwoViewGeometry(0, 2, np.array([[1, 0]]), 1, 0.10),
++    ]
++    plain = IncrementalSfM.build_tracks(views, pairs)
++    with tempfile.TemporaryDirectory() as td:
++        sfm = IncrementalSfM()
++        diag = TrackDiagnostics(Path(td) / "diag", ["a.jpg", "b.jpg", "c.jpg"], sfm)
++        measured = IncrementalSfM.build_tracks(views, pairs, diagnostics=diag)
++        diag.track_build_summary(IncrementalSfM._last_track_build_stats)
++        diag.stage_snapshot("test", measured, views, {})
++        diag.finalize(measured, views, {}, pairs, [])
++        assert [t.obs for t in plain] == [t.obs for t in measured]
++        rejects = (Path(td) / "diag" / "rejected_merges.jsonl").read_text().splitlines()
++        assert len(rejects) == 1
++        row = json.loads(rejects[0])
++        assert row["descriptor_evidence_available"] is False
++        assert row["conflicting_view_ids"] == [0, 1, 2]
+--- /dev/null
++++ b/src/track_diagnostics.py
+@@ -0,0 +1,315 @@
++"""Opt-in, decision-neutral diagnostics for Alignner feature tracks.
++
++This module records observations around the existing SfM decisions. It does not
++participate in geometry, matching, track union ordering, or optimization.
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import platform
++import subprocess
++import sys
++from collections import Counter, defaultdict
++from datetime import datetime, timezone
++from pathlib import Path
++
++import numpy as np
++
++
++def _json_default(value):
++    if isinstance(value, (np.integer,)):
++        return int(value)
++    if isinstance(value, (np.floating,)):
++        return float(value)
++    if isinstance(value, np.ndarray):
++        return value.tolist()
++    if isinstance(value, Path):
++        return str(value)
++    raise TypeError(type(value).__name__)
++
++
++def _track_id(obs):
++    payload = json.dumps(sorted((int(v), int(k)) for v, k in obs.items()), separators=(",", ":"))
++    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
++
++
++class TrackDiagnostics:
++    def __init__(self, output_dir, paths, sfm):
++        self.output_dir = Path(output_dir)
++        self.output_dir.mkdir(parents=True, exist_ok=False)
++        self.paths = [str(Path(p).resolve()) for p in paths]
++        self.sfm = sfm
++        self._pair_indices_seen = set()
++        self._rejection_counts = Counter()
++        self._component_size_bins = Counter()
++        self._pair_edge_stats = defaultdict(Counter)
++        self._rejection_by_pair = Counter()
++        self._rejection_by_conflict_view = Counter()
++        self._rejection_examples = []
++        self._stage_counts = defaultdict(dict)
++        self._triangulation_events = []
++        self._filter_events = []
++        self._ba_events = []
++        self._completion_events = []
++        self._track_rows = {}
++        self._lifecycle_path = self.output_dir / "track_lifecycle.jsonl"
++        self._reject_path = self.output_dir / "rejected_merges.jsonl"
++        self._lifecycle_file = self._lifecycle_path.open("w", encoding="utf-8")
++        self._reject_file = self._reject_path.open("w", encoding="utf-8")
++        self._manifest()
++
++    def _write(self, handle, obj):
++        handle.write(json.dumps(obj, default=_json_default, sort_keys=True) + "\n")
++
++    @staticmethod
++    def _sha256(path):
++        try:
++            return hashlib.sha256(path.read_bytes()).hexdigest()
++        except Exception:
++            return None
++
++    def _manifest(self):
++        repo = Path.cwd()
++        def git(*args):
++            try:
++                return subprocess.check_output(["git", *args], cwd=repo, text=True, stderr=subprocess.DEVNULL).strip()
++            except Exception:
++                return None
++        manifest = {
++            "created_utc": datetime.now(timezone.utc).isoformat(),
++            "cwd": str(repo),
++            "git_branch": git("branch", "--show-current"),
++            "git_head": git("rev-parse", "HEAD"),
++            "git_status_porcelain": git("status", "--porcelain"),
++            "dataset_images": self.paths,
++            "source_file_sha256": self._sha256(Path(__file__).with_name("sfm.py")),
++            "image_count_requested": len(self.paths),
++            "python": sys.version,
++            "platform": platform.platform(),
++            "numpy": np.__version__,
++            "opencv": __import__("cv2").__version__,
++            "settings": {
++                "detector": self.sfm.detector_name,
++                "max_features": self.sfm.max_features,
++                "feature_max_side": self.sfm.feature_max_side,
++                "ratio": self.sfm.ratio,
++                "min_inliers": self.sfm.min_inliers,
++                "max_reproj_px": self.sfm.max_reproj_px,
++                "min_tri_angle_deg": float(np.degrees(self.sfm.min_tri_angle)),
++                "exhaustive_limit": self.sfm.exhaustive_limit,
++                "sequential_window": self.sfm.sequential_window,
++                "focal_override": self.sfm.focal_override,
++                "affine_mode": self.sfm.affine_mode,
++                "guided": self.sfm.guided,
++                "complete": self.sfm.complete,
++            },
++            "descriptor_evidence": "Unavailable in TwoViewGeometry; only verified keypoint index pairs, inlier count and homography ratio are retained.",
++        }
++        (self.output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, default=_json_default), encoding="utf-8")
++
++    def pair_edge_event(self, pair_index, pair, outcome, size_a, size_b):
++        key = f"{pair.i}:{pair.j}"
++        self._pair_edge_stats[key][outcome] += 1
++
++    def rejected_merge(self, **r):
++        pair = r["pair"]
++        self._pair_indices_seen.add(r["pair_index"])
++        conflict_views = sorted({x["view_id"] for x in r["conflicts"]})
++        row = {
++            "pair_index": r["pair_index"],
++            "view_i": r["view_i"], "view_j": r["view_j"],
++            "image_i": Path(self.paths[r["view_i"]]).name if r["view_i"] < len(self.paths) else str(r["view_i"]),
++            "image_j": Path(self.paths[r["view_j"]]).name if r["view_j"] < len(self.paths) else str(r["view_j"]),
++            "keypoint_i": r["keypoint_i"], "keypoint_j": r["keypoint_j"],
++            "root_a_before": r["root_a"], "root_b_before": r["root_b"],
++            "component_size_a": r["size_a"], "component_size_b": r["size_b"],
++            "component_a_multiview": len(r["obs_a"]) > 1,
++            "component_b_multiview": len(r["obs_b"]) > 1,
++            "conflicts": r["conflicts"],
++            "conflicting_view_ids": conflict_views,
++            "pair_inliers": int(pair.inliers),
++            "pair_homography_ratio": float(pair.h_ratio),
++            "descriptor_distance": None,
++            "descriptor_ratio": None,
++            "descriptor_evidence_available": False,
++        }
++        self._write(self._reject_file, row)
++        self._rejection_counts["total"] += 1
++        self._rejection_counts["component_a_multiview"] += int(row["component_a_multiview"])
++        self._rejection_counts["component_b_multiview"] += int(row["component_b_multiview"])
++        self._rejection_counts["both_components_multiview"] += int(row["component_a_multiview"] and row["component_b_multiview"])
++        self._rejection_counts["conflict_views_per_reject"] += len(conflict_views)
++        largest = max(row["component_size_a"], row["component_size_b"])
++        self._component_size_bins[self._size_bin(largest)] += 1
++        for vid in conflict_views:
++            self._rejection_by_conflict_view[str(vid)] += 1
++        self._rejection_by_pair[f'{row["image_i"]} | {row["image_j"]}'] += 1
++        if len(self._rejection_examples) < 500:
++            self._rejection_examples.append(row)
++
++    @staticmethod
++    def _size_bin(n):
++        if n <= 1:
++            return "1"
++        lo = 2 ** int(np.floor(np.log2(n)))
++        hi = lo * 2 - 1
++        return f"{lo}-{hi}"
++
++    def track_build_summary(self, stats):
++        self._track_build_stats = dict(stats)
++
++    def _track_snapshot(self, track, views):
++        reg = [int(v) for v in track.obs if views[v].registered]
++        return {
++            "track_id": _track_id(track.obs),
++            "observations": len(track.obs),
++            "distinct_views": len(track.obs),
++            "registered_observations": len(reg),
++            "registered_views": len(set(reg)),
++            "xyz_status": "valid" if track.xyz is not None and np.all(np.isfinite(track.xyz)) else ("invalid" if track.xyz is not None else "not_triangulated"),
++            "xyz": track.xyz.tolist() if track.xyz is not None else None,
++            "track_error_mean_px": float(track.error) if track.xyz is not None else None,
++        }
++
++    def stage_snapshot(self, stage, tracks, views, cams):
++        rows = [self._track_snapshot(t, views) for t in tracks]
++        counts = Counter((r["xyz_status"], r["observations"], r["registered_observations"]) for r in rows)
++        self._stage_counts[stage] = {
++            "tracks": len(rows),
++            "triangulated_tracks": sum(r["xyz_status"] == "valid" for r in rows),
++            "not_triangulated_tracks": sum(r["xyz_status"] == "not_triangulated" for r in rows),
++            "registered_views": sum(v.registered for v in views),
++            "observations": sum(r["observations"] for r in rows),
++        }
++        for row in rows:
++            row["stage"] = stage
++            self._write(self._lifecycle_file, row)
++        self._track_rows[stage] = rows
++
++    def triangulation_event(self, stats, tracks, views):
++        self._triangulation_events.append(dict(stats))
++
++    def triangulation_track_event(self, track, outcome, registered_obs, good_obs,
++                                  nonpositive_depth, reprojection_rejects, best_angle_deg):
++        self._write(self._lifecycle_file, {
++            "event": "triangulation",
++            "track_id": _track_id(track.obs),
++            "outcome": outcome,
++            "registered_observations_used_for_dlt": int(registered_obs),
++            "observations_passing_cheirality_and_reprojection": int(good_obs),
++            "nonpositive_depth_observations": int(nonpositive_depth),
++            "reprojection_rejected_observations": int(reprojection_rejects),
++            "best_pairwise_ray_angle_deg": best_angle_deg,
++        })
++
++    def filter_event(self, live_count, removed_observations, removed_points):
++        self._filter_events.append({
++            "points_before": int(live_count),
++            "observations_removed": int(removed_observations),
++            "points_invalidated": int(removed_points),
++        })
++
++    def bundle_adjust_event(self, point_count, rms):
++        self._ba_events.append({"points_optimized": int(point_count), "reported_rms_px": float(rms)})
++
++    def completion_event(self, added, before_observations):
++        self._completion_events.append({"added_observations": int(added), "before_observations": int(before_observations)})
++
++    def _final_quality(self, tracks, views, cams):
++        rows = []
++        for t in tracks:
++            if t.xyz is None or not np.all(np.isfinite(t.xyz)):
++                continue
++            errs, angles, depths = [], [], []
++            centers = []
++            for vid, kp in t.obs.items():
++                v = views[vid]
++                if not v.registered:
++                    continue
++                from src.sfm import project, camera_center
++                px, z = project(cams[v.camera_id], v.rvec, v.tvec, t.xyz[None, :])
++                errs.append(float(np.linalg.norm(px[0] - v.keypoints[kp])))
++                depths.append(bool(z[0] > 0))
++                centers.append(camera_center(v))
++            for a in range(len(centers)):
++                for b in range(a + 1, len(centers)):
++                    r1, r2 = centers[a] - t.xyz, centers[b] - t.xyz
++                    cosine = np.dot(r1, r2) / (np.linalg.norm(r1) * np.linalg.norm(r2) + 1e-12)
++                    angles.append(float(np.degrees(np.arccos(np.clip(cosine, -1, 1)))))
++            if not errs:
++                continue
++            footprint = []
++            for vid, kp in t.obs.items():
++                v = views[vid]
++                if v.registered and v.keypoints.size:
++                    h = max(1.0, float(cams[v.camera_id].height))
++                    w = max(1.0, float(cams[v.camera_id].width))
++                    xy = v.keypoints[kp]
++                    footprint.append((float(xy[0] / w), float(xy[1] / h)))
++            rows.append({
++                "track_id": _track_id(t.obs),
++                "observations": len(t.obs),
++                "registered_observations": len(errs),
++                "reprojection_rmse_px": float(np.sqrt(np.mean(np.square(errs)))),
++                "reprojection_median_px": float(np.median(errs)),
++                "reprojection_p90_px": float(np.percentile(errs, 90)),
++                "reprojection_max_px": float(np.max(errs)),
++                "triangulation_angle_min_deg": float(np.min(angles)) if angles else None,
++                "triangulation_angle_median_deg": float(np.median(angles)) if angles else None,
++                "triangulation_angle_max_deg": float(np.max(angles)) if angles else None,
++                "positive_depth_ratio": float(np.mean(depths)),
++                "mean_normalized_image_x": float(np.mean([p[0] for p in footprint])) if footprint else None,
++                "mean_normalized_image_y": float(np.mean([p[1] for p in footprint])) if footprint else None,
++                "normalized_image_bbox_area": float((max(p[0] for p in footprint) - min(p[0] for p in footprint)) *
++                                                     (max(p[1] for p in footprint) - min(p[1] for p in footprint))) if len(footprint) > 1 else 0.0,
++                "xyz": t.xyz.tolist(),
++            })
++        return rows
++
++    def finalize(self, tracks, views, cams, pairs, log):
++        self._lifecycle_file.close()
++        self._reject_file.close()
++        summary = {
++            "rejected_merges": dict(self._rejection_counts),
++            "top_pairs": self._rejection_by_pair.most_common(50),
++            "top_conflicting_views": self._rejection_by_conflict_view.most_common(50),
++            "component_size_bins": dict(self._component_size_bins),
++            "pair_edge_outcomes": {k: dict(v) for k, v in self._pair_edge_stats.items()},
++            "track_build": getattr(self, "_track_build_stats", {}),
++            "triangulation_events": self._triangulation_events,
++            "filter_events": self._filter_events,
++            "bundle_adjust_events": self._ba_events,
++            "track_completion_events": self._completion_events,
++            "stages": dict(self._stage_counts),
++        }
++        (self.output_dir / "rejection_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
++        (self.output_dir / "rejection_top_examples.json").write_text(json.dumps(self._rejection_examples, indent=2), encoding="utf-8")
++        quality = self._final_quality(tracks, views, cams)
++        (self.output_dir / "track_quality_summary.json").write_text(json.dumps({
++            "final_3d_tracks": len(quality),
++            "tracks": quality,
++            "caveat": "Reprojection and ray-angle diagnostics do not establish visual surface quality or correspondence correctness.",
++        }, indent=2), encoding="utf-8")
++        (self.output_dir / "stage_summary.json").write_text(json.dumps(dict(self._stage_counts), indent=2), encoding="utf-8")
++        report = {
++            "measured": {
++                "views": len(views),
++                "registered_views": sum(v.registered for v in views),
++                "verified_pairs": len(pairs),
++                "tracks": len(tracks),
++                "final_3d_tracks": sum(t.xyz is not None for t in tracks),
++                "final_observations": sum(len(t.obs) for t in tracks),
++                "track_build": getattr(self, "_track_build_stats", {}),
++            },
++            "interpretation_limits": [
++                "TwoViewGeometry does not retain per-match descriptor distances or Lowe ratios.",
++                "A conflict-free union is not proof of a geometrically correct correspondence.",
++                "Reprojection quality and triangulation angle do not alone establish visual surface quality.",
++                "The greedy union process is order-dependent; this diagnostic records decisions but does not test alternate orderings.",
++            ],
++            "log": list(log),
++        }
++        (self.output_dir / "diagnostic_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
++        (self.output_dir / "run.log").write_text("\n".join(log) + "\n", encoding="utf-8")
