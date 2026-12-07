@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src.sfm import IncrementalSfM, export_colmap, read_colmap_bin, camera_center, project  # noqa: E402
+from src.sfm import IncrementalSfM, export_colmap, read_colmap_bin, camera_center, project, View, TwoViewGeometry  # noqa: E402
 from tests.synthetic_scene import make_scene, make_flyover  # noqa: E402
 
 
@@ -200,3 +200,85 @@ def test_progress_is_reported_on_the_calling_thread():
         paths, _, _ = make_scene(td, n=14)
         IncrementalSfM(max_features=2000, focal_px=1100.0, affine=False, progress=prog).run(paths)
     assert not other, other[:3]
+
+
+def _track_test_views(count=3):
+    return [
+        View(
+            id=i,
+            path=f"image_{i}.jpg",
+            camera_id=i,
+            keypoints=np.zeros((4, 2), dtype=np.float32),
+            descriptors=np.zeros((4, 128), dtype=np.float32),
+            colors=np.zeros((4, 3), dtype=np.uint8),
+        )
+        for i in range(count)
+    ]
+
+
+def test_build_tracks_preserves_valid_multiview_track():
+    views = _track_test_views(3)
+    pairs = [
+        TwoViewGeometry(0, 1, np.array([[0, 0], [1, 1]]), 2),
+        TwoViewGeometry(1, 2, np.array([[0, 0], [1, 1]]), 2),
+    ]
+
+    tracks = IncrementalSfM.build_tracks(views, pairs)
+
+    observations = [track.obs for track in tracks]
+    assert {0: 0, 1: 0, 2: 0} in observations
+    assert {0: 1, 1: 1, 2: 1} in observations
+
+
+def test_build_tracks_rejects_conflicting_merge_without_losing_valid_track():
+    views = _track_test_views(3)
+    pairs = [
+        TwoViewGeometry(0, 1, np.array([[0, 0]]), 1),
+        TwoViewGeometry(1, 2, np.array([[0, 0]]), 1),
+        TwoViewGeometry(0, 2, np.array([[1, 0]]), 1),
+    ]
+
+    tracks = IncrementalSfM.build_tracks(views, pairs)
+
+    assert {0: 0, 1: 0, 2: 0} in [track.obs for track in tracks]
+    assert all(len(track.obs) == len(set(track.obs)) for track in tracks)
+
+
+def test_build_tracks_ignores_redundant_matches():
+    views = _track_test_views(2)
+    pairs = [
+        TwoViewGeometry(0, 1, np.array([[0, 0]]), 1),
+        TwoViewGeometry(0, 1, np.array([[0, 0]]), 1),
+    ]
+
+    tracks = IncrementalSfM.build_tracks(views, pairs)
+
+    assert len(tracks) == 1
+    assert tracks[0].obs == {0: 0, 1: 0}
+
+
+def test_conflict_aware_diagnostics_do_not_change_track_decisions():
+    import json
+    import tempfile
+    from src.track_diagnostics import TrackDiagnostics
+
+    views = _track_test_views(3)
+    pairs = [
+        TwoViewGeometry(0, 1, np.array([[0, 0], [1, 1]]), 2, 0.25),
+        TwoViewGeometry(1, 2, np.array([[0, 0], [1, 1]]), 2, 0.30),
+        TwoViewGeometry(0, 2, np.array([[1, 0]]), 1, 0.10),
+    ]
+    plain = IncrementalSfM.build_tracks(views, pairs)
+    with tempfile.TemporaryDirectory() as td:
+        sfm = IncrementalSfM()
+        diag = TrackDiagnostics(Path(td) / "diag", ["a.jpg", "b.jpg", "c.jpg"], sfm)
+        measured = IncrementalSfM.build_tracks(views, pairs, diagnostics=diag)
+        diag.track_build_summary(IncrementalSfM._last_track_build_stats)
+        diag.stage_snapshot("test", measured, views, {})
+        diag.finalize(measured, views, {}, pairs, [])
+        assert [t.obs for t in plain] == [t.obs for t in measured]
+        rejects = (Path(td) / "diag" / "rejected_merges.jsonl").read_text().splitlines()
+        assert len(rejects) == 1
+        row = json.loads(rejects[0])
+        assert row["descriptor_evidence_available"] is False
+        assert row["conflicting_view_ids"] == [0, 1, 2]

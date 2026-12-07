@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .track_diagnostics import TrackDiagnostics
+
 import cv2
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -217,6 +219,7 @@ class IncrementalSfM:
         guided: bool = True,
         complete: bool = True,
         progress: Optional[Callable[[float, str], None]] = None,
+        diagnostics_dir: Optional[str] = None,
     ):
         self.detector_name = detector.lower()
         self.max_features = max_features
@@ -236,6 +239,8 @@ class IncrementalSfM:
         self.log: List[str] = []
         self.ba_x_scale = "jac"
         self.ba_tr_options = {}
+        self.diagnostics_dir = diagnostics_dir
+        self._diagnostics = None
 
     # -- helpers ------------------------------------------------------------
     def _p(self, frac: float, msg: str):
@@ -612,44 +617,143 @@ class IncrementalSfM:
 
     # -- 4 tracks ------------------------------------------------------------
     @staticmethod
-    def build_tracks(views: List[View], pairs: List[TwoViewGeometry]) -> List[Track]:
+    def build_tracks(views: List[View], pairs: List[TwoViewGeometry], diagnostics=None) -> List[Track]:
+        """Build conflict-aware feature tracks.
+
+        A track may contain at most one keypoint from each image.
+        Conflicting unions are rejected without discarding valid tracks.
+        """
         offsets = np.cumsum([0] + [len(v.keypoints) for v in views])
-        parent = np.arange(offsets[-1])
+        total = int(offsets[-1])
 
-        def find(a):
-            root = a
-            while parent[root] != root:
-                root = parent[root]
-            while parent[a] != root:
-                parent[a], a = root, parent[a]
-            return root
+        parent = np.arange(total, dtype=np.int64)
+        sizes = np.ones(total, dtype=np.int64)
+        observations: Dict[int, Dict[int, int]] = {}
 
-        for p in pairs:
-            for a, b in p.matches:
-                ra, rb = find(offsets[p.i] + a), find(offsets[p.j] + b)
-                if ra != rb:
-                    parent[max(ra, rb)] = min(ra, rb)
+        accepted_merges = 0
+        rejected_conflicting_merges = 0
+        redundant_connections = 0
 
-        groups: Dict[int, List[int]] = {}
-        used = set()
-        for p in pairs:
-            for a, b in p.matches:
-                for g in (offsets[p.i] + a, offsets[p.j] + b):
-                    if g not in used:
-                        used.add(g)
-                        groups.setdefault(find(g), []).append(int(g))
-        tracks: List[Track] = []
-        for members in groups.values():
-            obs: Dict[int, int] = {}
-            ok = True
-            for g in members:
-                vid = int(np.searchsorted(offsets, g, side="right") - 1)
-                if vid in obs:          # one image seen twice → ambiguous track
-                    ok = False
-                    break
-                obs[vid] = int(g - offsets[vid])
-            if ok and len(obs) >= 2:
-                tracks.append(Track(obs=obs))
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = int(parent[x])
+            return x
+
+        for pair_index, pair in enumerate(pairs):
+            i, j = int(pair.i), int(pair.j)
+
+            if i == j or i < 0 or j < 0 or i >= len(views) or j >= len(views):
+                continue
+
+            for match in pair.matches:
+                a, b = int(match[0]), int(match[1])
+
+                if (
+                    a < 0 or b < 0
+                    or a >= len(views[i].keypoints)
+                    or b >= len(views[j].keypoints)
+                ):
+                    continue
+
+                ga = int(offsets[i] + a)
+                gb = int(offsets[j] + b)
+                ra, rb = find(ga), find(gb)
+
+                if ra == rb:
+                    redundant_connections += 1
+                    if diagnostics is not None:
+                        diagnostics.pair_edge_event(pair_index, pair, 'redundant', int(sizes[ra]), int(sizes[rb]))
+                    continue
+
+                obs_a = observations.get(ra, {i: a})
+                obs_b = observations.get(rb, {j: b})
+
+                conflict = any(
+                    view_id in obs_b and obs_b[view_id] != kp
+                    for view_id, kp in obs_a.items()
+                )
+
+                if conflict:
+                    rejected_conflicting_merges += 1
+                    if diagnostics is not None:
+                        conflicts = [
+                            {
+                                "view_id": int(view_id),
+                                "keypoint_a": int(kp),
+                                "keypoint_b": int(obs_b[view_id]),
+                            }
+                            for view_id, kp in obs_a.items()
+                            if view_id in obs_b and obs_b[view_id] != kp
+                        ]
+                        diagnostics.pair_edge_event(pair_index, pair, 'rejected_conflict', int(sizes[ra]), int(sizes[rb]))
+                        diagnostics.rejected_merge(
+                            pair=pair, pair_index=pair_index,
+                            view_i=i, view_j=j, keypoint_i=a, keypoint_j=b,
+                            root_a=int(ra), root_b=int(rb),
+                            size_a=int(sizes[ra]), size_b=int(sizes[rb]),
+                            obs_a=obs_a, obs_b=obs_b, conflicts=conflicts,
+                        )
+                    continue
+
+                root_a_before = int(ra)
+                root_b_before = int(rb)
+                size_a_before = int(sizes[ra])
+                size_b_before = int(sizes[rb])
+                if sizes[ra] < sizes[rb]:
+                    ra, rb = rb, ra
+                    obs_a, obs_b = obs_b, obs_a
+
+                root_after = int(ra)
+                absorbed_root = int(rb)
+                parent[rb] = ra
+                sizes[ra] += sizes[rb]
+
+                merged = dict(obs_a)
+                merged.update(obs_b)
+                observations[ra] = merged
+                observations.pop(rb, None)
+
+                accepted_merges += 1
+                if diagnostics is not None:
+                    diagnostics.accepted_merge(
+                        pair=pair,
+                        pair_index=pair_index,
+                        view_i=i,
+                        view_j=j,
+                        keypoint_i=a,
+                        keypoint_j=b,
+                        global_a=ga,
+                        global_b=gb,
+                        root_a_before=root_a_before,
+                        root_b_before=root_b_before,
+                        size_a_before=size_a_before,
+                        size_b_before=size_b_before,
+                        root_after=root_after,
+                        absorbed_root=absorbed_root,
+                        size_after=int(sizes[ra]),
+                        observations_after=len(merged),
+                    )
+                if diagnostics is not None:
+                    diagnostics.pair_edge_event(pair_index, pair, 'accepted', int(sizes[ra]), int(sizes[rb]))
+
+        tracks = []
+        for root, obs in observations.items():
+            if find(root) == root and len(obs) >= 2:
+                tracks.append(Track(obs=dict(sorted(obs.items()))))
+
+        tracks.sort(key=lambda track: tuple(track.obs.items()))
+
+        IncrementalSfM._last_track_build_stats = {
+            "accepted_merges": accepted_merges,
+            "rejected_conflicting_merges": rejected_conflicting_merges,
+            "redundant_connections": redundant_connections,
+            "retained_tracks": len(tracks),
+            "retained_observations": sum(len(t.obs) for t in tracks),
+        }
+
+        if diagnostics is not None:
+            diagnostics.track_build_summary(IncrementalSfM._last_track_build_stats)
         return tracks
 
     # -- 5 initial pair --------------------------------------------------------
@@ -800,7 +904,10 @@ class IncrementalSfM:
                     used[vid][k] = True
         live = [t for t in tracks if t.xyz is not None]
         if not live:
+            if self._diagnostics is not None:
+                self._diagnostics.completion_event(0, 0)
             return 0
+        before_obs = sum(len(t.obs) for t in live)
         X = np.array([t.xyz for t in live])
         # one reference descriptor per track (its first observation)
         ref = np.array([views[next(iter(t.obs))].descriptors[t.obs[next(iter(t.obs))]] for t in live], np.float32)
@@ -829,6 +936,8 @@ class IncrementalSfM:
             for ti, kk in zip(cand[take][order], best_k[take][order]):
                 if not used[v.id][kk]:
                     live[ti].obs[v.id] = int(kk); used[v.id][kk] = True; added += 1
+        if self._diagnostics is not None:
+            self._diagnostics.completion_event(added, before_obs)
         return added
 
     def triangulate(self, cams, views, tracks, only_new: bool = True) -> int:
@@ -838,26 +947,39 @@ class IncrementalSfM:
                 R, _ = cv2.Rodrigues(v.rvec)
                 P[v.id] = np.hstack([R, v.tvec.reshape(3, 1)])
         made = 0
+        tri_stats = {k: 0 for k in ('already_xyz', 'not_enough_registered', 'attempted', 'nonfinite_xyz', 'too_few_good_observations', 'insufficient_angle', 'succeeded')}
         for t in tracks:
             if only_new and t.xyz is not None:
+                tri_stats['already_xyz'] += 1
                 continue
             reg = [vid for vid in t.obs if vid in P]
             if len(reg) < 2:
+                tri_stats['not_enough_registered'] += 1
                 continue
+            tri_stats['attempted'] += 1
             xs = [undistort_points(cams[views[vid].camera_id], views[vid].keypoints[[t.obs[vid]]])[0] for vid in reg]
             X = triangulate_track([P[vid] for vid in reg], xs)
             if not np.all(np.isfinite(X)):
+                tri_stats['nonfinite_xyz'] += 1
                 continue
             # cheirality, reprojection and angle checks
             good = []
+            nonpositive_depth = 0
+            reprojection_rejects = 0
             for vid in reg:
                 cam, v = cams[views[vid].camera_id], views[vid]
                 px, z = project(cam, v.rvec, v.tvec, X[None])
                 if z[0] <= 0:
+                    nonpositive_depth += 1
                     continue
                 if np.linalg.norm(px[0] - v.keypoints[t.obs[vid]]) <= self.max_reproj_px:
                     good.append(vid)
+                else:
+                    reprojection_rejects += 1
             if len(good) < 2:
+                tri_stats['too_few_good_observations'] += 1
+                if self._diagnostics is not None:
+                    self._diagnostics.triangulation_track_event(t, 'too_few_valid_observations', len(reg), len(good), nonpositive_depth, reprojection_rejects, None)
                 continue
             centers = [camera_center(views[vid]) for vid in good]
             best = 0.0
@@ -867,9 +989,17 @@ class IncrementalSfM:
                     c = np.dot(r1, r2) / (np.linalg.norm(r1) * np.linalg.norm(r2) + 1e-12)
                     best = max(best, math.acos(max(-1.0, min(1.0, c))))
             if best < self.min_tri_angle:
+                tri_stats['insufficient_angle'] += 1
+                if self._diagnostics is not None:
+                    self._diagnostics.triangulation_track_event(t, 'insufficient_angle', len(reg), len(good), nonpositive_depth, reprojection_rejects, math.degrees(best))
                 continue
             t.xyz = X
+            if self._diagnostics is not None:
+                self._diagnostics.triangulation_track_event(t, 'succeeded', len(reg), len(good), nonpositive_depth, reprojection_rejects, math.degrees(best))
             made += 1
+            tri_stats['succeeded'] += 1
+        if self._diagnostics is not None:
+            self._diagnostics.triangulation_event(tri_stats, tracks, views)
         return made
 
     # -- 8 bundle adjustment ---------------------------------------------------
@@ -891,6 +1021,8 @@ class IncrementalSfM:
         free_set = {v.id for v in free_views}
         pts = [t for t in tracks if t.xyz is not None and (view_ids is None or any(v in free_set for v in t.obs))]
         if not pts:
+            if self._diagnostics is not None:
+                self._diagnostics.bundle_adjust_event(0, 0.0)
             return 0.0
         if max_points and len(pts) > max_points:
             # local refinement: the best-constrained points (longest tracks) pin
@@ -1108,6 +1240,8 @@ class IncrementalSfM:
             t.xyz = X[pi].copy()
         after = float(np.sqrt(np.mean(res ** 2)))
         logger.info(f"BA: {nv} views, {npt} points, {nc} cams, rms {before:.2f} → {after:.2f}px f={[round(cams[c].f) for c in cam_ids]} k={[round(cams[c].k,4) for c in cam_ids]}")
+        if self._diagnostics is not None:
+            self._diagnostics.bundle_adjust_event(npt, after)
         return after
 
     def filter_points(self, cams, views, tracks) -> int:
@@ -1115,7 +1249,10 @@ class IncrementalSfM:
         Vectorised: every registered view projects all of its points in one call."""
         live = [t for t in tracks if t.xyz is not None]
         if not live:
+            if self._diagnostics is not None:
+                self._diagnostics.filter_event(0, 0, 0)
             return 0
+        before_obs = sum(len(t.obs) for t in live)
         by_view: Dict[int, List[Tuple[int, int]]] = {}
         for ti, t in enumerate(live):
             for vid, kp in t.obs.items():
@@ -1144,6 +1281,9 @@ class IncrementalSfM:
                 removed += 1
             else:
                 t.error = float(err_sum[k] / err_n[k])
+        after_obs = sum(len(t.obs) for t in live)
+        if self._diagnostics is not None:
+            self._diagnostics.filter_event(len(live), before_obs - after_obs, removed)
         return removed
 
     def colorize(self, views, tracks):
@@ -1191,17 +1331,25 @@ class IncrementalSfM:
     def _run(self, paths: List[str]) -> Reconstruction:
         self.log = []
         self._gauge = None
+        if self.diagnostics_dir:
+            self._diagnostics = TrackDiagnostics(self.diagnostics_dir, paths, self)
+        else:
+            self._diagnostics = None
         cams, views = self.extract(paths)
         if len(views) < 2:
             raise ValueError("Need at least two readable images with features.")
         pairs = self.match(cams, views)
-        tracks = self.build_tracks(views, pairs)
+        tracks = self.build_tracks(views, pairs, diagnostics=self._diagnostics)
+        if self._diagnostics is not None:
+            self._diagnostics.stage_snapshot('after_track_build', tracks, views, cams)
         self._note(f"{len(tracks)} feature tracks across {len(views)} images")
         if pairs and not self.focal_override and not any(c.f_prior for c in cams.values()):
             self._sweep_focal(cams, views, pairs, tracks)
         if not pairs or not self.initialize(cams, views, pairs, tracks):
             raise ValueError("Could not find a pair of photos with enough overlap and parallax to start. "
                              "Capture with more overlap (60–80 %) and move between shots instead of rotating in place.")
+        if self._diagnostics is not None:
+            self._diagnostics.stage_snapshot('after_initialization', tracks, views, cams)
         since_global = 0
         n_total = len(views)
         while True:
@@ -1209,6 +1357,8 @@ class IncrementalSfM:
             if vid is None:
                 break
             self.triangulate(cams, views, tracks)
+            if self._diagnostics is not None:
+                self._diagnostics.stage_snapshot(f'after_registration_{vid}', tracks, views, cams)
             neigh = self._neighbours(views, tracks, vid, 8)
             self.bundle_adjust(cams, views, tracks, view_ids=[vid] + neigh, refine_intrinsics=False, max_nfev=25,
                                max_points=6000)
@@ -1218,18 +1368,24 @@ class IncrementalSfM:
                 self.bundle_adjust(cams, views, tracks, max_nfev=40)
                 self.filter_points(cams, views, tracks)
                 self.triangulate(cams, views, tracks)
+                if self._diagnostics is not None:
+                    self._diagnostics.stage_snapshot(f'after_global_refinement_{nreg}', tracks, views, cams)
                 since_global = 0
             self._p(0.5 + 0.45 * nreg / n_total, f"Registered {nreg}/{n_total} images")
         # final refinement: converged tightly (intermediate ones stop at 0.1 % gain)
         if self.complete:
             added = self.complete_tracks(cams, views, tracks)
             self._note(f"track completion: {added:,} more observations of existing points")
+            if self._diagnostics is not None:
+                self._diagnostics.stage_snapshot("after_track_completion", tracks, views, cams)
         for _ in range(2):
             self.bundle_adjust(cams, views, tracks, max_nfev=80, tol=1e-5)
             self.filter_points(cams, views, tracks)
             self.triangulate(cams, views, tracks)
         self.filter_points(cams, views, tracks)
         self.colorize(views, tracks)
+        if self._diagnostics is not None:
+            self._diagnostics.stage_snapshot('final', tracks, views, cams)
         rec = Reconstruction(cameras=cams, views=views, tracks=tracks, pairs=pairs, log=self.log)
         st = rec.stats()
         unreg = [Path(v.path).name for v in views if not v.registered]
@@ -1237,6 +1393,8 @@ class IncrementalSfM:
             self._note(f"{len(unreg)} image(s) could not be placed: {', '.join(unreg[:10])}{'…' if len(unreg) > 10 else ''}")
         self._p(1.0, f"Done: {st['registered']}/{st['images']} images, {st['points']} points, "
                      f"{st['mean_reprojection_error_px'] or 0:.2f}px mean error")
+        if self._diagnostics is not None:
+            self._diagnostics.finalize(tracks, views, cams, pairs, self.log)
         return rec
 
     @staticmethod
