@@ -105,7 +105,7 @@ class BundleAdjustmentTrace:
             }
         free_ids = {v.id for v in free_views}
         fixed_obs = sum(1 for t in points for vid in t.obs if views[vid].registered and vid not in free_ids)
-        self._counts[int(invocation_id)] = {"accepted": 0, "rejected": 0}
+        self._counts[int(invocation_id)] = {"accepted": 0, "rejected": 0, "last_rms": None}
         row = {
             "record": "invocation", "invocation_id": int(invocation_id), "stage": str(stage),
             "registered_views": int(len(registered_views)), "free_cameras": int(len(free_views)),
@@ -128,6 +128,7 @@ class BundleAdjustmentTrace:
         self._write(self._jsonable(row))
 
     def initial(self, invocation_id, residual, robust_cost, intr, cams, cam_ids):
+        self._counts.setdefault(int(invocation_id), {"accepted": 0, "rejected": 0, "last_rms": None})["last_rms"] = _residual_stats(residual)["ordinary_rms_px"]
         self._write(self._jsonable({
             "record": "initial", "invocation_id": int(invocation_id),
             "residuals": _residual_stats(residual), "robust_huber_cost": float(robust_cost),
@@ -153,7 +154,10 @@ class BundleAdjustmentTrace:
                 "within_existing_bounds": bool(0.3 * base_f < f < 3 * base_f and abs(k) < 0.5 and abs(k2) < 0.5),
             }
         rms = _residual_stats(residual)["ordinary_rms_px"]
-        prev_rms = None
+        previous_rms = counts.get("last_rms")
+        rms_increased = bool(rms is not None and previous_rms is not None and rms > previous_rms)
+        if accepted:
+            counts["last_rms"] = rms
         row = {
             "record": "iteration", "invocation_id": int(invocation_id),
             "iteration": int(iteration), "accepted": bool(accepted),
@@ -162,7 +166,9 @@ class BundleAdjustmentTrace:
             "robust_huber_cost_proposed": float(robust_cost),
             "ordinary_rms_proposed_px": rms,
             "residuals_proposed": _residual_stats(residual),
-            "accepted_cost_down_rms_up": bool(accepted and np.isfinite(rms) and
+            "previous_ordinary_rms_px": previous_rms,
+            "ordinary_rms_increased": rms_increased,
+            "accepted_cost_down_rms_up": bool(accepted and rms_increased and
                 np.isfinite(previous_robust_cost) and robust_cost < previous_robust_cost),
             "step_norms": {
                 "rotation_vector": _norm_stats(np.asarray(proposed_pose_step).reshape(-1, 6)[:, :3]),
