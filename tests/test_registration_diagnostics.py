@@ -158,3 +158,13 @@ def test_registration_summary_counts_persisted_records(tmp_path):
     assert summary["total_candidates_recorded"] == len(candidate_rows) == 1
     assert summary["pnp_attempts"] == sum(row["pnp_attempted"] for row in candidate_rows)
     assert summary["accepted_cameras"] == sum(row["registration_accepted"] for row in candidate_rows)
+
+
+def test_registration_summary_distinguishes_all_cameras_registered(tmp_path):
+    cams, views, tracks = _registration_fixture()
+    views[1].rvec = np.zeros(3)
+    views[1].tvec = np.zeros(3)
+    sfm = IncrementalSfM(min_inliers=24)
+    sfm._registration_trace = RegistrationTrace(tmp_path / "registration_attempts.jsonl")
+    assert sfm.register_next(cams, views, tracks) is None
+    assert sfm._registration_last_termination_reason == "all_cameras_registered"
