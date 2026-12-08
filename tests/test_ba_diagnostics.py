@@ -86,5 +86,6 @@ def test_enabling_ba_trace_does_not_change_optimizer_results(tmp_path):
     np.testing.assert_array_equal(plain[1], traced[1])
     np.testing.assert_array_equal(plain[2], traced[2])
     records = [json.loads(line) for line in (tmp_path / "bundle_adjustment.jsonl").read_text().splitlines()]
-    assert any(r["record"] == "iteration" for r in records)
+    assert any(r["record"] == "invocation" for r in records)
+    assert any(r["record"] == "initial" for r in records)
     assert any(r["record"] == "summary" for r in records)
