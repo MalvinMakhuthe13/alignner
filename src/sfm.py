@@ -1194,7 +1194,7 @@ class IncrementalSfM:
                 logger.warning("BA trace initial failed (invocation_id=%s)", ba_id, exc_info=True)
         lam = 1e-3
         iters = max(3, max_nfev // 2)
-        for _ in range(iters):
+        for iteration_index in range(iters):
             # ---- normal equations with the Schur complement on points
             wJc = Jc * w[:, None, None]
             wJp = Jp * w[:, None, None]
@@ -1244,7 +1244,7 @@ class IncrementalSfM:
             if self._ba_trace is not None:
                 try:
                     self._ba_trace.iteration(
-                        ba_id, iteration=_, accepted=accepted, lam_before=lam,
+                        ba_id, iteration=iteration_index, accepted=accepted, lam_before=lam,
                         lam_after=(max(lam / 3, 1e-9) if accepted else lam * 5),
                         residual=res_n, robust_cost=float(cost_n),
                         previous_robust_cost=float(cost), proposed_pose_step=dc[:6 * nv],
@@ -1256,7 +1256,7 @@ class IncrementalSfM:
                     )
                 except Exception:
                     logger.warning("BA trace iteration failed (invocation_id=%s, iteration=%s)",
-                                   ba_id, _, exc_info=True)
+                                   ba_id, iteration_index, exc_info=True)
             if cost_n < cost:
                 rel = (cost - cost_n) / max(cost, 1e-12)
                 poses, intr, X, cost = np_poses, np_intr, np_X, cost_n
