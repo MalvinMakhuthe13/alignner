@@ -34,6 +34,11 @@ def _norm_stats(value):
         return {"error": "unavailable"}
 
 
+def _huber_data_cost(residual, delta=2.0):
+    norms = np.linalg.norm(np.asarray(residual, dtype=np.float64).reshape(-1, 2), axis=1)
+    return float(np.where(norms <= delta, norms * norms, 2 * delta * norms - delta * delta).sum())
+
+
 def _residual_stats(residual, delta=2.0):
     r = np.asarray(residual, dtype=np.float64).reshape(-1, 2)
     norms = np.linalg.norm(r, axis=1)
@@ -137,7 +142,9 @@ class BundleAdjustmentTrace:
         }
         self._write(self._jsonable({
             "record": "initial", "invocation_id": int(invocation_id),
-            "residuals": _residual_stats(residual), "robust_huber_cost": float(robust_cost),
+            "residuals": _residual_stats(residual),
+            "huber_data_cost": _huber_data_cost(residual),
+            "objective_cost_including_priors": float(robust_cost),
             "intrinsics": {str(c): {"f": float(cams[c].f), "k": float(cams[c].k),
                                     "k2": float(cams[c].k2)} for c in cam_ids},
             "parameters_finite": {"intrinsics": _finite(intr), "residuals": _finite(residual),
@@ -168,8 +175,9 @@ class BundleAdjustmentTrace:
             "record": "iteration", "invocation_id": int(invocation_id),
             "iteration": int(iteration), "accepted": bool(accepted),
             "lambda_before": float(lam_before), "lambda_after": float(lam_after),
-            "robust_huber_cost_before": float(previous_robust_cost),
-            "robust_huber_cost_proposed": float(robust_cost),
+            "objective_cost_including_priors_before": float(previous_robust_cost),
+            "objective_cost_including_priors_proposed": float(robust_cost),
+            "huber_data_cost_proposed": _huber_data_cost(residual),
             "ordinary_rms_proposed_px": rms,
             "residuals_proposed": _residual_stats(residual),
             "previous_ordinary_rms_px": previous_rms,
@@ -183,6 +191,8 @@ class BundleAdjustmentTrace:
                 "points": _norm_stats(proposed_point_step),
             },
             "parameter_displacements": {
+                "pose_rotation": _norm_stats((np.asarray(proposed_poses) - np.asarray(current_poses))[:, :3]),
+                "pose_translation": _norm_stats((np.asarray(proposed_poses) - np.asarray(current_poses))[:, 3:]),
                 "poses": _norm_stats(np.asarray(proposed_poses) - np.asarray(current_poses)),
                 "intrinsics": _norm_stats(np.asarray(proposed_intrinsics) - np.asarray(current_intrinsics)),
                 "points": _norm_stats(np.asarray(proposed_points) - np.asarray(current_points)),
@@ -204,7 +214,8 @@ class BundleAdjustmentTrace:
             "record": "summary", "invocation_id": int(invocation_id),
             "accepted_steps": counts["accepted"], "rejected_steps": counts["rejected"],
             "initial_ordinary_rms_px": float(before), "final_ordinary_rms_px": float(after),
-            "final_robust_huber_cost": float(robust_cost),
+            "final_objective_cost_including_priors": float(robust_cost),
+            "final_huber_data_cost": _huber_data_cost(residual),
             "final_residuals": _residual_stats(residual),
             "final_intrinsics": {str(c): {"f": float(intr[i, 0]), "k": float(intr[i, 1]),
                                           "k2": float(intr[i, 2])} for i, c in enumerate(cam_ids)},
