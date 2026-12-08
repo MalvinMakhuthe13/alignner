@@ -1,3 +1,10 @@
+import json
+
+import numpy as np
+
+from src.ba_diagnostics import BundleAdjustmentTrace
+
+
 def test_nonfinite_residuals_are_reported_without_breaking_jsonl(tmp_path):
     trace = BundleAdjustmentTrace(tmp_path / "ba.jsonl")
     trace._counts[9] = {"accepted": 0, "rejected": 0, "last_rms": 0.0}
@@ -15,4 +22,3 @@ def test_nonfinite_residuals_are_reported_without_breaking_jsonl(tmp_path):
     assert row["finite"]["residuals"] is False
     assert row["residuals_proposed"]["nonfinite_observations"] == 2
     assert row["finite"]["robust_cost"] is False
-
