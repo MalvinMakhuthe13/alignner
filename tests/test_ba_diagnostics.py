@@ -89,3 +89,24 @@ def test_enabling_ba_trace_does_not_change_optimizer_results(tmp_path):
     assert any(r["record"] == "invocation" for r in records)
     assert any(r["record"] == "initial" for r in records)
     assert any(r["record"] == "summary" for r in records)
+
+    # This fixture has two registered views, eight shared 3D points, and a
+    # deliberately perturbed second pose/point set. bundle_adjust() always
+    # enters its LM loop for this non-empty, observable problem (at least
+    # three iterations unless the optimizer exits early after an accepted
+    # step), so requiring an iteration record here is meaningful.
+    iteration_records = [
+        row for row in records
+        if row["record"] == "iteration"
+    ]
+    summary = next(
+        row for row in reversed(records)
+        if row["record"] == "summary"
+    )
+    assert len(iteration_records) > 0
+    assert summary["accepted_steps"] == sum(
+        row["accepted"] for row in iteration_records
+    )
+    assert summary["rejected_steps"] == sum(
+        not row["accepted"] for row in iteration_records
+    )
