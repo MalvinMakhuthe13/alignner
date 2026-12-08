@@ -59,6 +59,7 @@ class BundleAdjustmentTrace:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._counts = {}
+        self._base_intrinsics = {}
 
     def _write(self, row):
         with self.path.open("a", encoding="utf-8") as f:
@@ -108,8 +109,10 @@ class BundleAdjustmentTrace:
         self._counts[int(invocation_id)] = {"accepted": 0, "rejected": 0, "last_rms": None}
         row = {
             "record": "invocation", "invocation_id": int(invocation_id), "stage": str(stage),
-            "registered_views": int(len(registered_views)), "free_cameras": int(len(free_views)),
-            "fixed_cameras": int(len({v.id for v in registered_views} - free_ids)),
+            "registered_views": int(len(registered_views)),
+            "free_views": int(len(free_views)),
+            "free_cameras": int(len({v.camera_id for v in free_views})),
+            "fixed_cameras": int(len({v.camera_id for v in registered_views} - {v.camera_id for v in free_views})),
             "optimized_points": int(len(points)), "observations": int(sum(lengths)) if len(lengths) else 0,
             "fixed_camera_observations": int(fixed_obs),
             "track_length": {
@@ -129,6 +132,9 @@ class BundleAdjustmentTrace:
 
     def initial(self, invocation_id, residual, robust_cost, intr, cams, cam_ids):
         self._counts.setdefault(int(invocation_id), {"accepted": 0, "rejected": 0, "last_rms": None})["last_rms"] = _residual_stats(residual)["ordinary_rms_px"]
+        self._base_intrinsics[int(invocation_id)] = {
+            str(c): float(cams[c].f) for c in cam_ids
+        }
         self._write(self._jsonable({
             "record": "initial", "invocation_id": int(invocation_id),
             "residuals": _residual_stats(residual), "robust_huber_cost": float(robust_cost),
@@ -148,7 +154,7 @@ class BundleAdjustmentTrace:
         intr_bounds = {}
         for i, cid in enumerate(camera_ids):
             f, k, k2 = proposed_intrinsics[i]
-            base_f = cameras[cid].f
+            base_f = self._base_intrinsics.get(int(invocation_id), {}).get(str(cid), cameras[cid].f)
             intr_bounds[str(cid)] = {
                 "f": float(f), "k": float(k), "k2": float(k2),
                 "within_existing_bounds": bool(0.3 * base_f < f < 3 * base_f and abs(k) < 0.5 and abs(k2) < 0.5),
@@ -203,7 +209,9 @@ class BundleAdjustmentTrace:
             "final_intrinsics": {str(c): {"f": float(intr[i, 0]), "k": float(intr[i, 1]),
                                           "k2": float(intr[i, 2])} for i, c in enumerate(cam_ids)},
             "final_intrinsics_within_existing_bounds": {
-                str(c): bool(0.3 * cams[c].f < intr[i, 0] < 3 * cams[c].f and
-                             abs(intr[i, 1]) < 0.5 and abs(intr[i, 2]) < 0.5)
+                str(c): bool(0.3 * self._base_intrinsics.get(int(invocation_id), {}).get(str(c), cams[c].f)
+                             < intr[i, 0] <
+                             3 * self._base_intrinsics.get(int(invocation_id), {}).get(str(c), cams[c].f)
+                             and abs(intr[i, 1]) < 0.5 and abs(intr[i, 2]) < 0.5)
                 for i, c in enumerate(cam_ids)},
         }))
