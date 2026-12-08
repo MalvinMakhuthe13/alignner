@@ -84,16 +84,21 @@ def test_pnp_failure_is_recorded_and_other_candidates_are_considered(tmp_path, m
 
 def test_threshold_stop_records_all_remaining_candidates(tmp_path):
     cams, views, tracks = _registration_fixture()
-    views.append(View(2, "third.jpg", 1, np.zeros((3, 2)),
-                      np.zeros((3, 128), np.float32), np.zeros((3, 3), np.uint8)))
-    # Only one usable 3D correspondence for view 2; it sorts after view 1.
-    tracks.append(Track(obs={2: 0}, xyz=np.array([0.0, 0.0, 5.0])))
+    for track in tracks:
+        track.obs.pop(1, None)
+    views.append(View(2, "second_candidate.jpg", 1, np.zeros((10, 2)),
+                      np.zeros((10, 128), np.float32), np.zeros((10, 3), np.uint8)))
+    views.append(View(3, "third_candidate.jpg", 1, np.zeros((1, 2)),
+                      np.zeros((1, 128), np.float32), np.zeros((1, 3), np.uint8)))
+    for index, track in enumerate(tracks[:10]):
+        track.obs[2] = index
+    tracks[0].obs[3] = 0
     sfm = IncrementalSfM(min_inliers=24)
     sfm._registration_trace = RegistrationTrace(tmp_path / "registration_attempts.jsonl")
     assert sfm.register_next(cams, views, tracks) is None
     rows = [json.loads(line) for line in (tmp_path / "registration_attempts.jsonl").read_text().splitlines()]
     candidates = [row for row in rows if row["record"] == "candidate"]
-    assert {row["image"] for row in candidates} == {"second.jpg", "third.jpg"}
+    assert {row["image"] for row in candidates} == {"second_candidate.jpg", "third_candidate.jpg"}
     assert any(row["reason"] == "below_min_correspondences" and not row["skipped_due_to_threshold"]
                for row in candidates)
     assert any(row["skipped_due_to_threshold"] for row in candidates)
@@ -118,7 +123,9 @@ def test_registration_diagnostic_write_failure_is_nonfatal(tmp_path, monkeypatch
     cams, views, tracks = _registration_fixture()
     sfm = IncrementalSfM(min_inliers=24)
     trace = RegistrationTrace(tmp_path / "registration_attempts.jsonl")
-    monkeypatch.setattr(trace, "_write", lambda row: (_ for _ in ()).throw(OSError("disk full")))
+    def fail_open(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(trace.path, "open", fail_open)
     sfm._registration_trace = trace
     cv2.setRNGSeed(12345)
     assert sfm.register_next(cams, views, tracks) == 1
