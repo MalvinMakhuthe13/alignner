@@ -1033,6 +1033,7 @@ class IncrementalSfM:
                     "candidate_evaluated": True,
                     "elapsed_seconds": float(__import__("time").perf_counter() - candidate_started),
                 })
+                record_zero_candidates(len(ordered_candidates))
                 trace.end_invocation(invocation_id, outcome="camera_registered",
                                      registered_view_id=int(vid), termination_reason="camera_registered")
             self._registration_last_termination_reason = "camera_registered"
