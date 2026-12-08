@@ -782,6 +782,7 @@ class IncrementalSfM:
                 self._note(f"initial pair {Path(vi.path).name} ↔ {Path(vj.path).name}: "
                            f"{n_pts} points, median angle {math.degrees(angle):.1f}°")
                 self._gauge = (vi.id, vj.id)
+                self._ba_stage = "initial_pair"
                 self.bundle_adjust(cams, views, tracks, refine_intrinsics=False)
                 return True
             # reject and try the next candidate
@@ -800,8 +801,10 @@ class IncrementalSfM:
             if vid is None:
                 break
             self.triangulate(cams, views, tracks)
+            self._ba_stage = "initialization_refinement"
             self.bundle_adjust(cams, views, tracks, refine_intrinsics=False, max_nfev=15)
         for _ in range(2):
+            self._ba_stage = "initialization_global_refinement"
             self.bundle_adjust(cams, views, tracks, max_nfev=40)
             self.triangulate(cams, views, tracks)
         errs = []
@@ -1409,11 +1412,13 @@ class IncrementalSfM:
             if self._diagnostics is not None:
                 self._diagnostics.stage_snapshot(f'after_registration_{vid}', tracks, views, cams)
             neigh = self._neighbours(views, tracks, vid, 8)
+            self._ba_stage = f"after_registration_{vid}"
             self.bundle_adjust(cams, views, tracks, view_ids=[vid] + neigh, refine_intrinsics=False, max_nfev=25,
                                max_points=6000)
             since_global += 1
             nreg = len([v for v in views if v.registered])
             if since_global >= max(5, nreg // 5):
+                self._ba_stage = f"periodic_global_after_registration_{vid}"
                 self.bundle_adjust(cams, views, tracks, max_nfev=40)
                 self.filter_points(cams, views, tracks)
                 self.triangulate(cams, views, tracks)
@@ -1427,7 +1432,8 @@ class IncrementalSfM:
             self._note(f"track completion: {added:,} more observations of existing points")
             if self._diagnostics is not None:
                 self._diagnostics.stage_snapshot("after_track_completion", tracks, views, cams)
-        for _ in range(2):
+        for final_round in range(2):
+            self._ba_stage = f"final_refinement_{final_round + 1}"
             self.bundle_adjust(cams, views, tracks, max_nfev=80, tol=1e-5)
             self.filter_points(cams, views, tracks)
             self.triangulate(cams, views, tracks)
