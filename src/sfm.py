@@ -902,7 +902,7 @@ class IncrementalSfM:
             )
         self._registration_last_termination_reason = None
 
-        def record_zero_candidates(start_order):
+        def record_zero_candidates(start_order, *, skipped_due_to_threshold=False):
             if trace is None:
                 return
             for offset, candidate_view in enumerate(zero_candidates):
@@ -921,7 +921,8 @@ class IncrementalSfM:
                     "lm_refinement_reached": False,
                     "registration_accepted": False,
                     "reason": "below_min_correspondences",
-                    "skipped_due_to_threshold": True,
+                    "skip_reason": "zero_correspondences",
+                    "skipped_due_to_threshold": bool(skipped_due_to_threshold),
                     "candidate_evaluated": False,
                     "elapsed_seconds": 0.0,
                 })
@@ -973,7 +974,7 @@ class IncrementalSfM:
                             "candidate_evaluated": False,
                             "elapsed_seconds": 0.0,
                         })
-                    record_zero_candidates(len(ordered_candidates))
+                    record_zero_candidates(len(ordered_candidates), skipped_due_to_threshold=True)
                 self._registration_last_termination_reason = "below_min_correspondence_threshold"
                 if trace is not None:
                     trace.end_invocation(invocation_id, outcome="threshold_stop",
