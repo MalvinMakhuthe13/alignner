@@ -84,6 +84,8 @@ def test_pnp_failure_is_recorded_and_other_candidates_are_considered(tmp_path, m
 
 def test_threshold_stop_records_all_remaining_candidates(tmp_path):
     cams, views, tracks = _registration_fixture()
+    views[1].rvec = np.zeros(3)
+    views[1].tvec = np.zeros(3)
     for track in tracks:
         track.obs.pop(1, None)
     views.append(View(2, "second_candidate.jpg", 1, np.zeros((10, 2)),
