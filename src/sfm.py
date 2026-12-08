@@ -1049,7 +1049,7 @@ class IncrementalSfM:
                     view_ids=view_ids, refine_intrinsics=refine_intrinsics,
                 )
             except Exception:
-                pass
+                logger.warning("BA trace begin failed (invocation_id=%s)", ba_id, exc_info=True)
         cam_ids = sorted({views[v].camera_id for t in pts for v in t.obs if views[v].registered}) if refine_intrinsics else []
 
         vidx = {v.id: k for k, v in enumerate(free_views)}
@@ -1191,7 +1191,7 @@ class IncrementalSfM:
             try:
                 self._ba_trace.initial(ba_id, res, cost, intr, cams, cam_ids)
             except Exception:
-                pass
+                logger.warning("BA trace initial failed (invocation_id=%s)", ba_id, exc_info=True)
         lam = 1e-3
         iters = max(3, max_nfev // 2)
         for _ in range(iters):
@@ -1255,7 +1255,8 @@ class IncrementalSfM:
                         cameras=cams, camera_ids=cam_ids,
                     )
                 except Exception:
-                    pass
+                    logger.warning("BA trace iteration failed (invocation_id=%s, iteration=%s)",
+                                   ba_id, _, exc_info=True)
             if cost_n < cost:
                 rel = (cost - cost_n) / max(cost, 1e-12)
                 poses, intr, X, cost = np_poses, np_intr, np_X, cost_n
@@ -1285,7 +1286,7 @@ class IncrementalSfM:
             try:
                 self._ba_trace.finish(ba_id, res, cost, intr, cams, cam_ids, before, after)
             except Exception:
-                pass
+                logger.warning("BA trace finish failed (invocation_id=%s)", ba_id, exc_info=True)
         logger.info(f"BA: {nv} views, {npt} points, {nc} cams, rms {before:.2f} → {after:.2f}px f={[round(cams[c].f) for c in cam_ids]} k={[round(cams[c].k,4) for c in cam_ids]}")
         if self._diagnostics is not None:
             self._diagnostics.bundle_adjust_event(npt, after)
