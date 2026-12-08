@@ -157,7 +157,6 @@ class BundleAdjustmentTrace:
                   proposed_poses, current_intrinsics, proposed_intrinsics,
                   current_points, proposed_points, cameras, camera_ids):
         counts = self._counts.setdefault(int(invocation_id), {"accepted": 0, "rejected": 0})
-        counts["accepted" if accepted else "rejected"] += 1
         intr_bounds = {}
         for i, cid in enumerate(camera_ids):
             f, k, k2 = proposed_intrinsics[i]
@@ -169,8 +168,6 @@ class BundleAdjustmentTrace:
         rms = _residual_stats(residual)["ordinary_rms_px"]
         previous_rms = counts.get("last_rms")
         rms_increased = bool(rms is not None and previous_rms is not None and rms > previous_rms)
-        if accepted:
-            counts["last_rms"] = rms
         row = {
             "record": "iteration", "invocation_id": int(invocation_id),
             "iteration": int(iteration), "accepted": bool(accepted),
@@ -207,6 +204,10 @@ class BundleAdjustmentTrace:
             "proposed_intrinsics_bounds": intr_bounds,
         }
         self._write(self._jsonable(row))
+        # Count only records successfully appended to the JSONL trace.
+        counts["accepted" if accepted else "rejected"] += 1
+        if accepted:
+            counts["last_rms"] = rms
 
     def finish(self, invocation_id, residual, robust_cost, intr, cams, cam_ids, before, after):
         counts = self._counts.get(int(invocation_id), {"accepted": 0, "rejected": 0})
