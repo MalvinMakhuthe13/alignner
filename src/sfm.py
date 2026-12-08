@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .track_diagnostics import TrackDiagnostics
+from .ba_diagnostics import BundleAdjustmentTrace
 
 import cv2
 import numpy as np
@@ -241,6 +242,9 @@ class IncrementalSfM:
         self.ba_tr_options = {}
         self.diagnostics_dir = diagnostics_dir
         self._diagnostics = None
+        self._ba_trace = None
+        self._ba_invocation_count = 0
+        self._ba_stage = "unspecified"
 
     # -- helpers ------------------------------------------------------------
     def _p(self, frac: float, msg: str):
@@ -1007,6 +1011,8 @@ class IncrementalSfM:
                       fix_first: Optional[List[int]] = None, fix_scale_view: Optional[int] = None,
                       refine_intrinsics: bool = True, max_nfev: int = 60,
                       max_points: Optional[int] = None, tol: float = 1e-3) -> float:
+        self._ba_invocation_count += 1
+        ba_id = self._ba_invocation_count
         reg = [v for v in views if v.registered]
         if view_ids is not None:
             free_views = [views[i] for i in view_ids if views[i].registered]
@@ -1029,6 +1035,18 @@ class IncrementalSfM:
             # the poses just as well; the rest are re-triangulated afterwards
             pts.sort(key=lambda t: -len(t.obs))
             pts = pts[:max_points]
+        if self._ba_trace is not None:
+            try:
+                self._ba_trace.begin(
+                    invocation_id=ba_id, stage=getattr(self, "_ba_stage", "unspecified"),
+                    registered_views=reg, free_views=free_views, fixed_view_ids=fixed,
+                    points=pts, views=views, cams=cams, max_points=max_points,
+                    point_cap_applied=bool(max_points and len([t for t in tracks if t.xyz is not None and
+                        (view_ids is None or any(v in free_set for v in t.obs))]) > max_points),
+                    view_ids=view_ids, refine_intrinsics=refine_intrinsics,
+                )
+            except Exception:
+                pass
         cam_ids = sorted({views[v].camera_id for t in pts for v in t.obs if views[v].registered}) if refine_intrinsics else []
 
         vidx = {v.id: k for k, v in enumerate(free_views)}
@@ -1166,6 +1184,11 @@ class IncrementalSfM:
         sr, sj, sc = scale_term(poses, intr)
         cost += sc or 0.0
         before = float(np.sqrt(np.mean(res ** 2)))
+        if self._ba_trace is not None:
+            try:
+                self._ba_trace.initial(ba_id, res, cost, intr, cams, cam_ids)
+            except Exception:
+                pass
         lam = 1e-3
         iters = max(3, max_nfev // 2)
         for _ in range(iters):
@@ -1214,6 +1237,22 @@ class IncrementalSfM:
             w_n, cost_n = robust(res_n)
             sr_n, _, sc_n = scale_term(np_poses, np_intr)
             cost_n += sc_n or 0.0
+            accepted = bool(cost_n < cost)
+            if self._ba_trace is not None:
+                try:
+                    self._ba_trace.iteration(
+                        ba_id, iteration=_, accepted=accepted, lam_before=lam,
+                        lam_after=(max(lam / 3, 1e-9) if accepted else lam * 5),
+                        residual=res_n, robust_cost=float(cost_n),
+                        previous_robust_cost=float(cost), proposed_pose_step=dc[:6 * nv],
+                        proposed_intrinsics_step=dc[6 * nv:], proposed_point_step=dp,
+                        current_poses=poses, proposed_poses=np_poses,
+                        current_intrinsics=intr, proposed_intrinsics=np_intr,
+                        current_points=X, proposed_points=np_X,
+                        cameras=cams, camera_ids=cam_ids,
+                    )
+                except Exception:
+                    pass
             if cost_n < cost:
                 rel = (cost - cost_n) / max(cost, 1e-12)
                 poses, intr, X, cost = np_poses, np_intr, np_X, cost_n
@@ -1239,6 +1278,11 @@ class IncrementalSfM:
         for pi, t in enumerate(pts):
             t.xyz = X[pi].copy()
         after = float(np.sqrt(np.mean(res ** 2)))
+        if self._ba_trace is not None:
+            try:
+                self._ba_trace.finish(ba_id, res, cost, intr, cams, cam_ids, before, after)
+            except Exception:
+                pass
         logger.info(f"BA: {nv} views, {npt} points, {nc} cams, rms {before:.2f} → {after:.2f}px f={[round(cams[c].f) for c in cam_ids]} k={[round(cams[c].k,4) for c in cam_ids]}")
         if self._diagnostics is not None:
             self._diagnostics.bundle_adjust_event(npt, after)
@@ -1333,8 +1377,13 @@ class IncrementalSfM:
         self._gauge = None
         if self.diagnostics_dir:
             self._diagnostics = TrackDiagnostics(self.diagnostics_dir, paths, self)
+            try:
+                self._ba_trace = BundleAdjustmentTrace(Path(self.diagnostics_dir) / "bundle_adjustment.jsonl")
+            except Exception:
+                self._ba_trace = None
         else:
             self._diagnostics = None
+            self._ba_trace = None
         cams, views = self.extract(paths)
         if len(views) < 2:
             raise ValueError("Need at least two readable images with features.")
