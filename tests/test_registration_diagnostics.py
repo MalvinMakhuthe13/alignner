@@ -119,7 +119,8 @@ def test_zero_correspondence_views_are_recorded(tmp_path):
     rows = [json.loads(line) for line in (tmp_path / "registration_attempts.jsonl").read_text().splitlines()]
     zero = next(row for row in rows if row.get("image") == "zero.jpg")
     assert zero["correspondence_count"] == 0
-    assert zero["skipped_due_to_threshold"] is True
+    assert zero["skipped_due_to_threshold"] is False
+    assert zero["skip_reason"] == "zero_correspondences"
 
 
 def test_registration_diagnostic_write_failure_is_nonfatal(tmp_path, monkeypatch, caplog):
