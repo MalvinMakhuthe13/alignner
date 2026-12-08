@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -127,11 +128,11 @@ def test_registration_diagnostic_write_failure_is_nonfatal(tmp_path, monkeypatch
     trace = RegistrationTrace(tmp_path / "registration_attempts.jsonl")
     def fail_open(*args, **kwargs):
         raise OSError("disk full")
-    monkeypatch.setattr(trace.path, "open", fail_open)
+    monkeypatch.setattr(Path, "open", fail_open)
     sfm._registration_trace = trace
     cv2.setRNGSeed(12345)
     assert sfm.register_next(cams, views, tracks) == 1
-    assert "registration" in caplog.text.lower() or not caplog.text
+    assert "Could not write registration diagnostics" in caplog.text
 
 
 def test_registration_summary_counts_persisted_records(tmp_path):
