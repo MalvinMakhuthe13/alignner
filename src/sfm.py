@@ -1040,7 +1040,10 @@ class IncrementalSfM:
             self._registration_last_termination_reason = "camera_registered"
             return vid
         record_zero_candidates(len(ordered_candidates))
-        reason = "no_candidates_with_correspondences" if not ordered_candidates else "all_pnp_candidates_failed"
+        if not unregistered:
+            reason = "all_cameras_registered"
+        else:
+            reason = "no_candidates_with_correspondences" if not ordered_candidates else "all_pnp_candidates_failed"
         self._registration_last_termination_reason = reason
         if trace is not None:
             trace.end_invocation(invocation_id, outcome="no_camera_registered", termination_reason=reason)
