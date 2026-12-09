@@ -39,6 +39,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .track_diagnostics import TrackDiagnostics
+from .ba_diagnostics import BundleAdjustmentTrace
+from .registration_diagnostics import RegistrationTrace
 
 import cv2
 import numpy as np
@@ -241,6 +243,13 @@ class IncrementalSfM:
         self.ba_tr_options = {}
         self.diagnostics_dir = diagnostics_dir
         self._diagnostics = None
+        self._ba_trace = None
+        self._ba_invocation_count = 0
+        self._ba_stage = "unspecified"
+        self._registration_trace = None
+        self._registration_invocation_count = 0
+        self._registration_run_count = 0
+        self._registration_last_termination_reason = None
 
     # -- helpers ------------------------------------------------------------
     def _p(self, frac: float, msg: str):
@@ -778,6 +787,7 @@ class IncrementalSfM:
                 self._note(f"initial pair {Path(vi.path).name} ↔ {Path(vj.path).name}: "
                            f"{n_pts} points, median angle {math.degrees(angle):.1f}°")
                 self._gauge = (vi.id, vj.id)
+                self._ba_stage = "initial_pair"
                 self.bundle_adjust(cams, views, tracks, refine_intrinsics=False)
                 return True
             # reject and try the next candidate
@@ -796,8 +806,10 @@ class IncrementalSfM:
             if vid is None:
                 break
             self.triangulate(cams, views, tracks)
+            self._ba_stage = "initialization_refinement"
             self.bundle_adjust(cams, views, tracks, refine_intrinsics=False, max_nfev=15)
         for _ in range(2):
+            self._ba_stage = "initialization_global_refinement"
             self.bundle_adjust(cams, views, tracks, max_nfev=40)
             self.triangulate(cams, views, tracks)
         errs = []
@@ -864,6 +876,10 @@ class IncrementalSfM:
     # -- 6 registration ------------------------------------------------------
     def register_next(self, cams, views, tracks) -> Optional[int]:
         # 2D–3D correspondences per unregistered image
+        self._registration_invocation_count += 1
+        invocation_id = self._registration_invocation_count
+        threshold = max(12, self.min_inliers // 2)
+        unregistered = [v for v in views if not v.registered]
         corr: Dict[int, List[Tuple[int, np.ndarray]]] = {}
         for t in tracks:
             if t.xyz is None:
@@ -871,21 +887,166 @@ class IncrementalSfM:
             for vid, kp in t.obs.items():
                 if not views[vid].registered:
                     corr.setdefault(vid, []).append((kp, t.xyz))
-        for vid, items in sorted(corr.items(), key=lambda kv: -len(kv[1])):
-            if len(items) < max(12, self.min_inliers // 2):
-                return None
+        ordered_candidates = sorted(corr.items(), key=lambda kv: -len(kv[1]))
+        candidate_ids = {vid for vid, _ in ordered_candidates}
+        zero_candidates = [v for v in unregistered if v.id not in candidate_ids]
+        trace = self._registration_trace
+        if trace is not None:
+            trace.begin_invocation(
+                invocation_id=invocation_id,
+                run_pass=self._registration_run_count,
+                unregistered_count=len(unregistered),
+                candidates_with_correspondences=len(ordered_candidates),
+                zero_correspondence_count=len(zero_candidates),
+                minimum_correspondences=threshold,
+            )
+        self._registration_last_termination_reason = None
+
+        def record_zero_candidates(start_order, *, skipped_due_to_threshold=False):
+            if trace is None:
+                return
+            for offset, candidate_view in enumerate(zero_candidates):
+                trace.record_candidate({
+                    "invocation_id": invocation_id,
+                    "run_pass": self._registration_run_count,
+                    "candidate_order": start_order + offset,
+                    "view_id": int(candidate_view.id),
+                    "image": Path(candidate_view.path).name,
+                    "correspondence_count": 0,
+                    "minimum_correspondences": int(threshold),
+                    "pnp_attempted": False,
+                    "solver_success": None,
+                    "inlier_count": 0,
+                    "inlier_ratio": None,
+                    "lm_refinement_reached": False,
+                    "registration_accepted": False,
+                    "reason": "below_min_correspondences",
+                    "skip_reason": "zero_correspondences",
+                    "skipped_due_to_threshold": bool(skipped_due_to_threshold),
+                    "candidate_evaluated": False,
+                    "elapsed_seconds": 0.0,
+                })
+
+        for candidate_index, (vid, items) in enumerate(ordered_candidates):
+            candidate_started = __import__("time").perf_counter()
             v, cam = views[vid], cams[views[vid].camera_id]
+            if len(items) < threshold:
+                if trace is not None:
+                    trace.record_candidate({
+                        "invocation_id": invocation_id,
+                        "run_pass": self._registration_run_count,
+                        "candidate_order": candidate_index,
+                        "view_id": int(vid),
+                        "image": Path(v.path).name,
+                        "correspondence_count": int(len(items)),
+                        "minimum_correspondences": int(threshold),
+                        "pnp_attempted": False,
+                        "solver_success": None,
+                        "inlier_count": 0,
+                        "inlier_ratio": None,
+                        "lm_refinement_reached": False,
+                        "registration_accepted": False,
+                        "reason": "below_min_correspondences",
+                        "skipped_due_to_threshold": False,
+                        "candidate_evaluated": True,
+                        "elapsed_seconds": 0.0,
+                    })
+                    for skipped_index, (skipped_vid, skipped_items) in enumerate(
+                        ordered_candidates[candidate_index + 1:], start=candidate_index + 1
+                    ):
+                        skipped_view = views[skipped_vid]
+                        trace.record_candidate({
+                            "invocation_id": invocation_id,
+                            "run_pass": self._registration_run_count,
+                            "candidate_order": skipped_index,
+                            "view_id": int(skipped_vid),
+                            "image": Path(skipped_view.path).name,
+                            "correspondence_count": int(len(skipped_items)),
+                            "minimum_correspondences": int(threshold),
+                            "pnp_attempted": False,
+                            "solver_success": None,
+                            "inlier_count": 0,
+                            "inlier_ratio": None,
+                            "lm_refinement_reached": False,
+                            "registration_accepted": False,
+                            "reason": "below_min_correspondences",
+                            "skipped_due_to_threshold": True,
+                            "candidate_evaluated": False,
+                            "elapsed_seconds": 0.0,
+                        })
+                    record_zero_candidates(len(ordered_candidates), skipped_due_to_threshold=True)
+                self._registration_last_termination_reason = "below_min_correspondence_threshold"
+                if trace is not None:
+                    trace.end_invocation(invocation_id, outcome="threshold_stop",
+                                         termination_reason=self._registration_last_termination_reason)
+                return None
+
             obj = np.array([x for _, x in items], dtype=np.float64)
             img = undistort_points(cam, v.keypoints[[k for k, _ in items]])
             ok, rvec, tvec, inl = cv2.solvePnPRansac(
                 obj, img, np.eye(3), None, iterationsCount=2000,
                 reprojectionError=self.max_reproj_px / cam.f, confidence=0.9999, flags=cv2.SOLVEPNP_SQPNP)
-            if not ok or inl is None or len(inl) < max(12, self.min_inliers // 2):
+            inlier_count = 0 if inl is None else int(len(inl))
+            inlier_ratio = float(inlier_count / len(items)) if items else None
+            if not ok or inl is None or len(inl) < threshold:
+                reason = "pnp_failed" if not ok else ("missing_inliers" if inl is None else "insufficient_inliers")
+                if trace is not None:
+                    trace.record_candidate({
+                        "invocation_id": invocation_id,
+                        "run_pass": self._registration_run_count,
+                        "candidate_order": candidate_index,
+                        "view_id": int(vid),
+                        "image": Path(v.path).name,
+                        "correspondence_count": int(len(items)),
+                        "minimum_correspondences": int(threshold),
+                        "pnp_attempted": True,
+                        "solver_success": bool(ok),
+                        "inlier_count": inlier_count,
+                        "inlier_ratio": inlier_ratio,
+                        "lm_refinement_reached": False,
+                        "registration_accepted": False,
+                        "reason": reason,
+                        "skipped_due_to_threshold": False,
+                        "candidate_evaluated": True,
+                        "elapsed_seconds": float(__import__("time").perf_counter() - candidate_started),
+                    })
                 continue
             inl = inl.ravel()
             rvec, tvec = cv2.solvePnPRefineLM(obj[inl], img[inl], np.eye(3), None, rvec, tvec)
             v.rvec, v.tvec = rvec.reshape(3), tvec.reshape(3)
+            if trace is not None:
+                trace.record_candidate({
+                    "invocation_id": invocation_id,
+                    "run_pass": self._registration_run_count,
+                    "candidate_order": candidate_index,
+                    "view_id": int(vid),
+                    "image": Path(v.path).name,
+                    "correspondence_count": int(len(items)),
+                    "minimum_correspondences": int(threshold),
+                    "pnp_attempted": True,
+                    "solver_success": bool(ok),
+                    "inlier_count": inlier_count,
+                    "inlier_ratio": inlier_ratio,
+                    "lm_refinement_reached": True,
+                    "registration_accepted": True,
+                    "reason": "accepted",
+                    "skipped_due_to_threshold": False,
+                    "candidate_evaluated": True,
+                    "elapsed_seconds": float(__import__("time").perf_counter() - candidate_started),
+                })
+                record_zero_candidates(len(ordered_candidates))
+                trace.end_invocation(invocation_id, outcome="camera_registered",
+                                     registered_view_id=int(vid), termination_reason="camera_registered")
+            self._registration_last_termination_reason = "camera_registered"
             return vid
+        record_zero_candidates(len(ordered_candidates))
+        if not unregistered:
+            reason = "all_cameras_registered"
+        else:
+            reason = "no_candidates_with_correspondences" if not ordered_candidates else "all_pnp_candidates_failed"
+        self._registration_last_termination_reason = reason
+        if trace is not None:
+            trace.end_invocation(invocation_id, outcome="no_camera_registered", termination_reason=reason)
         return None
 
     # -- 7 triangulation -----------------------------------------------------
@@ -1007,6 +1168,8 @@ class IncrementalSfM:
                       fix_first: Optional[List[int]] = None, fix_scale_view: Optional[int] = None,
                       refine_intrinsics: bool = True, max_nfev: int = 60,
                       max_points: Optional[int] = None, tol: float = 1e-3) -> float:
+        self._ba_invocation_count += 1
+        ba_id = self._ba_invocation_count
         reg = [v for v in views if v.registered]
         if view_ids is not None:
             free_views = [views[i] for i in view_ids if views[i].registered]
@@ -1029,6 +1192,18 @@ class IncrementalSfM:
             # the poses just as well; the rest are re-triangulated afterwards
             pts.sort(key=lambda t: -len(t.obs))
             pts = pts[:max_points]
+        if self._ba_trace is not None:
+            try:
+                self._ba_trace.begin(
+                    invocation_id=ba_id, stage=getattr(self, "_ba_stage", "unspecified"),
+                    registered_views=reg, free_views=free_views, fixed_view_ids=fixed,
+                    points=pts, views=views, cams=cams, max_points=max_points,
+                    point_cap_applied=bool(max_points and len([t for t in tracks if t.xyz is not None and
+                        (view_ids is None or any(v in free_set for v in t.obs))]) > max_points),
+                    view_ids=view_ids, refine_intrinsics=refine_intrinsics,
+                )
+            except Exception:
+                logger.warning("BA trace begin failed (invocation_id=%s)", ba_id, exc_info=True)
         cam_ids = sorted({views[v].camera_id for t in pts for v in t.obs if views[v].registered}) if refine_intrinsics else []
 
         vidx = {v.id: k for k, v in enumerate(free_views)}
@@ -1166,9 +1341,14 @@ class IncrementalSfM:
         sr, sj, sc = scale_term(poses, intr)
         cost += sc or 0.0
         before = float(np.sqrt(np.mean(res ** 2)))
+        if self._ba_trace is not None:
+            try:
+                self._ba_trace.initial(ba_id, res, cost, intr, cams, cam_ids)
+            except Exception:
+                logger.warning("BA trace initial failed (invocation_id=%s)", ba_id, exc_info=True)
         lam = 1e-3
         iters = max(3, max_nfev // 2)
-        for _ in range(iters):
+        for iteration_index in range(iters):
             # ---- normal equations with the Schur complement on points
             wJc = Jc * w[:, None, None]
             wJp = Jp * w[:, None, None]
@@ -1214,6 +1394,23 @@ class IncrementalSfM:
             w_n, cost_n = robust(res_n)
             sr_n, _, sc_n = scale_term(np_poses, np_intr)
             cost_n += sc_n or 0.0
+            accepted = bool(cost_n < cost)
+            if self._ba_trace is not None:
+                try:
+                    self._ba_trace.iteration(
+                        ba_id, iteration=iteration_index, accepted=accepted, lam_before=lam,
+                        lam_after=(max(lam / 3, 1e-9) if accepted else lam * 5),
+                        residual=res_n, robust_cost=float(cost_n),
+                        previous_robust_cost=float(cost), proposed_pose_step=dc[:6 * nv],
+                        proposed_intrinsics_step=dc[6 * nv:], proposed_point_step=dp,
+                        current_poses=poses, proposed_poses=np_poses,
+                        current_intrinsics=intr, proposed_intrinsics=np_intr,
+                        current_points=X, proposed_points=np_X,
+                        cameras=cams, camera_ids=cam_ids,
+                    )
+                except Exception:
+                    logger.warning("BA trace iteration failed (invocation_id=%s, iteration=%s)",
+                                   ba_id, iteration_index, exc_info=True)
             if cost_n < cost:
                 rel = (cost - cost_n) / max(cost, 1e-12)
                 poses, intr, X, cost = np_poses, np_intr, np_X, cost_n
@@ -1239,6 +1436,11 @@ class IncrementalSfM:
         for pi, t in enumerate(pts):
             t.xyz = X[pi].copy()
         after = float(np.sqrt(np.mean(res ** 2)))
+        if self._ba_trace is not None:
+            try:
+                self._ba_trace.finish(ba_id, res, cost, intr, cams, cam_ids, before, after)
+            except Exception:
+                logger.warning("BA trace finish failed (invocation_id=%s)", ba_id, exc_info=True)
         logger.info(f"BA: {nv} views, {npt} points, {nc} cams, rms {before:.2f} → {after:.2f}px f={[round(cams[c].f) for c in cam_ids]} k={[round(cams[c].k,4) for c in cam_ids]}")
         if self._diagnostics is not None:
             self._diagnostics.bundle_adjust_event(npt, after)
@@ -1331,10 +1533,29 @@ class IncrementalSfM:
     def _run(self, paths: List[str]) -> Reconstruction:
         self.log = []
         self._gauge = None
+        self._registration_run_count += 1
+        self._registration_last_termination_reason = None
         if self.diagnostics_dir:
-            self._diagnostics = TrackDiagnostics(self.diagnostics_dir, paths, self)
+            diagnostics_path = Path(self.diagnostics_dir)
+            if self._registration_run_count > 1:
+                diagnostics_path = diagnostics_path / f"run_{self._registration_run_count:02d}"
+            self._diagnostics = TrackDiagnostics(diagnostics_path, paths, self)
+            try:
+                self._ba_trace = BundleAdjustmentTrace(diagnostics_path / "bundle_adjustment.jsonl")
+            except Exception:
+                self._ba_trace = None
+            try:
+                self._registration_trace = RegistrationTrace(
+                    diagnostics_path / "registration_attempts.jsonl",
+                    run_pass=self._registration_run_count,
+                )
+            except Exception as exc:
+                logger.warning("Registration diagnostics unavailable: %s", exc)
+                self._registration_trace = None
         else:
             self._diagnostics = None
+            self._ba_trace = None
+            self._registration_trace = None
         cams, views = self.extract(paths)
         if len(views) < 2:
             raise ValueError("Need at least two readable images with features.")
@@ -1360,11 +1581,13 @@ class IncrementalSfM:
             if self._diagnostics is not None:
                 self._diagnostics.stage_snapshot(f'after_registration_{vid}', tracks, views, cams)
             neigh = self._neighbours(views, tracks, vid, 8)
+            self._ba_stage = f"after_registration_{vid}"
             self.bundle_adjust(cams, views, tracks, view_ids=[vid] + neigh, refine_intrinsics=False, max_nfev=25,
                                max_points=6000)
             since_global += 1
             nreg = len([v for v in views if v.registered])
             if since_global >= max(5, nreg // 5):
+                self._ba_stage = f"periodic_global_after_registration_{vid}"
                 self.bundle_adjust(cams, views, tracks, max_nfev=40)
                 self.filter_points(cams, views, tracks)
                 self.triangulate(cams, views, tracks)
@@ -1378,7 +1601,8 @@ class IncrementalSfM:
             self._note(f"track completion: {added:,} more observations of existing points")
             if self._diagnostics is not None:
                 self._diagnostics.stage_snapshot("after_track_completion", tracks, views, cams)
-        for _ in range(2):
+        for final_round in range(2):
+            self._ba_stage = f"final_refinement_{final_round + 1}"
             self.bundle_adjust(cams, views, tracks, max_nfev=80, tol=1e-5)
             self.filter_points(cams, views, tracks)
             self.triangulate(cams, views, tracks)
@@ -1395,6 +1619,11 @@ class IncrementalSfM:
                      f"{st['mean_reprojection_error_px'] or 0:.2f}px mean error")
         if self._diagnostics is not None:
             self._diagnostics.finalize(tracks, views, cams, pairs, self.log)
+        if self._registration_trace is not None:
+            self._registration_trace.finalize(
+                views=views,
+                termination_reason=self._registration_last_termination_reason or "registration_stopped",
+            )
         return rec
 
     @staticmethod
