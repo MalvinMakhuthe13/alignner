@@ -634,7 +634,7 @@ with t_splat:
                 with st.expander("Per-photo held-out diagnostics"):
                     per_rows = [{"Splat": name, "Photo": view["image"], "PSNR": round(view["psnr"], 2),
                                  "SSIM": round(view["ssim"], 3),
-                                 "PSNR where it draws": round(view["psnr_covered"], 2),
+                                 "PSNR where it draws": round(view.get("psnr_covered", 0), 2),
                                  "Coverage": f"{view['coverage']:.0%}"}
                                 for name, result in res["score"].items() for view in result.get("per_view", [])]
                     if per_rows:

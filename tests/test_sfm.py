@@ -282,3 +282,17 @@ def test_conflict_aware_diagnostics_do_not_change_track_decisions():
         row = json.loads(rejects[0])
         assert row["descriptor_evidence_available"] is False
         assert row["conflicting_view_ids"] == [0, 1, 2]
+
+
+def test_undistorted_export_has_no_black_border():
+    """Undistorting bends the frame; the export crops to the inner rectangle so trainers
+    never see black border pixels."""
+    import cv2
+    from src.sfm import Camera, _inner_rect
+    for k, k2 in ((0.09, -0.06), (-0.2, 0.05)):
+        cam = Camera(1, 1600, 1200, 800.0, 800.0, 600.0, k, k2)
+        x0, y0, x1, y1 = _inner_rect(cam)
+        K = cam.K()
+        m = cv2.undistort(np.full((1200, 1600), 255, np.uint8), K, np.array([k, k2, 0, 0.0]), None, K)
+        assert (m[y0:y1, x0:x1] > 250).all()
+        assert (x1 - x0) * (y1 - y0) > 0.8 * 1600 * 1200
