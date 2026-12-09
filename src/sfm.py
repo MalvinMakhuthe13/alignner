@@ -1525,14 +1525,14 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
         f.write(f"# Number of cameras: {len(used_cams)}\n")
         for c in used_cams:
             cam = rec.cameras[c]
-            f.write(f"{c} PINHOLE {cam.width} {cam.height} {cam.f!r} {cam.f!r} {cam.cx!r} {cam.cy!r}\n")
+            f.write(f"{c} PINHOLE {cam.width} {cam.height} {cam.f:.17g} {cam.f:.17g} {cam.cx:.17g} {cam.cy:.17g}\n")
     with open(sp / "images.txt", "w") as f:
         f.write("# Image list with two lines of data per image:\n#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME\n"
                 "#   POINTS2D[] as (X, Y, POINT3D_ID)\n")
         f.write(f"# Number of images: {len(image_rows)}\n")
         for iid, q, t, c, name, p2d, _ in image_rows:
-            f.write(f"{iid} {q[0]!r} {q[1]!r} {q[2]!r} {q[3]!r} {t[0]!r} {t[1]!r} {t[2]!r} {c} {name}\n")
-            f.write(" ".join(f"{x!r} {y!r} {p}" for x, y, p in p2d) + "\n")
+            f.write(f"{iid} {q[0]:.17g} {q[1]:.17g} {q[2]:.17g} {q[3]:.17g} {t[0]:.17g} {t[1]:.17g} {t[2]:.17g} {c} {name}\n")
+            f.write(" ".join(f"{x:.17g} {y:.17g} {p}" for x, y, p in p2d) + "\n")
     with open(sp / "points3D.txt", "w") as f:
         f.write("# 3D point list with one line of data per point:\n"
                 "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)\n")
@@ -1540,10 +1540,10 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
         for t in pts:
             tr = [(by_view[v], idx_in_image[by_view[v]][kp]) for v, kp in t.obs.items() if v in by_view and kp in idx_in_image[by_view[v]]]
             col = t.color if t.color is not None else np.array([128, 128, 128])
-            f.write(f"{pid[id(t)]} {t.xyz[0]!r} {t.xyz[1]!r} {t.xyz[2]!r} {int(col[0])} {int(col[1])} {int(col[2])} {t.error!r} "
+            f.write(f"{pid[id(t)]} {t.xyz[0]:.17g} {t.xyz[1]:.17g} {t.xyz[2]:.17g} {int(col[0])} {int(col[1])} {int(col[2])} {t.error:.17g} "
                     + " ".join(f"{a} {b}" for a, b in tr) + "\n")
         for k, (x, c) in enumerate(zip(ex_p, ex_c)):
-            f.write(f"{len(pts) + k + 1} {float(x[0])!r} {float(x[1])!r} {float(x[2])!r} {int(c[0])} {int(c[1])} {int(c[2])} 1.0\n")
+            f.write(f"{len(pts) + k + 1} {float(x[0]):.17g} {float(x[1]):.17g} {float(x[2]):.17g} {int(c[0])} {int(c[1])} {int(c[2])} 1.0\n")
 
     # ---------- binary (COLMAP's native format; most trainers prefer it)
     with open(sp / "cameras.bin", "wb") as f:
@@ -1587,6 +1587,55 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
 
 
 # ─────────────────────────────────────────────────────────────── reader (for tests / round trips)
+
+
+_MODEL_IDS = {"SIMPLE_PINHOLE": 0, "PINHOLE": 1, "SIMPLE_RADIAL": 2, "RADIAL": 3, "OPENCV": 4}
+
+
+def read_colmap_text(sparse_dir: str) -> dict:
+    """COLMAP text model (cameras.txt, images.txt, points3D.txt), as exported by
+    RealityScan, Metashape and others, in the same layout as read_colmap_bin."""
+    sp = Path(sparse_dir)
+    cams, imgs, pts = {}, {}, {}
+
+    def rows(name):
+        with open(sp / name, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip() and not line.lstrip().startswith("#"):
+                    yield line.rstrip("\n")
+    for line in rows("cameras.txt"):
+        p = line.split()
+        if p[1] not in _MODEL_IDS:
+            raise ValueError(f"Unsupported COLMAP camera model {p[1]}")
+        cams[int(p[0])] = (_MODEL_IDS[p[1]], int(p[2]), int(p[3]), tuple(float(x) for x in p[4:]))
+    lines = list(rows("images.txt"))
+    k = 0
+    while k < len(lines):
+        p = lines[k].split()
+        if len(p) < 10:
+            k += 1
+            continue
+        nxt = lines[k + 1].split() if k + 1 < len(lines) else []
+        if len(nxt) % 3 or (nxt and len(nxt) >= 10 and not _is_point_row(nxt)):
+            nxt = []; k += 1                       # image line without a points line
+        else:
+            k += 2
+        p2d = [(float(nxt[j]), float(nxt[j + 1]), int(nxt[j + 2])) for j in range(0, len(nxt), 3)]
+        imgs[int(p[0])] = (np.array([float(x) for x in p[1:5]]), np.array([float(x) for x in p[5:8]]),
+                           int(p[8]), " ".join(p[9:]), p2d)
+    if (sp / "points3D.txt").exists():
+        for line in rows("points3D.txt"):
+            p = line.split()
+            tr = [(int(p[j]), int(p[j + 1])) for j in range(8, len(p) - 1, 2)]
+            pts[int(p[0])] = (np.array([float(x) for x in p[1:4]]), tuple(int(x) for x in p[4:7]), float(p[7]), tr)
+    return {"cameras": cams, "images": imgs, "points": pts}
+
+
+def _is_point_row(p) -> bool:
+    try:
+        return all(float(p[j + 2]) == int(float(p[j + 2])) for j in range(0, len(p), 3))
+    except ValueError:
+        return False
 
 
 def read_colmap_bin(sparse_dir: str) -> dict:

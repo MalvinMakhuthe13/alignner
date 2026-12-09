@@ -69,7 +69,8 @@ def _rotmats(q: np.ndarray) -> np.ndarray:
 
 
 def render(sp: Dict[str, np.ndarray], K: np.ndarray, R: np.ndarray, t: np.ndarray, w: int, h: int,
-           *, rmax: int = 12, batch: int = 60_000, bg: float = 0.0, with_alpha: bool = False):
+           *, rmax: int = 256, batch: int = 60_000, bg: float = 0.0, with_alpha: bool = False,
+           budget: int = 6_000_000):
     """Render splats → float RGB image (h, w, 3) in [0, 1]."""
     Xc = sp["xyz"] @ R.T + t
     z = Xc[:, 2]
@@ -103,8 +104,16 @@ def render(sp: Dict[str, np.ndarray], K: np.ndarray, R: np.ndarray, t: np.ndarra
     al = sp["alpha"][idx]
     order = np.argsort(zs)                                       # front to back
     img = np.zeros((h * w, 3)); T = np.ones(h * w)
-    for s0 in range(0, len(order), batch):
-        sel = order[s0:s0 + batch]
+    # batches bounded by count and by total footprint, so a few huge splats (common in
+    # Brush / 3DGS files) are drawn whole instead of being cut into squares
+    area = np.cumsum(((2 * rad[order] + 1) ** 2).astype(np.int64))
+    starts = [0]
+    while starts[-1] < len(order):
+        a0 = area[starts[-1] - 1] if starts[-1] else 0
+        e = int(np.searchsorted(area, a0 + budget, side="right"))
+        starts.append(min(len(order), max(e, starts[-1] + 1), starts[-1] + batch))
+    for s0, s1 in zip(starts[:-1], starts[1:]):
+        sel = order[s0:s1]
         pix_l, a_l, c_l, z_l = [], [], [], []
         for r in np.unique(rad[sel]):
             g = sel[rad[sel] == r]

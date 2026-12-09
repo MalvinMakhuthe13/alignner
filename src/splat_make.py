@@ -77,8 +77,19 @@ def load_colmap(folder: str) -> Scene:
     if not sp.exists():
         sp = root / "sparse"
     if not (sp / "cameras.bin").exists():
-        raise ValueError(f"No COLMAP model (sparse/0/cameras.bin) in {folder}")
-    m = read_colmap_bin(str(sp)) if (sp / "points3D.bin").stat().st_size < 50_000_000 else None
+        if (sp / "cameras.txt").exists():                 # text export (RealityScan, Metashape, …)
+            from .sfm import read_colmap_text
+            m = read_colmap_text(str(sp))
+        else:
+            raise ValueError(f"No COLMAP model (sparse/0/cameras.bin or cameras.txt) in {folder}")
+    else:
+        m = None
+    if m is not None:
+        pass
+    elif (sp / "points3D.bin").stat().st_size < 50_000_000:
+        m = read_colmap_bin(str(sp))
+    else:
+        m = None
     if m is None:                                     # big dense export: read points fast, rest normally
         import struct
         m = {"cameras": {}, "images": {}}
