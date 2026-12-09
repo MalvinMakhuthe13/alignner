@@ -78,6 +78,9 @@ with st.sidebar:
         wide = st.radio("Wide-angle matching", ["Auto", "On", "Off"], horizontal=True,
                         help="For photos taken far apart (few photos round an object). Auto: on for 16 photos or "
                              "fewer, and as a retry when photos weren't placed. Slower matching.")
+        diag = st.toggle("Save matching diagnostics", False,
+                         help="Records how feature tracks were joined, rejected and kept (for investigating "
+                              "matching). Results are unchanged; files can be large.")
     st.header("Video")
     max_frames = st.slider("Frames to keep per video", 12, 300, 80,
                            help="Picked by how far the view moved, sharpest first — pauses and blurry frames are skipped. "
@@ -299,7 +302,9 @@ with t_align:
             sfm = IncrementalSfM(detector=p["detector"], max_features=p["max_features"], ratio=p["ratio"],
                                  min_inliers=p["min_inliers"], exhaustive_limit=exhaustive_limit,
                                  sequential_window=window, focal_px=focal or None, progress=prog,
-                                 affine={"Auto": "auto", "On": True, "Off": False}[wide])
+                                 affine={"Auto": "auto", "On": True, "Off": False}[wide],
+                                 diagnostics_dir=str(Path(ss["workdir"]) / "diagnostics") if diag else None)
+            shutil.rmtree(Path(ss["workdir"]) / "diagnostics", ignore_errors=True)   # no stale diagnostics
             try:
                 rec = sfm.run(paths)
                 out_dir = str(Path(ss["workdir"]) / "colmap")
@@ -325,6 +330,13 @@ with t_align:
                            "Add photos in between, or leave them out and align again.")
             with st.expander("Alignment log"):
                 st.code("\n".join(rec.log) or "—")
+            diag_dir = Path(ss["workdir"]) / "diagnostics"
+            if (diag_dir / "track_quality_summary.json").exists():
+                with st.expander("Matching diagnostics"):
+                    for f in ("track_quality_summary.json", "rejection_summary.json", "stage_summary.json"):
+                        if (diag_dir / f).exists():
+                            st.caption(f); st.json(json.loads((diag_dir / f).read_text()), expanded=False)
+                    st.caption(f"All files: {diag_dir}")
 
 with t_inspect:
     rec = ss.get("rec")

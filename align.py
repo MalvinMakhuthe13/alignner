@@ -38,6 +38,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dense", action="store_true", help="build a dense cloud (looks like the object) and start Brush from it")
     ap.add_argument("--brush", type=int, default=0, metavar="N",
                     help="start Brush from an even, cleaned, gap-filled cloud of about N points (uses --dense if given)")
+    ap.add_argument("--diagnostics", metavar="DIR", help="save matching/track diagnostics to DIR (results unchanged)")
     ap.add_argument("-q", "--quiet", action="store_true")
     a = ap.parse_args(argv)
 
@@ -54,7 +55,8 @@ def main(argv=None) -> int:
         return 2
     print(f"Aligning {len(paths)} photos from {folder} ...")
     sfm = IncrementalSfM(detector=a.detector, max_features=a.features, ratio=a.ratio, min_inliers=a.min_inliers,
-                         focal_px=a.focal, exhaustive_limit=a.exhaustive_limit, sequential_window=a.window)
+                         focal_px=a.focal, exhaustive_limit=a.exhaustive_limit, sequential_window=a.window,
+                         diagnostics_dir=a.diagnostics)
     try:
         rec = sfm.run(paths)
     except ValueError as e:

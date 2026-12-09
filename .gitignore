@@ -34,3 +34,14 @@ alignner_intelligent_selection_git_ready/
 *.bak
 .venv/
 .alignner_version
+
+# Investigation output and scratch copies (keep these out of the repo)
+results/
+diagnostics/
+*.jsonl
+*.tmp
+*.patch
+*.tar.gz
+*-backup-*/
+*.empty-before-recovery
+historical_test/
