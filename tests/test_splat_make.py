@@ -174,3 +174,20 @@ def test_snap_flattens_noisy_plane():
     Q = snap_to_surface(P, N, np.full(4000, 0.02))
     assert np.std(Q[:, 2]) < 0.5 * np.std(P[:, 2])
     assert np.allclose(Q[:, :2], P[:, :2])
+
+
+def test_text_colmap_export_loads_like_binary():
+    """RealityScan / Metashape export COLMAP as text: it must load the same as binary."""
+    import shutil, tempfile
+    from src.splat_make import load_colmap
+    with tempfile.TemporaryDirectory() as td:
+        paths, _, _ = make_scene(td + "/img", n=10)
+        rec = IncrementalSfM(max_features=2000, focal_px=1100.0, affine=False).run(paths)
+        export_colmap(rec, td + "/colmap")
+        a = load_colmap(td + "/colmap")
+        shutil.copytree(td + "/colmap", td + "/text")
+        for f in ("cameras.bin", "images.bin", "points3D.bin"):
+            (Path(td) / "text" / "sparse" / "0" / f).unlink()
+        b = load_colmap(td + "/text")
+        assert a.names == b.names and len(a.xyz) == len(b.xyz)
+        assert np.allclose(a.K, b.K) and np.allclose(a.R, b.R, atol=1e-9) and np.allclose(a.t, b.t, atol=1e-9)
