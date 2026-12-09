@@ -323,6 +323,7 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
         info["surroundings"] = binfo["added"]
+        info["floor_replaced"] = binfo.get("floor_splats_replaced", 0)
     if polish_steps:
         from .splat_polish import polish
         sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop, max_growth=max_growth,
@@ -415,7 +416,7 @@ def _floor_plane(scene: Scene, train: List[int]) -> Optional[Tuple[np.ndarray, f
 
 
 def add_background(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, width: int = 320, grid: int = 3,
-                   cover: float = 0.9,
+                   cover: float = 0.9, floor_carpet: bool = True, carpet_width: int = 480, carpet_grid: int = 2,
                    progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """Splats for everything the photos show but the surface splats don't
     cover: the floor (continued as a plane) and the surroundings (a distant
@@ -432,6 +433,21 @@ def add_background(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *,
     cams = np.array([scene.centre(i) for i in train])
     r_back = 2.5 * float(np.max(np.linalg.norm(cams - centre, axis=1)))
     floor = _floor_plane(scene, train)
+    replaced = 0
+    if floor is not None and floor_carpet:
+        # The dense step only finds points on the floor's texture (tile grout, cracks), so floor
+        # splats end up as stripes and smears. Drop them and lay an even carpet of splats over the
+        # whole visible floor instead, finer than the rest of the backdrop, coloured from the photos.
+        n_, d_ = floor
+        ext = float(np.ptp(np.percentile(scene.xyz, [5, 95], axis=0), axis=0).max())
+        on_floor = np.abs(sp["xyz"].astype(np.float64) @ n_ + d_) < 0.006 * ext
+        replaced = int(on_floor.sum())
+        if replaced:
+            sp = {k: v[~on_floor] for k, v in sp.items()}
+            fd, path = tempfile.mkstemp(suffix=".ply"); os.close(fd)
+            write_splat_ply(path, sp)
+            view = load_splats(path); os.unlink(path)
+        width, grid = carpet_width, carpet_grid
     pts, cols, nrm, size = [], [], [], []
     for k, i in enumerate(train):
         w0, h0 = scene.size[i]
@@ -470,7 +486,7 @@ def add_background(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *,
         foot = grid * hit / K[0, 0] / np.maximum(np.abs(np.einsum("ij,ij->i", rays, nn)), 0.25)
         pts.append(X); cols.append(img[ys, xs].astype(np.float64)); nrm.append(nn); size.append(foot)
         pr((k + 1) / len(train), f"Surroundings from photo {k + 1}/{len(train)}")
-    info = {"floor": floor is not None}
+    info = {"floor": floor is not None, "floor_splats_replaced": replaced}
     if not pts:
         return sp, {**info, "added": 0}
     X = np.concatenate(pts); C = np.concatenate(cols); N = np.concatenate(nrm); F = np.concatenate(size)
