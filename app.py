@@ -248,7 +248,8 @@ def _dome_figure(stt):
         n = len(band["sectors"])
         fig.add_trace(go.Barpolar(
             r=[r1 - r0] * n, base=[r0] * n, theta=[(k + 0.5) * 360 / n for k in range(n)], width=[360 / n - 2] * n,
-            marker_color=["#c8ff00" if c >= 2 else "#7a9a00" if c == 1 else "#2a2f37" for c in band["sectors"]],
+            marker_color=["#121418" if not a else "#c8ff00" if c >= 2 else "#7a9a00" if c == 1 else "#2a2f37"
+                          for c, a in zip(band["sectors"], band.get("active") or [True] * n)],
             hovertext=[f"{band['lo']:.0f}–{band['hi']:.0f}° up · {c} photo(s)" for c in band["sectors"]],
             hoverinfo="text", showlegend=False))
     if stt.get("last"):
@@ -269,6 +270,10 @@ with t_live:
     srv = ss.get("live_server")
     if srv is None:
         c1, c2 = st.columns([1, 2])
+        goal = c1.radio("What are you capturing?", ["All the way round (360°)", "Half round (180°)",
+                                                    "Front only (~90°, e.g. a TV on a wall)"],
+                        help="The score and guidance only judge the angles you mean to cover. Can be changed "
+                             "on the phone too.")
         has_inside = c1.toggle("Object has an inside to capture", False,
                                help="Bags, caps, cups, boxes, car interiors: adds an Inside pass to the score.")
         reach = c1.radio("Phone connects over", ["Same Wi-Fi", "Anywhere (mobile data)"], horizontal=True,
@@ -279,7 +284,8 @@ with t_live:
             from src.live import LiveCapture
             from src.capture_server import CaptureServer
             tmp = Path(tempfile.mkdtemp(prefix="alignner_live_"))
-            sess = LiveCapture(str(tmp / "input"), has_inside=has_inside)
+            sess = LiveCapture(str(tmp / "input"), has_inside=has_inside,
+                               span={"All": 360, "Hal": 180, "Fro": 90}[goal[:3]])
             anywhere = reach.startswith("Anywhere")
             host = "127.0.0.1" if anywhere else "0.0.0.0"     # anywhere: only the tunnel can reach it
             try:

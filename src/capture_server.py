@@ -229,6 +229,14 @@ def _make_handler(server: CaptureServer):
         def do_POST(self):
             if not self._ok_token():
                 return self._send(403, b"Not allowed", "text/plain")
+            if urlparse(self.path).path == "/settings":
+                q = parse_qs(urlparse(self.path).query)
+                try:
+                    span = float((q.get("span") or ["360"])[0])
+                except ValueError:
+                    span = 360.0
+                server.session.span = span if span in (90.0, 180.0, 360.0) else 360.0
+                return self._json(200, {"span": server.session.span})
             if urlparse(self.path).path == "/preview/start":
                 ok = server.session.start_preview()
                 return self._json(200 if ok else 409, {"started": ok, **server.session.preview_status(),
@@ -300,7 +308,8 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
   <div class="pill" style="padding:4px"><svg id="dome" viewBox="-110 -110 220 220"></svg></div>
  </div>
  <div class="bottom">
-  <div id="msg"></div>
+  <div id="msg"></div><div id="autoTxt" style="font-size:12px;color:#aab;min-height:16px;margin-bottom:6px"></div>
+  <div class="modes" id="goal"><button data-s="360" class="on">All round</button><button data-s="180">Half</button><button data-s="90">Front only</button></div>
   <div class="modes"><button data-m="outside" class="on">Outside</button><button data-m="detail">Close-up</button><button data-m="inside">Inside</button></div>
   <div class="ctl">
    <div class="tog"><button id="auto" class="sw on" aria-label="Auto shoot"></button>Auto shoot</div>
@@ -316,9 +325,13 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
 <script>
 const T=new URLSearchParams(location.search).get('t');let mode='outside',auto=true,shots=0,queue=[],sending=false;
 const $=id=>document.getElementById(id);
-document.querySelectorAll('.modes button').forEach(b=>b.onclick=()=>{mode=b.dataset.m;
- document.querySelectorAll('.modes button').forEach(x=>x.classList.toggle('on',x===b))});
+document.querySelectorAll('.modes button[data-m]').forEach(b=>b.onclick=()=>{mode=b.dataset.m;
+ document.querySelectorAll('.modes button[data-m]').forEach(x=>x.classList.toggle('on',x===b))});
+document.querySelectorAll('#goal button').forEach(b=>b.onclick=async()=>{
+ document.querySelectorAll('#goal button').forEach(x=>x.classList.toggle('on',x===b));
+ try{await fetch('/settings?t='+T+'&span='+b.dataset.s,{method:'POST'})}catch(e){}});
 $('auto').onclick=()=>{auto=!auto;$('auto').classList.toggle('on',auto)};
+const autoTxt=t=>{const e=document.getElementById('autoTxt');if(e&&e.textContent!==t)e.textContent=t};
 const msg=(t,c)=>{$('msg').textContent=t;$('msg').className=c||''};
 function counts(){$('count').innerHTML=`${shots}<small>photos · ${queue.length+(sending?1:0)} sending</small>`}
 async function pump(){if(sending||!queue.length)return;sending=true;const it=queue.shift();counts();
@@ -339,25 +352,35 @@ async function start(){
  catch(e){$('fallback').style.display='block'}}
 function gray(){sx.drawImage(v,0,0,160,120);const d=sx.getImageData(0,0,160,120).data;const g=new Uint8Array(160*120);
  for(let i=0,j=0;i<d.length;i+=4,j++)g[j]=(d[i]*77+d[i+1]*150+d[i+2]*29)>>8;return g}
-function diff(a,b){let n=0;for(let i=0;i<a.length;i+=2){if(Math.abs(a[i]-b[i])>28)n++}return n/(a.length/2)}
+function diff(a,b){let n=0;for(let i=0;i<a.length;i+=2){if(Math.abs(a[i]-b[i])>22)n++}return n/(a.length/2)}
 function sharp(g){let s=0,s2=0,n=0;for(let y=1;y<119;y+=2)for(let x=1;x<159;x+=2){const i=y*160+x;
  const l=4*g[i]-g[i-1]-g[i+1]-g[i-160]-g[i+160];s+=l;s2+=l*l;n++}const m=s/n;return s2/n-m*m}
 function snap(m){if(!v.videoWidth)return;full.width=v.videoWidth;full.height=v.videoHeight;
  full.getContext('2d').drawImage(v,0,0);full.toBlob(b=>b&&enqueue(b,m),'image/jpeg',0.93);
  $('flash').style.opacity=.55;setTimeout(()=>$('flash').style.opacity=0,90);if(navigator.vibrate)navigator.vibrate(25)}
 $('shutter').onclick=()=>{snap();lastShot=gray();lastT=performance.now()};
+// auto shoot: no need to hold still. A photo is taken when the view has changed enough
+// since the last one, at a moment that is sharp for this scene (among the sharpest of the
+// last half second); if you keep moving and nothing fired for 1.5 s, the best recent one.
+let sharpHist=[],recent=[];
+function median(a){const b=[...a].sort((x,y)=>x-y);return b.length?b[b.length>>1]:0}
 function loop(){const now=performance.now();
  if(v.videoWidth){const g=gray();
   const moving=prev?diff(g,prev):1;prev=g;
-  const steady=moving<0.04;steadyN=steady?steadyN+1:0;
-  $('steady').style.borderColor=steady?'#c8ff00':'#fff8';
+  const sh=sharp(g);sharpHist.push(sh);if(sharpHist.length>40)sharpHist.shift();
+  recent.push({t:now,sh});recent=recent.filter(r=>now-r.t<600);
+  const typical=median(sharpHist);const peak=Math.max(...recent.map(r=>r.sh));
+  const sharpEnough=sh>=0.85*peak&&sh>=0.55*typical;
+  $('steady').style.borderColor=sharpEnough?'#c8ff00':'#fff8';
   const novel=lastShot?diff(g,lastShot):1;
-  // auto: shoot once the view has changed enough since the last photo and the phone is
-  // steady for a moment (sharp), never faster than ~2 photos a second
-  if(auto&&queue.length<6&&steadyN>=2&&now-lastT>450&&novel>0.22&&sharp(g)>60){snap();lastShot=g;lastT=now}
-  if(auto&&novel>0.6&&!steady&&now-lastT>1500)msg('Slow down a little so photos overlap','bad');
+  if(auto&&queue.length<6&&now-lastT>350){
+   if(novel>0.16&&sharpEnough){snap();lastShot=g;lastT=now}
+   else if(novel>0.12&&now-lastT>1500&&sh>=0.4*typical){snap();lastShot=g;lastT=now};
+  }
+  autoTxt(!auto?'Auto off: tap the shutter':novel<=0.12?'Auto: move to a new angle':!sharpEnough?'Auto: waiting for a sharp moment':'');
+  if(auto&&novel>0.7&&now-lastT>1200)msg('Slow down a little so photos overlap','bad');
  }
- setTimeout(loop,120)}
+ setTimeout(loop,100)}
 // ---------- fallback inputs
 async function sendFiles(fs){for(const f of fs)enqueue(f)}
 $('cam').onchange=e=>{sendFiles(e.target.files);e.target.value=''};$('gal').onchange=e=>{sendFiles(e.target.files);e.target.value=''};
@@ -367,7 +390,7 @@ function arc(r0,r1,a0,a1){const p=(r,a)=>[r*Math.sin(a*Math.PI/180),-r*Math.cos(
  return `M${x0},${y0}A${r1},${r1} 0 ${l} 1 ${x1},${y1}L${x2},${y2}A${r0},${r0} 0 ${l} 0 ${x3},${y3}Z`}
 function drawDome(s){const g=[];const radii=[[70,100],[38,68],[0,36]];
  s.dome.forEach((b,i)=>{const n=b.sectors.length;b.sectors.forEach((c,k)=>{
-  const col=c>=2?'#c8ff00':c==1?'#7a9a00':'#2a2f37';g.push(`<path d="${arc(radii[i][0],radii[i][1],k*360/n+1,(k+1)*360/n-1)}" fill="${col}"/>`)})});
+  const on=!b.active||b.active[k];const col=!on?'#121418':c>=2?'#c8ff00':c==1?'#7a9a00':'#2a2f37';g.push(`<path d="${arc(radii[i][0],radii[i][1],k*360/n+1,(k+1)*360/n-1)}" fill="${col}"/>`)})});
  if(s.last){const el=Math.max(-10,Math.min(90,s.last.el));const r=el<25?85:el<55?53:18;const a=s.last.az*Math.PI/180;
   g.push(`<circle cx="${r*Math.sin(a)}" cy="${-r*Math.cos(a)}" r="10" fill="#fff" stroke="#111" stroke-width="3"/>`)}
  $('dome').innerHTML=g.join('')}
