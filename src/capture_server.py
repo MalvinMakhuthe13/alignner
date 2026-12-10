@@ -208,6 +208,20 @@ def _make_handler(server: CaptureServer):
                 return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             if path == "/status":
                 return self._json(200, server.session.status())
+            if path == "/preview/status":
+                return self._json(200, server.session.preview_status())
+            if path.startswith("/preview/f/"):
+                fr = server.session.preview.get("frames") or []
+                try:
+                    k = int(path.rsplit("/", 1)[1])
+                    return self._send(200, fr[k], "image/jpeg")
+                except (ValueError, IndexError):
+                    return self._send(404, b"Not found", "text/plain")
+            if path == "/preview":
+                n = len(server.session.preview.get("frames") or [])
+                from .quick_preview import viewer_html
+                html = viewer_html([f"/preview/f/{k}?t={server.token}" for k in range(n)])
+                return self._send(200, html.encode(), "text/html; charset=utf-8")
             if path == "/ping":
                 return self._json(200, {"ok": True, "photos": len(server.session.shots)})
             self._send(404, b"Not found", "text/plain")
@@ -215,6 +229,11 @@ def _make_handler(server: CaptureServer):
         def do_POST(self):
             if not self._ok_token():
                 return self._send(403, b"Not allowed", "text/plain")
+            if urlparse(self.path).path == "/preview/start":
+                ok = server.session.start_preview()
+                return self._json(200 if ok else 409, {"started": ok, **server.session.preview_status(),
+                                                        **({} if ok or server.session.rec is not None
+                                                           else {"msg": "Take more photos first"})})
             if urlparse(self.path).path != "/upload":
                 return self._send(404, b"Not found", "text/plain")
             n = int(self.headers.get("Content-Length") or 0)

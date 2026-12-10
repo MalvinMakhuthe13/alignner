@@ -130,6 +130,7 @@ class LiveCapture:
         self._sfm = CachedSfM(max_features=max_features, feature_max_side=feature_max_side,
                               affine=False, guided=False, complete=False)
         self._status: dict = {}
+        self.preview: dict = {"state": "none"}
         self._worker: Optional[threading.Thread] = None
 
     # -- photos in
@@ -233,6 +234,36 @@ class LiveCapture:
                 self._solved_count = len(paths)
                 self.solves += 1
                 self.last_solve_s = time.time() - t
+
+    # -- quick client preview
+    def start_preview(self) -> bool:
+        """Start the quick turntable preview in the background (needs a solved capture)."""
+        with self._lock:
+            if self.rec is None or self.preview.get("state") == "running":
+                return False
+            self.preview = {"state": "running", "progress": 0.0, "msg": "Starting…", "started": time.time()}
+            rec = self.rec
+
+        def work():
+            from .quick_preview import make_quick_preview
+
+            def prog(f, m):
+                self.preview.update(progress=round(float(f), 3), msg=m)
+            try:
+                out = self.folder.parent / "quick_preview"
+                info = make_quick_preview(rec, str(out), progress=prog)
+                frames = [(out / f"frame_{k:02d}.jpg").read_bytes() for k in range(info["frames"])]
+                self.preview.update(state="done", progress=1.0, msg="Preview ready", info=info, frames=frames,
+                                    seconds=round(time.time() - self.preview["started"]))
+            except Exception as e:
+                self.preview.update(state="error", msg=f"Preview failed: {e}")
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def preview_status(self) -> dict:
+        p = self.preview
+        return {k: p.get(k) for k in ("state", "progress", "msg", "seconds")} | \
+            {"frames": len(p.get("frames") or [])}
 
     # -- what the phone and the desktop show
     def status(self, points: int = 0) -> dict:

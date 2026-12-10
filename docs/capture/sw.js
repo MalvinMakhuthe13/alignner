@@ -1,7 +1,7 @@
 // Alignner Capture: keep the app itself on the phone so it opens with no signal.
 // Photos are not cached here (they live in IndexedDB until sent); requests to the
 // computer always go to the network.
-const CACHE = 'alignner-capture-v1';
+const CACHE = 'alignner-capture-v2';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));

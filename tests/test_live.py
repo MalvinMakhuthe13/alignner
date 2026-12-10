@@ -163,3 +163,50 @@ def test_phone_app_keeps_photos_offline_and_sends_them_once():
         finally:
             srv.stop(); web.shutdown()
             cs.APP_ORIGIN, cs.APP_URL = old
+
+
+def test_quick_preview_from_a_live_session():
+    """Phone → /preview/start → turntable frames and the spin viewer, from the session's
+    current alignment, plus a standalone HTML to send the client."""
+    import ssl
+    with tempfile.TemporaryDirectory() as td:
+        paths, _, _ = make_scene(td + "/img", n=12)
+        lc = LiveCapture(td + "/live")
+        for p in paths:
+            lc.add(Path(p).read_bytes())
+        srv = CaptureServer(lc, host="127.0.0.1").start()
+        ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+        base = f"https://127.0.0.1:{srv.port}"
+
+        def req(path, data=None):
+            try:
+                r = urllib.request.urlopen(urllib.request.Request(base + path, data=data,
+                                                                  method="POST" if data is not None else "GET"),
+                                           context=ctx)
+                return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+        try:
+            end = time.time() + 240
+            while time.time() < end and (lc.rec is None or lc.solving):
+                time.sleep(1)
+            assert lc.rec is not None
+            code, body = req(f"/preview/start?t={srv.token}", b"")
+            assert code == 200 and json.loads(body)["started"]
+            end = time.time() + 600
+            while time.time() < end:
+                st = json.loads(req(f"/preview/status?t={srv.token}")[1])
+                if st["state"] in ("done", "error"):
+                    break
+                time.sleep(2)
+            assert st["state"] == "done", st
+            assert st["frames"] == 48
+            code, jpg = req(f"/preview/f/0?t={srv.token}")
+            assert code == 200 and cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR) is not None
+            assert req(f"/preview/f/0?t=wrong")[0] == 403
+            code, html = req(f"/preview?t={srv.token}")
+            assert code == 200 and b"/preview/f/47" in html
+            info = lc.preview["info"]
+            assert Path(info["html"]).stat().st_size > 10_000 and Path(info["ply"]).exists()
+        finally:
+            srv.stop()

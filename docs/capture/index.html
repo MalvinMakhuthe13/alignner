@@ -38,6 +38,11 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
 #sheet{display:none;position:absolute;inset:0;background:var(--bg);padding:calc(20px + env(safe-area-inset-top)) 18px 20px;overflow:auto}
 #sheet h2{margin:.2em 0 .4em}#sheet p{color:#cfd3d8}#sheet button,#sheet label{display:block;width:100%;margin:10px 0;padding:14px;border-radius:12px;border:1px solid #2b313a;background:#1b2027;color:#e8eaed;font-weight:600;font-size:15px;text-align:center}
 #sheet .primary{background:var(--a);color:#111;border-color:var(--a)}
+#pv{display:none;position:absolute;inset:0;background:#0f0f10;touch-action:none}
+#pv img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;user-select:none;-webkit-user-drag:none}
+#pvBar{position:absolute;left:14px;right:14px;top:calc(14px + env(safe-area-inset-top));display:flex;justify-content:space-between;align-items:center}
+#pvBar b{color:var(--a)}#pvBar button{background:#1b2027;border:1px solid #2b313a;color:#e8eaed;border-radius:10px;padding:8px 12px}
+#pvHint{position:absolute;left:0;right:0;bottom:calc(18px + env(safe-area-inset-bottom));text-align:center;color:#999}
 #start{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:var(--bg);padding:24px;text-align:center}
 #start button{padding:16px 26px;border-radius:14px;border:0;background:var(--a);color:#111;font-weight:800;font-size:17px}
 </style></head><body>
@@ -62,12 +67,16 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
   <h2>Session</h2>
   <p id="sInfo"></p>
   <button class="primary" id="sClose">Back to camera</button>
+  <button class="primary" id="sPreview">✨ Quick 3D preview for the client</button>
+  <p id="pvMsg" style="font-size:13px;color:var(--mut);margin:0"></p>
   <button id="sRetry">Send waiting photos now</button>
   <button id="sShare">Save / share waiting photos</button>
   <label>Add photos from the gallery<input id="gal" type="file" accept="image/*" multiple hidden></label>
   <button id="sClear">Delete sent photos from this phone</button>
   <p style="font-size:13px;color:var(--mut)">To connect to a computer: in Alignner on the computer open <b>⓪ Live capture → Start</b> and scan its QR code with the phone camera. Photos taken while offline are kept on this phone and sent when the connection is back.</p>
  </div>
+ <div id="pv"><img id="pvImg" alt="3D preview"><div id="pvBar"><b>Quick 3D preview</b><button id="pvClose">Close</button></div>
+  <div id="pvHint">Drag to spin · the final model is made in the studio</div></div>
  <div id="start"><h2 style="margin:0">Alignner Capture</h2>
   <p style="color:#cfd3d8;max-width:340px">Move slowly round the object; photos take themselves. Works without signal: photos wait on this phone and go to the computer when it can reach it.</p>
   <button id="go">Start camera</button>
@@ -180,6 +189,27 @@ $('sShare').onclick=async()=>{const a=(await all()).filter(p=>!p.sent&&p.blob);
  if(navigator.canShare&&navigator.canShare({files})){try{await navigator.share({files,title:'Alignner photos'})}catch(e){}}
  else for(const f of files){const u=URL.createObjectURL(f);const l=document.createElement('a');l.href=u;l.download=f.name;l.click();await new Promise(r=>setTimeout(r,300))}};
 $('gal').onchange=async e=>{for(const f of e.target.files)await store(f);e.target.value=''};
+// ───────────── quick client preview (made on the computer, a few minutes)
+let pvTimer=null,pvFrames=[],pvK=0,pvSpin=true;
+async function pvPoll(){try{const r=await fetch(`${SERVER}/preview/status?t=${TOKEN}`);const j=await r.json();
+ $('pvMsg').textContent=j.state==='running'?`Making preview… ${Math.round(100*j.progress)}% · ${j.msg}`:
+  j.state==='done'?`Ready (${j.seconds}s)`:j.state==='error'?j.msg:'';
+ if(j.state==='done'){clearInterval(pvTimer);pvTimer=null;pvOpen(j.frames)}
+ if(j.state==='error'){clearInterval(pvTimer);pvTimer=null}}catch(e){$('pvMsg').textContent='Computer not reachable'}}
+$('sPreview').onclick=async()=>{if(!SERVER||!sessionOk)return $('pvMsg').textContent='Connect to a computer session first (scan its QR code).';
+ try{const r=await fetch(`${SERVER}/preview/start?t=${TOKEN}`,{method:'POST'});const j=await r.json();
+  if(j.state==='done'&&!j.started)return pvOpen(j.frames);
+  if(!j.started&&j.state!=='running')return $('pvMsg').textContent=j.msg||'Take more photos first';
+  $('pvMsg').textContent='Making preview…';if(!pvTimer)pvTimer=setInterval(pvPoll,2000)}catch(e){$('pvMsg').textContent='Computer not reachable'}};
+function pvOpen(n){pvFrames=[...Array(n).keys()].map(k=>{const m=new Image();m.src=`${SERVER}/preview/f/${k}?t=${TOKEN}`;return m});
+ pvK=0;pvSpin=true;$('pv').style.display='block';$('sheet').style.display='none';pvShow()}
+function pvShow(){if(pvFrames.length)$('pvImg').src=pvFrames[((pvK%pvFrames.length)+pvFrames.length)%pvFrames.length].src}
+setInterval(()=>{if(pvSpin&&$('pv').style.display==='block'){pvK++;pvShow()}},90);
+let pvDrag=false,pvX=0,pvK0=0;const pv=$('pv');
+pv.onpointerdown=e=>{if(e.target.tagName==='BUTTON')return;pvDrag=true;pvSpin=false;pvX=e.clientX;pvK0=pvK};
+pv.onpointermove=e=>{if(!pvDrag)return;pvK=pvK0+Math.round((pvX-e.clientX)/(pv.clientWidth/Math.max(1,pvFrames.length)/1.5));pvShow()};
+pv.onpointerup=()=>{pvDrag=false};
+$('pvClose').onclick=()=>{$('pv').style.display='none'};
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
 open().then(()=>{counts();poll();setInterval(poll,2000);linkText()});
 </script></body></html>

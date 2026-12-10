@@ -363,6 +363,36 @@ with t_live:
             frag(run_every=3)(live_panel)()
         else:
             live_panel(); st.button("Refresh")
+        st.markdown("#### ✨ Quick client preview")
+        st.caption("A fast spin-around preview made from the photos so far (a few minutes on the CPU) to show "
+                   "the client on the spot. The phone app has the same button. The full-quality model is made "
+                   "afterwards with ② Align → Export → Brush or ⑥ Make splats.")
+        if st.button("Make quick preview", disabled=sess.rec is None, key="pv_go"):
+            sess.start_preview()
+
+        def preview_panel():
+            ps = sess.preview_status()
+            if ps["state"] == "running":
+                st.progress(min(1.0, ps["progress"] or 0.0), ps["msg"] or "Working…")
+            elif ps["state"] == "error":
+                st.error(ps["msg"])
+            elif ps["state"] == "done":
+                frames = sess.preview.get("frames") or []
+                k = st.slider("Spin", 0, max(0, len(frames) - 1), 0, key="pv_k")
+                st.image(frames[k], caption=f"Quick preview · made in {ps['seconds']} s", **FULL)
+                info = sess.preview.get("info") or {}
+                d1, d2 = st.columns(2)
+                if info.get("html") and Path(info["html"]).exists():
+                    d1.download_button("⬇️ Viewer to send the client (.html)", Path(info["html"]).read_bytes(),
+                                       "quick_preview.html", "text/html", key="pv_html")
+                if info.get("ply") and Path(info["ply"]).exists():
+                    d2.download_button("⬇️ Quick splats (.ply)", Path(info["ply"]).read_bytes(),
+                                       "quick_preview_splats.ply", key="pv_ply")
+        if frag is not None:
+            frag(run_every=2)(preview_panel)()
+        else:
+            preview_panel()
+
         b1, b2 = st.columns(2)
         if b1.button("✅ Use these photos → ② Align", type="primary", disabled=len(sess.shots) < 3):
             paths = [s_.path for s_ in sess.shots]
