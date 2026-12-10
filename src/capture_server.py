@@ -109,10 +109,27 @@ class CaptureServer:
                                                        do_handshake_on_connect=False)
                 self.https = True
         self._thread: Optional[threading.Thread] = None
+        self.tunnel = None
+
+    @property
+    def local_url(self) -> str:
+        return f"{'https' if self.https else 'http'}://{lan_ip()}:{self.port}/?t={self.token}"
 
     @property
     def url(self) -> str:
-        return f"{'https' if self.https else 'http'}://{lan_ip()}:{self.port}/?t={self.token}"
+        if self.tunnel is not None and self.tunnel.public_url:
+            return f"{self.tunnel.public_url}/?t={self.token}"
+        return self.local_url
+
+    def open_to_internet(self, progress=None) -> str:
+        """Make the page reachable from anywhere (mobile data) through a Cloudflare
+        quick tunnel; installs cloudflared the first time."""
+        from .tunnel import Tunnel, find_cloudflared, install_cloudflared
+        exe = find_cloudflared() or install_cloudflared(progress)
+        scheme = "https" if self.https else "http"
+        self.tunnel = Tunnel(f"{scheme}://127.0.0.1:{self.port}", exe)
+        self.tunnel.start()
+        return self.url
 
     def start(self):
         self.session.start()
@@ -121,6 +138,8 @@ class CaptureServer:
         return self
 
     def stop(self):
+        if self.tunnel is not None:
+            self.tunnel.stop()
         self.session.stop()
         self.httpd.shutdown()
         self.httpd.server_close()
