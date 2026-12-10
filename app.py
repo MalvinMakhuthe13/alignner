@@ -666,7 +666,13 @@ with t_scene:
             side, step, vox_n = {"Preview": (700, 2, 500), "Normal": (1000, 1, 1000), "High": (1600, 1, 1400)}[dq]
             bar = st.progress(0.0)
             try:
-                ss["dense"] = densify(rec, max_side=side, step=step, voxels_across=vox_n, refine=precise, progress=lambda f, m: bar.progress(min(1.0, f), m))
+                vox = None
+                if sum(1 for v in rec.views if IncrementalSfM._shot_of(v.path)) >= 0.5 * len(rec.views):
+                    # edited video shot in several places: space points by the subject's size,
+                    # not the whole multi-location scene
+                    from src.quick_preview import _orbit_frame
+                    vox = 0.55 * _orbit_frame(rec)[3] * 2 / (0.7 * vox_n)
+                ss["dense"] = densify(rec, max_side=side, step=step, voxels_across=vox_n, voxel=vox, refine=precise, progress=lambda f, m: bar.progress(min(1.0, f), m))
                 ss["dense_log_len"] = len(log)
                 log.append(f"Dense cloud: {len(ss['dense']):,} points from {ss['dense'].pairs_used} photo pairs")
             except ValueError as e:
