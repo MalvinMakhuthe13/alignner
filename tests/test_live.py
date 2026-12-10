@@ -48,12 +48,15 @@ def test_capture_server_needs_token_and_takes_only_images():
     with tempfile.TemporaryDirectory() as td:
         paths, _, _ = make_scene(td + "/img", n=2)
         srv = CaptureServer(LiveCapture(td + "/live"), host="127.0.0.1").start()
-        base = f"http://127.0.0.1:{srv.port}"
+        assert srv.https and srv.url.startswith("https://")
+        base = f"https://127.0.0.1:{srv.port}"
+        import ssl
+        ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
 
         def req(path, data=None):
             try:
                 r = urllib.request.urlopen(urllib.request.Request(base + path, data=data,
-                                                                  method="POST" if data else "GET"))
+                                                                  method="POST" if data else "GET"), context=ctx)
                 return r.status, r.read()
             except urllib.error.HTTPError as e:
                 return e.code, e.read()
@@ -68,5 +71,38 @@ def test_capture_server_needs_token_and_takes_only_images():
             assert st["photos"] == 1 and st["shots"][0]["mode"] == "detail"
             names = [p.name for p in Path(td, "live").iterdir()]
             assert names == ["live_0000_detail.jpg"]
+        finally:
+            srv.stop()
+
+
+def test_phone_page_shoots_by_itself_with_live_camera():
+    """In a real browser with a camera: the page opens the camera over HTTPS and sends
+    full-resolution photos without any confirm step (auto shoot and shutter tap)."""
+    import pytest
+    pw = pytest.importorskip("playwright.sync_api")
+    with tempfile.TemporaryDirectory() as td:
+        srv = CaptureServer(LiveCapture(td + "/live"), host="127.0.0.1").start()
+        try:
+            with pw.sync_playwright() as p:
+                try:
+                    b = p.chromium.launch(args=["--use-fake-device-for-media-stream",
+                                                "--use-fake-ui-for-media-stream"])
+                except Exception:
+                    pytest.skip("no browser installed")
+                ctx = b.new_context(ignore_https_errors=True, permissions=["camera"])
+                pg = ctx.new_page()
+                pg.goto(f"https://127.0.0.1:{srv.port}/?t={srv.token}")
+                deadline = time.time() + 20
+                while time.time() < deadline and not srv.session.shots:
+                    time.sleep(0.5)
+                assert srv.session.shots, "auto shoot took no photo"
+                n = len(srv.session.shots)
+                pg.click("#shutter")
+                deadline = time.time() + 10
+                while time.time() < deadline and len(srv.session.shots) == n:
+                    time.sleep(0.3)
+                assert len(srv.session.shots) == n + 1
+                assert not pg.is_visible("#fallback")
+                b.close()
         finally:
             srv.stop()

@@ -12,7 +12,9 @@ the server only runs while a capture session is open.
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import ssl
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,19 +38,81 @@ def lan_ip() -> str:
         s.close()
 
 
+def _certificate() -> Optional[tuple]:
+    """A self-signed certificate for the capture page, made once and kept in
+    ~/.alignner, so the phone only has to accept it the first time. Phones only let a
+    web page use the camera over HTTPS. None if the cryptography package is missing."""
+    import datetime
+    import ipaddress
+    from pathlib import Path
+    d = Path.home() / ".alignner"
+    cert, key = d / "capture_cert.pem", d / "capture_key.pem"
+    if cert.exists() and key.exists():
+        return str(cert), str(key)
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+    except ImportError:
+        return None
+    k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Alignner capture")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    alt = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    try:
+        alt.append(x509.IPAddress(ipaddress.ip_address(lan_ip())))
+    except ValueError:
+        pass
+    c = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(k.public_key())
+         .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+         .not_valid_after(now + datetime.timedelta(days=3650))
+         .add_extension(x509.SubjectAlternativeName(alt), critical=False).sign(k, hashes.SHA256()))
+    d.mkdir(parents=True, exist_ok=True)
+    key.write_bytes(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                    serialization.NoEncryption()))
+    try:
+        os.chmod(key, 0o600)
+    except OSError:
+        pass
+    cert.write_bytes(c.public_bytes(serialization.Encoding.PEM))
+    return str(cert), str(key)
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # phones probing the self-signed certificate, dropped Wi-Fi: not worth a traceback
+        import sys
+        if isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class CaptureServer:
-    def __init__(self, session: LiveCapture, port: int = 0, host: str = "0.0.0.0"):
+    def __init__(self, session: LiveCapture, port: int = 0, host: str = "0.0.0.0", https: bool = True):
         self.session = session
         self.token = secrets.token_urlsafe(12)
         handler = _make_handler(self)
-        self.httpd = ThreadingHTTPServer((host, port), handler)
+        self.httpd = _Server((host, port), handler)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
+        self.https = False
+        if https:
+            pair = _certificate()
+            if pair:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.load_cert_chain(*pair)
+                self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True,
+                                                       do_handshake_on_connect=False)
+                self.https = True
         self._thread: Optional[threading.Thread] = None
 
     @property
     def url(self) -> str:
-        return f"http://{lan_ip()}:{self.port}/?t={self.token}"
+        return f"{'https' if self.https else 'http'}://{lan_ip()}:{self.port}/?t={self.token}"
 
     def start(self):
         self.session.start()
@@ -123,63 +187,113 @@ PAGE = r"""<!doctype html>
 <title>Alignner capture</title>
 <style>
 :root{--a:#c8ff00;--bg:#0d0f12;--card:#161a20;--mut:#8a919b}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#e8eaed;font:15px/1.4 system-ui,-apple-system,sans-serif;padding:14px 14px 120px}
-h1{font-size:18px;margin:0 0 10px}h1 b{color:var(--a)}
-.card{background:var(--card);border:1px solid #232830;border-radius:14px;padding:12px;margin-bottom:12px}
-.row{display:flex;gap:12px;align-items:center}
-#score{font:700 44px/1 system-ui;color:var(--a);min-width:84px;text-align:center}
-#grade{font-weight:600}#meta{color:var(--mut);font-size:13px}
-#next{font-size:17px;font-weight:600}
-.modes{display:flex;gap:6px}.modes button{flex:1;padding:10px 4px;border-radius:10px;border:1px solid #2b313a;background:#1b2027;color:#cfd3d8;font-weight:600}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#000;color:#e8eaed;font:15px/1.35 system-ui,-apple-system,sans-serif;overflow:hidden}
+#wrap{position:fixed;inset:0}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+#flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s}
+.top{position:absolute;left:10px;right:10px;top:calc(10px + env(safe-area-inset-top));display:flex;gap:8px;align-items:stretch}
+.pill{background:#0d0f12cc;border:1px solid #2b313a;border-radius:14px;padding:8px 10px;backdrop-filter:blur(6px)}
+#score{font:800 30px/1 system-ui;color:var(--a);text-align:center;min-width:58px}
+#grade{font-size:12px;color:var(--mut)}#next{font-weight:600;font-size:14px}
+#dome{width:76px;height:76px;flex:none}
+.bottom{position:absolute;left:0;right:0;bottom:0;padding:10px 12px calc(14px + env(safe-area-inset-bottom));background:linear-gradient(transparent,#000c 30%)}
+.modes{display:flex;gap:6px;margin-bottom:10px}.modes button{flex:1;padding:9px 4px;border-radius:10px;border:1px solid #2b313a;background:#1b2027cc;color:#cfd3d8;font-weight:600}
 .modes button.on{background:var(--a);color:#111;border-color:var(--a)}
-.bar{position:fixed;left:0;right:0;bottom:0;padding:12px 14px calc(12px + env(safe-area-inset-bottom));background:#0d0f12ee;border-top:1px solid #232830;display:flex;gap:10px}
-.bar label{flex:1;text-align:center;padding:16px;border-radius:14px;font-weight:700;font-size:17px}
-#shoot{background:var(--a);color:#111}#pick{background:#1b2027;color:#e8eaed;border:1px solid #2b313a;flex:.5!important}
-input[type=file]{display:none}
-#toast{margin-top:8px;font-size:14px;min-height:20px}
+.ctl{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#shutter{width:78px;height:78px;border-radius:50%;border:5px solid #fff;background:var(--a);flex:none}
+#shutter:active{transform:scale(.94)}
+.tog{display:flex;flex-direction:column;align-items:center;gap:4px;font-size:12px;color:var(--mut);min-width:84px}
+.sw{width:58px;height:32px;border-radius:16px;background:#2b313a;position:relative;border:0}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:26px;height:26px;border-radius:50%;background:#fff;transition:left .15s}
+.sw.on{background:var(--a)}.sw.on::after{left:29px}
+#count{font:700 18px/1 system-ui;text-align:center}#count small{display:block;font:500 11px/1.2 system-ui;color:var(--mut)}
+#msg{font-size:13px;min-height:18px;margin-bottom:6px;text-shadow:0 1px 2px #000}
 .bad{color:#ff8a8a}.good{color:var(--a)}
-.parts{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;font-size:13px;color:var(--mut)}
-.parts b{color:#e8eaed;font-weight:600}
-svg{width:100%;max-width:340px;display:block;margin:auto}
+#steady{position:absolute;left:50%;top:50%;width:64px;height:64px;margin:-32px 0 0 -32px;border-radius:50%;border:3px solid #fff8;pointer-events:none;transition:border-color .15s}
+#fallback{display:none;position:absolute;inset:0;padding:24px;background:var(--bg)}
+#fallback label{display:block;margin-top:16px;padding:16px;border-radius:14px;background:var(--a);color:#111;font-weight:700;text-align:center}
 </style></head><body>
-<h1><b>Alignner</b> live capture</h1>
-<div class="card row"><div id="score">–</div><div><div id="grade">Take the first photo</div><div id="meta"></div></div></div>
-<div class="card"><div id="next">Put the object in the middle and take the first photo.</div><div id="toast"></div></div>
-<div class="card"><div class="modes">
-<button data-m="outside" class="on">Outside</button><button data-m="detail">Close-up</button><button data-m="inside">Inside</button></div></div>
-<div class="card"><svg id="dome" viewBox="-110 -110 220 220"></svg>
-<div style="text-align:center;color:var(--mut);font-size:12px;margin-top:4px">Seen from above · outer ring = low · centre = top · white dot = you</div></div>
-<div class="card"><div class="parts" id="parts"></div></div>
-<div class="bar"><label id="shoot" for="cam">📷 Take photo</label><label id="pick" for="gal">Add</label></div>
-<input id="cam" type="file" accept="image/*" capture="environment">
-<input id="gal" type="file" accept="image/*" multiple>
+<div id="wrap">
+ <video id="v" playsinline muted autoplay></video><div id="flash"></div><div id="steady"></div>
+ <div class="top">
+  <div class="pill"><div id="score">–</div><div id="grade">start</div></div>
+  <div class="pill" style="flex:1"><div id="next">Point at the object, then move slowly around it.</div></div>
+  <div class="pill" style="padding:4px"><svg id="dome" viewBox="-110 -110 220 220"></svg></div>
+ </div>
+ <div class="bottom">
+  <div id="msg"></div>
+  <div class="modes"><button data-m="outside" class="on">Outside</button><button data-m="detail">Close-up</button><button data-m="inside">Inside</button></div>
+  <div class="ctl">
+   <div class="tog"><button id="auto" class="sw on" aria-label="Auto shoot"></button>Auto shoot</div>
+   <button id="shutter" aria-label="Take photo"></button>
+   <div id="count">0<small>photos · 0 sending</small></div>
+  </div>
+ </div>
+ <div id="fallback"><h2>Camera not available here</h2>
+  <p>This browser didn't allow the live camera. You can still shoot with the camera app (one photo at a time):</p>
+  <label for="cam">📷 Take photo</label><label for="gal" style="background:#1b2027;color:#e8eaed">Add from gallery</label>
+  <input id="cam" type="file" accept="image/*" capture="environment" hidden><input id="gal" type="file" accept="image/*" multiple hidden></div>
+</div>
 <script>
-const T=new URLSearchParams(location.search).get('t');let mode='outside';
+const T=new URLSearchParams(location.search).get('t');let mode='outside',auto=true,shots=0,queue=[],sending=false;
+const $=id=>document.getElementById(id);
 document.querySelectorAll('.modes button').forEach(b=>b.onclick=()=>{mode=b.dataset.m;
  document.querySelectorAll('.modes button').forEach(x=>x.classList.toggle('on',x===b))});
-const toast=(t,cls)=>{const e=document.getElementById('toast');e.textContent=t;e.className=cls||''};
-async function send(files){for(const f of files){toast('Sending '+f.name+'…');
- try{const r=await fetch('/upload?t='+T+'&mode='+mode,{method:'POST',body:f});const j=await r.json();
-  if(!r.ok){toast(j.error||'Upload failed','bad');continue}
-  toast(j.issues.length?('Photo '+(j.index+1)+': '+j.issues.join(', ')):('Photo '+(j.index+1)+' ✓ sharp, overlaps'),j.issues.length?'bad':'good');
- }catch(e){toast('Lost connection to the laptop','bad')}}poll()}
-document.getElementById('cam').onchange=e=>{send(e.target.files);e.target.value=''};
-document.getElementById('gal').onchange=e=>{send(e.target.files);e.target.value=''};
+$('auto').onclick=()=>{auto=!auto;$('auto').classList.toggle('on',auto)};
+const msg=(t,c)=>{$('msg').textContent=t;$('msg').className=c||''};
+function counts(){$('count').innerHTML=`${shots}<small>photos · ${queue.length+(sending?1:0)} sending</small>`}
+async function pump(){if(sending||!queue.length)return;sending=true;const it=queue.shift();counts();
+ try{const r=await fetch('/upload?t='+T+'&mode='+it.mode,{method:'POST',body:it.blob});const j=await r.json();
+  if(!r.ok)msg(j.error||'Upload failed','bad');
+  else msg(j.issues.length?('Photo '+(j.index+1)+': '+j.issues[0]):('Photo '+(j.index+1)+' ✓'),j.issues.length?'bad':'good');
+ }catch(e){queue.unshift(it);msg('Laptop not reachable — retrying…','bad');await new Promise(r=>setTimeout(r,1500))}
+ sending=false;counts();pump()}
+function enqueue(blob,m){queue.push({blob,mode:m||mode});shots++;counts();pump()}
+// ---------- camera
+const v=$('v');let full=document.createElement('canvas'),small=document.createElement('canvas');
+small.width=160;small.height=120;const sx=small.getContext('2d',{willReadFrequently:true});
+let prev=null,lastShot=null,lastT=0,steadyN=0;
+async function start(){
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){$('fallback').style.display='block';return}
+ try{const st=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},
+   width:{ideal:3840},height:{ideal:2160}}});v.srcObject=st;await v.play();loop()}
+ catch(e){$('fallback').style.display='block'}}
+function gray(){sx.drawImage(v,0,0,160,120);const d=sx.getImageData(0,0,160,120).data;const g=new Uint8Array(160*120);
+ for(let i=0,j=0;i<d.length;i+=4,j++)g[j]=(d[i]*77+d[i+1]*150+d[i+2]*29)>>8;return g}
+function diff(a,b){let n=0;for(let i=0;i<a.length;i+=2){if(Math.abs(a[i]-b[i])>28)n++}return n/(a.length/2)}
+function sharp(g){let s=0,s2=0,n=0;for(let y=1;y<119;y+=2)for(let x=1;x<159;x+=2){const i=y*160+x;
+ const l=4*g[i]-g[i-1]-g[i+1]-g[i-160]-g[i+160];s+=l;s2+=l*l;n++}const m=s/n;return s2/n-m*m}
+function snap(m){if(!v.videoWidth)return;full.width=v.videoWidth;full.height=v.videoHeight;
+ full.getContext('2d').drawImage(v,0,0);full.toBlob(b=>b&&enqueue(b,m),'image/jpeg',0.93);
+ $('flash').style.opacity=.55;setTimeout(()=>$('flash').style.opacity=0,90);if(navigator.vibrate)navigator.vibrate(25)}
+$('shutter').onclick=()=>{snap();lastShot=gray();lastT=performance.now()};
+function loop(){const now=performance.now();
+ if(v.videoWidth){const g=gray();
+  const moving=prev?diff(g,prev):1;prev=g;
+  const steady=moving<0.04;steadyN=steady?steadyN+1:0;
+  $('steady').style.borderColor=steady?'#c8ff00':'#fff8';
+  const novel=lastShot?diff(g,lastShot):1;
+  // auto: shoot once the view has changed enough since the last photo and the phone is
+  // steady for a moment (sharp), never faster than ~2 photos a second
+  if(auto&&queue.length<6&&steadyN>=2&&now-lastT>450&&novel>0.22&&sharp(g)>60){snap();lastShot=g;lastT=now}
+  if(auto&&novel>0.6&&!steady&&now-lastT>1500)msg('Slow down a little so photos overlap','bad');
+ }
+ setTimeout(loop,120)}
+// ---------- fallback inputs
+async function sendFiles(fs){for(const f of fs)enqueue(f)}
+$('cam').onchange=e=>{sendFiles(e.target.files);e.target.value=''};$('gal').onchange=e=>{sendFiles(e.target.files);e.target.value=''};
+// ---------- status
 function arc(r0,r1,a0,a1){const p=(r,a)=>[r*Math.sin(a*Math.PI/180),-r*Math.cos(a*Math.PI/180)];
  const [x0,y0]=p(r1,a0),[x1,y1]=p(r1,a1),[x2,y2]=p(r0,a1),[x3,y3]=p(r0,a0);const l=(a1-a0)>180?1:0;
  return `M${x0},${y0}A${r1},${r1} 0 ${l} 1 ${x1},${y1}L${x2},${y2}A${r0},${r0} 0 ${l} 0 ${x3},${y3}Z`}
 function drawDome(s){const g=[];const radii=[[70,100],[38,68],[0,36]];
  s.dome.forEach((b,i)=>{const n=b.sectors.length;b.sectors.forEach((c,k)=>{
   const col=c>=2?'#c8ff00':c==1?'#7a9a00':'#2a2f37';g.push(`<path d="${arc(radii[i][0],radii[i][1],k*360/n+1,(k+1)*360/n-1)}" fill="${col}"/>`)})});
- if(s.last){const el=Math.max(-10,Math.min(90,s.last.el));const r=el<25?85:el<55?53:18;
-  const a=s.last.az*Math.PI/180;g.push(`<circle cx="${r*Math.sin(a)}" cy="${-r*Math.cos(a)}" r="6" fill="#fff" stroke="#111" stroke-width="2"/>`)}
- document.getElementById('dome').innerHTML=g.join('')}
-const NAMES={coverage:'Angles covered',placed:'Photos placed',sharp:'Sharp photos',overlap:'Overlap depth',detail:'Close-ups',inside:'Inside'};
+ if(s.last){const el=Math.max(-10,Math.min(90,s.last.el));const r=el<25?85:el<55?53:18;const a=s.last.az*Math.PI/180;
+  g.push(`<circle cx="${r*Math.sin(a)}" cy="${-r*Math.cos(a)}" r="10" fill="#fff" stroke="#111" stroke-width="3"/>`)}
+ $('dome').innerHTML=g.join('')}
 async function poll(){try{const r=await fetch('/status?t='+T);const s=await r.json();
- document.getElementById('score').textContent=s.score;document.getElementById('grade').textContent=s.grade;
- document.getElementById('meta').textContent=`${s.photos} photos · ${s.placed} placed`+(s.solving?' · updating…':'');
- document.getElementById('next').textContent=s.next;drawDome(s);
- document.getElementById('parts').innerHTML=Object.entries(s.parts).map(([k,v])=>`<div>${NAMES[k]||k}</div><b>${Math.round(v.value*100)}%</b>`).join('');
-}catch(e){}}
-poll();setInterval(poll,2000);
+ $('score').textContent=s.score;$('grade').textContent=s.solving?'updating…':`${s.placed}/${s.photos} placed`;
+ $('next').textContent=s.next;drawDome(s)}catch(e){}}
+start();poll();setInterval(poll,2000);counts();
 </script></body></html>"""
