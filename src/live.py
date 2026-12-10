@@ -132,6 +132,7 @@ class LiveCapture:
                               affine=False, guided=False, complete=False)
         self._status: dict = {}
         self.preview: dict = {"state": "none"}
+        self.finished = False          # the phone said "Done": the computer takes over
         self._worker: Optional[threading.Thread] = None
 
     # -- photos in
@@ -271,7 +272,7 @@ class LiveCapture:
         with self._lock:
             shots = list(self.shots)
             rec = self.rec
-            st = {"photos": len(shots), "solving": self.solving, "solves": self.solves,
+            st = {"photos": len(shots), "solving": self.solving, "finished": self.finished, "solves": self.solves,
                   "solve_seconds": round(self.last_solve_s, 1), "error": self.error,
                   "has_inside": self.has_inside,
                   "shots": [{"i": k, "mode": s.mode, "ok": s.check["ok"], "issues": s.check["issues"],

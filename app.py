@@ -292,6 +292,8 @@ with t_live:
                 'arrives (sharp? overlapping?), the set is re-aligned in the background, and the dome shows which '
                 'angles are still missing. Phone and laptop must be on the same Wi-Fi.</div>', unsafe_allow_html=True)
     srv = ss.get("live_server")
+    if ss.get("live_msg"):
+        st.success(ss["live_msg"])
     if srv is None:
         c1, c2 = st.columns([1, 2])
         goal = c1.radio("What are you capturing?", ["All the way round (360°)", "Half round (180°)",
@@ -325,7 +327,7 @@ with t_live:
                     srv.stop()
                     st.error(f"Couldn't open the internet link ({e}). Use *Same Wi-Fi* or the phone's hotspot.")
                     st.stop()
-            ss["live_server"] = srv; ss["live_dir"] = str(tmp)
+            ss["live_server"] = srv; ss["live_dir"] = str(tmp); ss.pop("live_msg", None)
             st.rerun()
         c2.caption("Tip: walk round the object in small steps (about 15° each), keep it centred, then do a "
                    "lower and a higher ring. Use Close-up for dark or plain parts and Inside for openings.")
@@ -427,16 +429,29 @@ with t_live:
         else:
             preview_panel()
 
-        b1, b2 = st.columns(2)
-        if b1.button("✅ Use these photos → ② Align", type="primary", disabled=len(sess.shots) < 3):
+        def hand_over(auto_align: bool):
             paths = [s_.path for s_ in sess.shots]
             srv.stop(); ss.pop("live_server", None)
             ss["inputs"] = paths
             ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
             ss["workdir"] = ss["live_dir"]
-            for k in ("rec", "rec_aligned", "out_dir"):
+            for k in ("rec", "rec_aligned", "out_dir", "dense", "object_masks", "object_points"):
                 ss.pop(k, None)
-            st.success(f"{len(paths)} photos sent to ① Inputs — go to ② Align (use Normal or High quality).")
+            ss["auto_align"] = auto_align
+            ss["live_msg"] = (f"Capture finished on the phone: {len(paths)} photos. Aligning them now — open ② Align."
+                              if auto_align else f"{len(paths)} photos sent to ① Inputs — go to ② Align.")
+
+        def watch_finish():
+            # the phone tapped ✓ Done: take the photos and start aligning, no clicks needed
+            if sess.finished and len(sess.shots) >= 3:
+                hand_over(True)
+                st.rerun()
+        if frag is not None:
+            frag(run_every=2)(watch_finish)()
+
+        b1, b2 = st.columns(2)
+        if b1.button("✅ Use these photos → ② Align", type="primary", disabled=len(sess.shots) < 3):
+            hand_over(True); st.rerun()
         if b2.button("Stop session"):
             srv.stop(); ss.pop("live_server", None); st.rerun()
 
@@ -508,6 +523,9 @@ with t_align:
     else:
         exclude = st.multiselect("Leave out images (optional)", [Path(x).name for x in inputs])
         go_btn = st.button(f"🚀 Align {len(inputs) - len(exclude)} images", type="primary")
+        if ss.pop("auto_align", False):
+            go_btn = True                    # capture finished on the phone: align straight away
+            st.info("Started automatically: the phone finished the capture.")
         if go_btn:
             paths = [x for x in inputs if Path(x).name not in set(exclude)]
             bar = st.progress(0.0); msg = st.empty()

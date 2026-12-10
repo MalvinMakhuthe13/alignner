@@ -228,3 +228,35 @@ def test_front_only_goal_scores_only_the_front():
         assert p_["score"] > f["score"]
         assert "walk round" not in p_["next"]
         assert not any(p_["dome"][2]["active"])
+
+
+def test_done_on_the_phone_finishes_the_capture():
+    """✓ Done stops the camera, sends what's left and tells the computer to take over."""
+    import pytest
+    pw = pytest.importorskip("playwright.sync_api")
+    with tempfile.TemporaryDirectory() as td:
+        srv = CaptureServer(LiveCapture(td + "/live"), host="127.0.0.1").start()
+        try:
+            with pw.sync_playwright() as p:
+                try:
+                    b = p.chromium.launch(args=["--use-fake-device-for-media-stream",
+                                                "--use-fake-ui-for-media-stream"])
+                except Exception:
+                    pytest.skip("no browser installed")
+                ctx = b.new_context(ignore_https_errors=True, permissions=["camera"])
+                pg = ctx.new_page()
+                pg.goto(f"https://127.0.0.1:{srv.port}/?t={srv.token}")
+                end = time.time() + 20
+                while time.time() < end and not srv.session.shots:
+                    time.sleep(0.4)
+                pg.click("#shutter"); time.sleep(0.3)
+                pg.click("#done")
+                end = time.time() + 20
+                while time.time() < end and not srv.session.finished:
+                    time.sleep(0.4)
+                assert srv.session.finished
+                assert pg.is_visible("#fin")
+                assert len(srv.session.shots) >= 2
+                b.close()
+        finally:
+            srv.stop()
