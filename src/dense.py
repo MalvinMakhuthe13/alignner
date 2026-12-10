@@ -608,9 +608,12 @@ def even_cloud(points: np.ndarray, colors: np.ndarray, target: int) -> Tuple[np.
     P = points.astype(np.float64)
     if len(P) <= target:
         return points.astype(np.float32), colors, 0.0
-    lo, hi = P.min(0), P.max(0)
-    ext = float(np.max(hi - lo)) or 1.0
-    a, b = ext / 4000.0, ext / 20.0
+    lo = P.min(0)
+    # spacing range from the bulk of the cloud: a few stray far-away points must not make
+    # every voxel huge (footage filmed in several places, stray depth)
+    rlo, rhi = np.percentile(P, 1, axis=0), np.percentile(P, 99, axis=0)
+    ext = float(np.max(rhi - rlo)) or 1.0
+    a, b = ext / 20000.0, ext / 20.0
     for _ in range(24):                       # geometric bisection on the voxel size
         mid = math.sqrt(a * b)
         n = len(np.unique(_voxel_keys(P, lo, mid)))
@@ -679,7 +682,7 @@ def brush_cloud(rec: Reconstruction, dense: Optional[DenseCloud] = None, target:
         if len(S):
             # sparse points only where the dense surface has nothing nearby
             from scipy.spatial import cKDTree
-            ext = float(np.max(np.ptp(P, axis=0))) or 1.0
+            ext = float(np.max(np.percentile(P, 99, axis=0) - np.percentile(P, 1, axis=0))) or 1.0
             d, _ = cKDTree(P).query(S, k=1, distance_upper_bound=ext / 150)
             gap = ~np.isfinite(d)
             P = np.concatenate([P, S[gap]]); C = np.concatenate([C, SC[gap]]); info["sparse_used"] = int(gap.sum())
