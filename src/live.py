@@ -1,0 +1,398 @@
+"""
+Live capture guide: photos arrive one by one (from a phone over Wi-Fi, or added on the
+desktop), every photo gets instant feedback, and the whole set is re-aligned in the
+background so a coverage dome, a capture score and "where to go next" stay current.
+
+Nothing here needs a GPU: features and pair matches are cached, so each re-solve only
+does the work the new photos add.
+"""
+from __future__ import annotations
+
+import math
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from .sfm import IncrementalSfM, TwoViewGeometry, camera_center, Reconstruction
+
+MODES = ("outside", "inside", "detail")
+
+# dome: elevation bands (degrees above the object's horizon) and how many sectors each has
+BANDS = [(-10.0, 25.0, 12), (25.0, 55.0, 12), (55.0, 90.1, 6)]
+INSIDE_SECTORS = 8
+
+
+# ─────────────────────────────────────────────────────────────── cached aligner
+
+
+class CachedSfM(IncrementalSfM):
+    """IncrementalSfM that remembers features per photo and verified matches per photo
+    pair, so re-aligning after a few new photos only does the new work."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._feat: Dict[str, object] = {}
+        self._pairs: Dict[Tuple[str, str], Optional[TwoViewGeometry]] = {}
+        self._lock = threading.Lock()
+
+    def _features_one(self, path):
+        key = str(path)
+        if key in self._feat:
+            return self._feat[key]
+        r = super()._features_one(path)
+        self._feat[key] = r
+        return r
+
+    def match(self, cameras, views):
+        all_cand = IncrementalSfM.candidate_pairs(self, len(views), views)
+        names = [v.path for v in views]
+        todo = [(i, j) for i, j in all_cand if (names[i], names[j]) not in self._pairs]
+        self._todo = todo
+        try:
+            fresh = super().match(cameras, views) if todo else []
+        finally:
+            self._todo = None
+        got = {(g.i, g.j): g for g in fresh}
+        for i, j in todo:
+            g = got.get((i, j))
+            self._pairs[(names[i], names[j])] = None if g is None else \
+                TwoViewGeometry(-1, -1, g.matches, g.inliers, g.h_ratio)
+        out = []
+        for i, j in all_cand:
+            g = self._pairs.get((names[i], names[j]))
+            if g is not None:
+                out.append(TwoViewGeometry(i, j, g.matches, g.inliers, g.h_ratio))
+        return out
+
+    def candidate_pairs(self, n, views=None):
+        # called by IncrementalSfM.match: only the pairs not matched before
+        return getattr(self, "_todo", None) if getattr(self, "_todo", None) is not None \
+            else super().candidate_pairs(n, views)
+
+
+# ─────────────────────────────────────────────────────────────── per-photo checks
+
+
+def photo_check(img: np.ndarray) -> dict:
+    """Instant checks on one photo: sharpness, exposure."""
+    h, w = img.shape[:2]
+    s = 800 / max(h, w)
+    g = cv2.cvtColor(cv2.resize(img, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    sharp = float(cv2.Laplacian(g, cv2.CV_64F).var())
+    mean = float(g.mean())
+    dark = float((g < 12).mean()); bright = float((g > 245).mean())
+    issues = []
+    if sharp < 40:
+        issues.append("blurry — hold still or add light")
+    if mean < 45 or dark > 0.35:
+        issues.append("too dark")
+    if bright > 0.2:
+        issues.append("overexposed / glare")
+    return {"sharpness": sharp, "brightness": mean, "issues": issues, "ok": not issues, "size": [w, h]}
+
+
+# ─────────────────────────────────────────────────────────────── the session
+
+
+@dataclass
+class Shot:
+    path: str
+    mode: str
+    check: dict
+    added: float = field(default_factory=time.time)
+    placed: bool = False
+    links: int = 0            # verified matches to other photos (after a solve)
+
+
+class LiveCapture:
+    """One capture session. Thread-safe: add() from any thread, a worker re-solves."""
+
+    def __init__(self, folder: str, *, has_inside: bool = False, max_features: int = 6000,
+                 feature_max_side: int = 1600, min_new: int = 1):
+        self.folder = Path(folder); self.folder.mkdir(parents=True, exist_ok=True)
+        self.has_inside = has_inside
+        self.shots: List[Shot] = []
+        self.rec: Optional[Reconstruction] = None
+        self.solving = False
+        self.solves = 0
+        self.last_solve_s = 0.0
+        self.error: Optional[str] = None
+        self.min_new = min_new
+        self._solved_count = 0
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._sfm = CachedSfM(max_features=max_features, feature_max_side=feature_max_side,
+                              affine=False, guided=False, complete=False)
+        self._status: dict = {}
+        self._worker: Optional[threading.Thread] = None
+
+    # -- photos in
+    def add(self, data: bytes, mode: str = "outside", name: Optional[str] = None) -> dict:
+        """Store one photo (raw file bytes, EXIF kept) and return instant feedback."""
+        if mode not in MODES:
+            mode = "outside"
+        arr = np.frombuffer(data, np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("not an image")
+        ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg"
+        with self._lock:
+            n = len(self.shots)
+            p = self.folder / f"live_{n:04d}_{mode}{ext}"
+            p.write_bytes(data)
+            chk = photo_check(img)
+            # quick link test against the latest photos (before any solve)
+            chk["links_recent"] = self._quick_links(img, n)
+            if n and chk["links_recent"] < 25:
+                chk["issues"].append("doesn't overlap the last photos — take smaller steps")
+                chk["ok"] = False
+            self.shots.append(Shot(str(p), mode, chk))
+        self._wake.set()
+        return {"index": n, **chk}
+
+    def _quick_links(self, img, n) -> int:
+        if n == 0:
+            return 999
+        sift = cv2.SIFT_create(1500)
+        s = 900 / max(img.shape[:2])
+        g = cv2.cvtColor(cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        _, d = sift.detectAndCompute(g, None)
+        if d is None:
+            return 0
+        best = 0
+        bf = cv2.BFMatcher()
+        for sh in self.shots[-3:]:
+            if "_d" not in sh.check:
+                im2 = cv2.imread(sh.path)
+                s2 = 900 / max(im2.shape[:2])
+                g2 = cv2.cvtColor(cv2.resize(im2, None, fx=s2, fy=s2, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+                sh.check["_d"] = sift.detectAndCompute(g2, None)[1]
+            d2 = sh.check["_d"]
+            if d2 is None or len(d2) < 2:
+                continue
+            mm = bf.knnMatch(d, d2, k=2)
+            good = sum(1 for m in mm if len(m) == 2 and m[0].distance < 0.75 * m[1].distance)
+            best = max(best, good)
+        self._last_desc = d
+        return best
+
+    # -- background solving
+    def start(self):
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._loop, daemon=True)
+            self._worker.start()
+
+    def stop(self):
+        self._stop.set(); self._wake.set()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self._wake.wait(2.0); self._wake.clear()
+            if self._stop.is_set():
+                break
+            with self._lock:
+                n = len(self.shots)
+            if n >= 3 and n - self._solved_count >= self.min_new:
+                self.solve()
+
+    def solve(self):
+        with self._lock:
+            paths = [s.path for s in self.shots]
+            self.solving = True
+        t = time.time()
+        try:
+            rec = self._sfm.run(paths)
+            with self._lock:
+                self.rec = rec
+                self.error = None
+                placed = {v.path for v in rec.registered_views}
+                links = {}
+                for g in rec.pairs:
+                    for k in (g.i, g.j):
+                        links[rec.views[k].path] = links.get(rec.views[k].path, 0) + 1
+                for s in self.shots:
+                    s.placed = s.path in placed
+                    s.links = links.get(s.path, 0)
+                # no lens data in the photos: the focal length is guessed once, then kept,
+                # so later re-solves skip the slow focal search
+                if (self._sfm.focal_override is None and len(placed) >= 8
+                        and not any(c.f_prior for c in rec.cameras.values())):
+                    self._sfm.focal_override = float(np.median([c.f for c in rec.cameras.values()]))
+        except Exception as e:                     # too few overlaps yet, etc.
+            with self._lock:
+                self.error = str(e)
+        finally:
+            with self._lock:
+                self.solving = False
+                self._solved_count = len(paths)
+                self.solves += 1
+                self.last_solve_s = time.time() - t
+
+    # -- what the phone and the desktop show
+    def status(self, points: int = 0) -> dict:
+        with self._lock:
+            shots = list(self.shots)
+            rec = self.rec
+            st = {"photos": len(shots), "solving": self.solving, "solves": self.solves,
+                  "solve_seconds": round(self.last_solve_s, 1), "error": self.error,
+                  "has_inside": self.has_inside,
+                  "shots": [{"i": k, "mode": s.mode, "ok": s.check["ok"], "issues": s.check["issues"],
+                             "placed": s.placed, "sharpness": round(s.check["sharpness"])} for k, s in enumerate(shots)]}
+        st.update(coverage(shots, rec, self.has_inside))
+        if points and rec is not None:
+            P = np.array([t.xyz for t in rec.points]) if rec.points else np.zeros((0, 3))
+            C = np.array([t.color for t in rec.points]) if rec.points else np.zeros((0, 3))
+            if len(P) > points:
+                sel = np.random.default_rng(0).choice(len(P), points, replace=False); P, C = P[sel], C[sel]
+            st["points"] = P.tolist(); st["colors"] = np.asarray(C).astype(int).tolist()
+            st["cameras"] = [camera_center(v).tolist() for v in rec.registered_views]
+        return st
+
+
+# ─────────────────────────────────────────────────────────────── coverage + score
+
+
+def _frame(views) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Object centre (point nearest to every camera's line of sight), up direction
+    (average camera up) and a horizontal reference direction."""
+    if len(views) < 2:
+        return None
+    A = np.zeros((3, 3)); b = np.zeros(3); ups = []
+    for v in views:
+        R = cv2.Rodrigues(v.rvec)[0]
+        c = camera_center(v); d = R[2]                   # viewing direction in world
+        M = np.eye(3) - np.outer(d, d)
+        A += M; b += M @ c
+        ups.append(-R[1])
+    try:
+        centre = np.linalg.solve(A + 1e-9 * np.eye(3), b)
+    except np.linalg.LinAlgError:
+        return None
+    up = np.mean(ups, axis=0); up /= np.linalg.norm(up) + 1e-12
+    first = camera_center(views[0]) - centre
+    ref = first - up * (first @ up)
+    if np.linalg.norm(ref) < 1e-9:
+        ref = np.cross(up, [1, 0, 0])
+    ref /= np.linalg.norm(ref)
+    return centre, up, ref, np.cross(up, ref)
+
+
+def _angles(c, centre, up, ref, side):
+    d = c - centre
+    r = np.linalg.norm(d) + 1e-12
+    el = math.degrees(math.asin(np.clip(d @ up / r, -1, 1)))
+    az = (math.degrees(math.atan2(d @ side, d @ ref)) + 360) % 360
+    return az, el, r
+
+
+def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool) -> dict:
+    """Dome coverage, capture score (0–100) and the next thing to do."""
+    by_path = {s.path: s for s in shots}
+    dome = [{"lo": lo, "hi": hi, "sectors": [0] * n} for lo, hi, n in BANDS]
+    inside = [0] * INSIDE_SECTORS
+    out = {"dome": dome, "inside": inside, "last": None}
+    placed_views = [v for v in (rec.registered_views if rec else []) if v.path in by_path]
+    outside_views = [v for v in placed_views if by_path[v.path].mode != "inside"]
+    fr = _frame(outside_views or placed_views)
+    dists = []
+    if fr is not None:
+        centre, up, ref, side = fr
+        for v in placed_views:
+            s = by_path[v.path]
+            az, el, r = _angles(camera_center(v), centre, up, ref, side)
+            if s.mode == "inside":
+                inside[int(az // (360 / INSIDE_SECTORS)) % INSIDE_SECTORS] += 1
+                continue
+            dists.append(r)
+            if not s.check["ok"]:
+                continue
+            for band in dome:
+                if band["lo"] <= el < band["hi"]:
+                    n = len(band["sectors"])
+                    band["sectors"][int(az // (360 / n)) % n] += 1
+                    break
+            if el < BANDS[0][0]:
+                dome[0]["sectors"][int(az // 30) % 12] += 1
+        last = next((v for v in reversed(placed_views) if v.path == shots[-1].path), None)
+        if last is None and placed_views:
+            last = max(placed_views, key=lambda v: v.path)
+        if last is not None:
+            az, el, _ = _angles(camera_center(last), centre, up, ref, side)
+            out["last"] = {"az": az, "el": el}
+
+    # ---- score
+    n = len(shots)
+    placed = len(placed_views)
+    sharp = sum(1 for s in shots if s.check["ok"])
+    band_cov = [sum(1 for c in b["sectors"] if c) / len(b["sectors"]) for b in dome]
+    cov = 0.45 * band_cov[0] + 0.4 * band_cov[1] + 0.15 * band_cov[2]
+    depth = 0.0
+    if rec is not None and rec.points:
+        depth = min(1.0, (rec.stats()["mean_track_length"] or 0) / 3.0)
+    close = 0
+    if dists:
+        med = float(np.median(dists))
+        close = sum(1 for d in dists if d < 0.75 * med)
+    parts = {
+        "coverage": (cov, 40), "placed": (placed / n if n else 0, 20),
+        "sharp": (sharp / n if n else 0, 15), "overlap": (depth, 10),
+        "detail": (min(1.0, close / 4), 5),
+    }
+    if has_inside or any(s.mode == "inside" for s in shots):
+        has_inside = True
+        parts["inside"] = (sum(1 for c in inside if c) / INSIDE_SECTORS, 10)
+    total_w = sum(w for _, w in parts.values())
+    score = round(100 * sum(v * w for v, w in parts.values()) / total_w)
+    if n < 3:
+        score = min(score, 5)
+    out["score"] = score
+    out["parts"] = {k: {"value": round(v, 3), "weight": w} for k, (v, w) in parts.items()}
+    out["grade"] = ("Ready — capture is complete" if score >= 85 else "Good — fill the last gaps" if score >= 70
+                    else "Getting there" if score >= 40 else "Keep going")
+    out["placed"] = placed
+    out["next"] = _next_step(shots, out, band_cov, close, has_inside, rec is not None)
+    return out
+
+
+def _next_step(shots, cov, band_cov, close, has_inside, solved) -> str:
+    if not shots:
+        return "Start anywhere: put the object in the middle and take the first photo."
+    last = shots[-1]
+    if last.check["issues"]:
+        return "Last photo: " + last.check["issues"][0] + ". Retake it."
+    if len(shots) < 3:
+        return "Step about 15° to the side, keep the object centred, and take the next photo."
+    if not solved:
+        return "Keep going in small steps around the object."
+    names = {0: "low (camera near the object's base)", 1: "middle height", 2: "high (looking down)"}
+    for b in (1, 0, 2):
+        if band_cov[b] < 0.8:
+            sectors = cov["dome"][b]["sectors"]
+            n = len(sectors)
+            if cov.get("last"):
+                here = int(cov["last"]["az"] // (360 / n)) % n
+                gaps = [k for k in range(n) if not sectors[k]]
+                lvl = cov["last"]["el"]
+                lo, hi = cov["dome"][b]["lo"], cov["dome"][b]["hi"]
+                if not (lo <= lvl < hi):
+                    return (f"Go {'lower' if lvl >= hi else 'higher'} ({names[b]}) and walk round at that "
+                            f"height in small steps.")
+                gaps = [k for k in range(n) if not sectors[k] and k != here]
+                if gaps:
+                    k = min(gaps, key=lambda g: min((g - here) % n, (here - g) % n))
+                    steps = (k - here) % n
+                    turn = "right" if steps <= n // 2 else "left"
+                    deg = round(min(steps, n - steps) * 360 / n)
+                    return f"Move {turn} about {deg}°: the {names[b]} ring has a gap there."
+            return f"Fill the {names[b]} ring: walk round at that height."
+    if close < 4:
+        return "Take 4–6 close-ups of details and dark or plain areas (switch to Close-up)."
+    if has_inside and sum(1 for c in cov["inside"] if c) < INSIDE_SECTORS * 0.75:
+        return "Switch to Inside: shoot into the opening from every side, a little overlapping each time."
+    return "Coverage complete. Add a few extra angles if you like, then send it to Align."
