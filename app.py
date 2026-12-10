@@ -303,11 +303,17 @@ with t_live:
             components.html(f"""
               <div id="q" style="background:#fff;padding:10px;border-radius:10px;width:220px"></div>
               <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-              <script>new QRCode(document.getElementById('q'),{{text:{json.dumps(srv.url)},width:200,height:200}});</script>""",
+              <script>new QRCode(document.getElementById('q'),{{text:{json.dumps(srv.app_url)},width:200,height:200}});</script>""",
                             height=250)
         with c2:
-            st.markdown("**Scan with your phone camera**, or open this on the phone:")
-            st.code(srv.url, language=None)
+            st.markdown("**Scan with your phone camera.** It opens the *Alignner Capture* app already connected to "
+                        "this session. Add it to the phone's Home Screen once: after that it works with no signal "
+                        "(photos wait on the phone and arrive here when it's back).")
+            with st.expander("Other ways to connect"):
+                st.caption("App link (same as the QR code):")
+                st.code(srv.app_url, language=None)
+                st.caption("Plain browser page on this computer (no install, needs a connection the whole time):")
+                st.code(srv.url, language=None)
             if srv.tunnel is not None:
                 st.caption("🌍 **Anywhere link:** works over mobile data from any location, with a normal secure "
                            "connection (no warning). It changes every session and stops when you end it.")
