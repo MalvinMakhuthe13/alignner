@@ -116,6 +116,8 @@ def _check_alignment(paths, gt_centers, order=None, **kw):
     rec = sfm.run([paths[i] for i in order] if order is not None else paths)
     st = rec.stats()
     _LAST["cam"] = list(rec.cameras.values())[0]
+    _LAST["log"] = rec.log
+    _LAST["ncams"] = len(rec.cameras)
     reg = rec.registered_views
     idx = [order[v.id] if order is not None else v.id for v in reg]
     est = np.array([camera_center(v) for v in reg])
@@ -296,3 +298,25 @@ def test_undistorted_export_has_no_black_border():
         m = cv2.undistort(np.full((1200, 1600), 255, np.uint8), K, np.array([k, k2, 0, 0.0]), None, K)
         assert (m[y0:y1, x0:x1] > 250).all()
         assert (x1 - x0) * (y1 - y0) > 0.8 * 1600 * 1200
+
+
+def test_mixed_sources_get_their_own_lens():
+    """Photos of one object from different 'cameras': different sizes and zooms, no lens
+    data (like frames from several videos). Auto mode gives each photo its own lens."""
+    import cv2
+    with tempfile.TemporaryDirectory() as td:
+        paths, gt, _ = make_scene(td + "/src", n=16)
+        sizes = [(1280, 960), (1024, 768), (800, 600), (1200, 900)]
+        mixed = []
+        for k, p in enumerate(paths):
+            im = cv2.imread(p); h, w = im.shape[:2]
+            z = 1.0 + 0.1 * (k % 4)                          # centred zoom: a different focal length
+            cw, ch = int(w / z), int(h / z)
+            im = im[(h - ch) // 2:(h - ch) // 2 + ch, (w - cw) // 2:(w - cw) // 2 + cw]
+            out = f"{td}/m_{k:02d}.jpg"
+            cv2.imwrite(out, cv2.resize(im, sizes[k % 4], interpolation=cv2.INTER_AREA))
+            mixed.append(out)
+        st, err = _check_alignment(mixed, gt)
+        assert "own lens" in " ".join(_LAST["log"]) and _LAST["ncams"] == len(mixed)
+        assert st["registered"] == len(mixed)
+        assert err.max() < 0.08, err.max()
