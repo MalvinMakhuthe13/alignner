@@ -24,6 +24,9 @@ from urllib.parse import parse_qs, urlparse
 from .live import LiveCapture, MODES
 
 MAX_UPLOAD = 40 * 1024 * 1024
+# the installable phone app (works offline, keeps photos until they're sent)
+APP_URL = "https://malvinmakhuthe13.github.io/alignner/capture/"
+APP_ORIGIN = "https://malvinmakhuthe13.github.io"
 
 
 def lan_ip() -> str:
@@ -110,6 +113,8 @@ class CaptureServer:
                 self.https = True
         self._thread: Optional[threading.Thread] = None
         self.tunnel = None
+        self.seen: dict = {}
+        self.lock = threading.Lock()
 
     @property
     def local_url(self) -> str:
@@ -120,6 +125,15 @@ class CaptureServer:
         if self.tunnel is not None and self.tunnel.public_url:
             return f"{self.tunnel.public_url}/?t={self.token}"
         return self.local_url
+
+    @property
+    def app_url(self) -> str:
+        """Opens the installable phone app already paired with this session. The
+        computer's address and token ride after '#', which browsers never send to the
+        app's host."""
+        from urllib.parse import quote
+        base = self.url.split("/?", 1)[0]
+        return f"{APP_URL}#s={quote(base, safe='')}&t={self.token}"
 
     def open_to_internet(self, progress=None) -> str:
         """Make the page reachable from anywhere (mobile data) through a Cloudflare
@@ -155,8 +169,26 @@ def _make_handler(server: CaptureServer):
             t = (q.get("t") or [""])[0]
             return secrets.compare_digest(t, server.token)
 
+        def _cors(self):
+            # the installed phone app lives on GitHub Pages and talks to this computer
+            if self.headers.get("Origin") == APP_ORIGIN:
+                self.send_header("Access-Control-Allow-Origin", APP_ORIGIN)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Max-Age", "600")
+                # Chrome: a public web page may reach a computer on the home network
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def do_OPTIONS(self):
+            self.send_response(204 if self.headers.get("Origin") == APP_ORIGIN else 403)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def _send(self, code: int, body: bytes, ctype: str):
             self.send_response(code)
+            self._cors()
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -176,6 +208,8 @@ def _make_handler(server: CaptureServer):
                 return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             if path == "/status":
                 return self._json(200, server.session.status())
+            if path == "/ping":
+                return self._json(200, {"ok": True, "photos": len(server.session.shots)})
             self._send(404, b"Not found", "text/plain")
 
         def do_POST(self):
@@ -191,10 +225,17 @@ def _make_handler(server: CaptureServer):
             mode = (q.get("mode") or ["outside"])[0]
             if mode not in MODES:
                 mode = "outside"
-            try:
-                fb = server.session.add(data, mode)
-            except ValueError:
-                return self._json(400, {"error": "that file is not a photo"})
+            # the phone app retries after a dropped connection: the same photo id is stored once
+            pid = (q.get("id") or [""])[0][:64]
+            with server.lock:
+                if pid and pid in server.seen:
+                    return self._json(200, {**server.seen[pid], "duplicate": True})
+                try:
+                    fb = server.session.add(data, mode)
+                except ValueError:
+                    return self._json(400, {"error": "that file is not a photo"})
+                if pid:
+                    server.seen[pid] = fb
             self._json(200, fb)
 
     return H

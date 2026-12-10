@@ -106,3 +106,60 @@ def test_phone_page_shoots_by_itself_with_live_camera():
                 b.close()
         finally:
             srv.stop()
+
+
+def test_phone_app_keeps_photos_offline_and_sends_them_once():
+    """The installable app (docs/capture) pairs through the link, keeps photos on the phone
+    while offline and sends each one exactly once when the connection returns."""
+    import functools
+    import http.server
+    import threading
+    from urllib.parse import quote
+    import pytest
+    pw = pytest.importorskip("playwright.sync_api")
+    import src.capture_server as cs
+
+    class Q(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+    root = str(Path(__file__).resolve().parents[1] / "docs" / "capture")
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=root))
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    origin = f"http://localhost:{web.server_address[1]}"
+    old = cs.APP_ORIGIN, cs.APP_URL
+    cs.APP_ORIGIN, cs.APP_URL = origin, origin + "/"
+    with tempfile.TemporaryDirectory() as td:
+        srv = cs.CaptureServer(LiveCapture(td + "/live"), host="127.0.0.1").start()
+        try:
+            link = f"{origin}/#s={quote(f'https://127.0.0.1:{srv.port}', safe='')}&t={srv.token}"
+            with pw.sync_playwright() as p:
+                try:
+                    b = p.chromium.launch(args=["--use-fake-device-for-media-stream",
+                                                "--use-fake-ui-for-media-stream"])
+                except Exception:
+                    pytest.skip("no browser installed")
+                ctx = b.new_context(ignore_https_errors=True, permissions=["camera"])
+                pg = ctx.new_page()
+                pg.goto(link); pg.click("#go")
+
+                def wait(cond, t=25):
+                    end = time.time() + t
+                    while time.time() < end and not cond():
+                        time.sleep(0.4)
+                    return cond()
+                assert wait(lambda: len(srv.session.shots) >= 1)
+                n = len(srv.session.shots)
+                ctx.set_offline(True)
+                for _ in range(3):
+                    pg.click("#shutter"); time.sleep(0.7)
+                time.sleep(2)
+                assert len(srv.session.shots) == n
+                assert "3 waiting" in pg.inner_text("#count")
+                ctx.set_offline(False)
+                assert wait(lambda: len(srv.session.shots) == n + 3)
+                time.sleep(4)
+                assert len(srv.session.shots) == n + 3          # no duplicates
+                b.close()
+        finally:
+            srv.stop(); web.shutdown()
+            cs.APP_ORIGIN, cs.APP_URL = old
