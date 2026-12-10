@@ -87,13 +87,14 @@ def object_splats(sp: Dict[str, np.ndarray], rec: Reconstruction, keep: float = 
 
 
 def make_quick_preview(rec: Reconstruction, out_dir: str, *, frames: int = 48, width: int = 560,
-                       progress: Optional[Callable[[float, str], None]] = None) -> dict:
+                       dense=None, progress: Optional[Callable[[float, str], None]] = None) -> dict:
     """Aligned capture → turntable frames + quick splat file + standalone viewer."""
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     p = progress or (lambda f, m: None)
     p(0.02, "Quick dense cloud…")
-    dense = densify(rec, max_side=800, per_image=2, step=1, voxels_across=700, refine=False,
-                    progress=lambda f, m: p(0.02 + 0.38 * f, m))
+    if dense is None:
+        dense = densify(rec, max_side=800, per_image=2, step=1, voxels_across=700, refine=False,
+                        progress=lambda f, m: p(0.02 + 0.38 * f, m))
     with tempfile.TemporaryDirectory() as td:
         export_colmap(rec, td)
         write_ply(str(Path(td) / "dense_points.ply"), dense)

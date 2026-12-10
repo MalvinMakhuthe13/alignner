@@ -545,6 +545,34 @@ with t_inspect:
         st.dataframe(rows, hide_index=True, height=320, **FULL)
         st.caption("Coverage = how much of the frame has matched points. Low coverage or high error images are the first to re-shoot or leave out.")
 
+        st.subheader("✨ Quick client preview")
+        st.caption("A fast spin-around preview of this alignment to show a client (a few minutes on the CPU; uses "
+                   "the dense cloud from ④ Scene if you built one). The full-quality model still comes from "
+                   "⑤ Export → Brush or ⑥ Make splats.")
+        if st.button("Make quick preview", key="ins_pv"):
+            from src.quick_preview import make_quick_preview
+            bar = st.progress(0.0, "Starting…")
+            try:
+                ss["inspect_preview"] = make_quick_preview(
+                    rec, str(Path(ss.get("workdir") or tempfile.mkdtemp()) / "quick_preview"), dense=ss.get("dense"),
+                    progress=lambda f, m: bar.progress(min(1.0, f), m))
+            except Exception as e:
+                st.error(f"Preview failed: {e}")
+        pv = ss.get("inspect_preview")
+        if pv and Path(pv["dir"]).exists():
+            frames = sorted(Path(pv["dir"]).glob("frame_*.jpg"))
+            if frames:
+                k = st.slider("Spin", 0, len(frames) - 1, 0, key="ins_pv_k")
+                st.image(str(frames[k]), **FULL)
+                d1, d2 = st.columns(2)
+                d1.download_button("⬇️ Viewer to send the client (.html)", Path(pv["html"]).read_bytes(),
+                                   "quick_preview.html", "text/html", key="ins_pv_html")
+                d2.download_button("⬇️ Quick splats (.ply)", Path(pv["ply"]).read_bytes(),
+                                   "quick_preview_splats.ply", key="ins_pv_ply")
+                if DESKTOP and st.button("📂 Open the viewer in the browser", key="ins_pv_open"):
+                    import webbrowser
+                    webbrowser.open(Path(pv["html"]).resolve().as_uri())
+
 with t_scene:
     rec = ss.get("rec")
     if not rec:
