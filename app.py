@@ -689,6 +689,59 @@ with t_scene:
             st.rerun()
         st.plotly_chart(scene_figure(rec, True, True, 40000, 1.6, ss.get("dense")), key="scene_tab_chart", **FULL)
 
+        # ── mask the main object (the product) once → cut out in every photo
+        st.markdown("**🎯 Mask the main object**")
+        st.caption("Drag a box round the product on one photo. Alignner finds it in 3D (minus the table or "
+                   "ground it stands on) and cuts it out of every photo, back and sides included. The export "
+                   "then gives Brush transparent-background photos of just the product. Works best after the "
+                   "dense cloud above.")
+        from src.masking import views_of, masks_from_3d, overlay as mask_overlay
+        vs = views_of(rec)
+        names = [Path(p_).name for p_ in vs.paths]
+        pick = st.selectbox("Photo to mark", range(len(names)), format_func=lambda k: names[k], key="mask_pick")
+        img_full = cv2.imread(vs.paths[pick])[:, :, ::-1]
+        sc_ = 900 / max(img_full.shape[:2])
+        small = cv2.resize(img_full, None, fx=sc_, fy=sc_, interpolation=cv2.INTER_AREA)
+        figm = go.Figure(go.Image(z=small))
+        figm.update_layout(dragmode="select", margin=dict(l=0, r=0, t=0, b=0), height=int(small.shape[0] * 0.8),
+                           xaxis=dict(visible=False), yaxis=dict(visible=False))
+        ev = st.plotly_chart(figm, key=f"mask_box_{pick}", on_select="rerun", selection_mode="box", **FULL)
+        box = None
+        try:
+            bx = ev.selection.box[0] if ev and ev.selection and ev.selection.box else None
+            if bx:
+                xs, ys = sorted(bx["x"]), sorted(bx["y"])
+                box = (xs[0] / sc_, ys[0] / sc_, xs[1] / sc_, ys[1] / sc_)
+        except (AttributeError, KeyError, IndexError, TypeError):
+            box = None
+        st.caption("Drag on the photo to draw the box." if box is None else
+                   f"Box: {int(box[2] - box[0])}×{int(box[3] - box[1])} px on {names[pick]}")
+        if st.button("Find it in all photos", type="primary", disabled=box is None, key="mask_go"):
+            pts = ss["dense"].points.astype(np.float64) if ss.get("dense") is not None else \
+                np.array([t_.xyz for t_ in rec.points])
+            bar = st.progress(0.0, "Finding the object…")
+            try:
+                masks, obj = masks_from_3d(vs, pts, pick, box, return_points=True,
+                                           progress=lambda f, m: bar.progress(min(1.0, f), m))
+                ss["object_masks"] = masks; ss["object_points"] = obj; ss["object_use"] = True
+                ss.pop("export_zip", None)
+            except Exception as e:
+                st.error(f"Couldn't find the object: {e}")
+        if ss.get("object_masks"):
+            masks = ss["object_masks"]
+            found = sum(1 for m_ in masks.values() if m_.mean() > 0.002)
+            st.success(f"Product found in {found}/{len(masks)} photos ({len(ss['object_points']):,} 3D points).")
+            ss["object_use"] = st.toggle("Use the cut-outs (export, Brush: product only)", ss.get("object_use", True),
+                                         key="mask_use")
+            shown = list(masks)[:: max(1, len(masks) // 18)][:18]
+            cols = st.columns(6)
+            for k, p_ in enumerate(shown):
+                cols[k % 6].image(mask_overlay(p_, masks[p_], side=260), caption=Path(p_).name, **FULL)
+            if st.button("Clear the mask", key="mask_clear"):
+                for k in ("object_masks", "object_points", "object_use"):
+                    ss.pop(k, None)
+                st.rerun()
+
 with t_export:
     rec = ss.get("rec")
     if not rec:
@@ -716,6 +769,24 @@ with t_export:
                 shutil.rmtree(out_dir)
             with st.spinner("Writing COLMAP model and images…"):
                 extra, binfo = None, None
+                rec_out = rec
+                if ss.get("object_masks") and ss.get("object_use"):
+                    # product only: cut-out photos (transparent background) and only the
+                    # product's points, so Brush trains on nothing else
+                    from src.masking import write_cutouts, keep_near, object_spacing
+                    cut = write_cutouts(ss["object_masks"], str(Path(ss["workdir"]) / "cutouts"))
+                    rec_out = copy.deepcopy(rec)
+                    for v in rec_out.views:
+                        v.path = cut.get(v.path, v.path)
+                    obj = ss["object_points"]; rad = 3 * object_spacing(obj) or 1e-3
+                    if rec_out.points:
+                        keep = keep_near(np.array([t_.xyz for t_ in rec_out.points]), obj, rad)
+                        rec_out.points = [t_ for t_, k_ in zip(rec_out.points, keep) if k_]
+                    if dense is not None:
+                        km = keep_near(dense.points.astype(np.float64), obj, rad)
+                        dense = DenseCloud(points=dense.points[km], colors=dense.colors[km],
+                                           support=dense.support[km], pairs_used=dense.pairs_used)
+                rec_main, rec = rec, rec_out
                 if start.startswith("Brush"):
                     try:
                         bp, bc, binfo = brush_cloud(rec, dense, target=target)
@@ -733,6 +804,7 @@ with t_export:
                     else:
                         recolor_points(rec, corr)
                 info = export_colmap(rec, str(out_dir), extra_points=extra, color_correction=corr)
+                rec = rec_main
                 if corr:
                     info["colour"] = cinfo
                 if binfo:
