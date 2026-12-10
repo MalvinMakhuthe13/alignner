@@ -228,8 +228,120 @@ def set_rec(rec, out_dir):
 
 
 # ─────────────────────────────────────────── tabs
-t_in, t_align, t_inspect, t_scene, t_export, t_splat, t_clean = st.tabs(
-    ["① Inputs", "② Align", "③ Inspect", "④ Scene", "⑤ Export", "⑥ Make splats", "⑦ Clean splats"])
+t_live, t_in, t_align, t_inspect, t_scene, t_export, t_splat, t_clean = st.tabs(
+    ["⓪ Live capture", "① Inputs", "② Align", "③ Inspect", "④ Scene", "⑤ Export", "⑥ Make splats", "⑦ Clean splats"])
+
+
+def _dome_figure(stt):
+    fig = go.Figure()
+    radii = [(0.62, 1.0), (0.3, 0.6), (0.0, 0.28)]
+    for (r0, r1), band in zip(radii, stt["dome"]):
+        n = len(band["sectors"])
+        fig.add_trace(go.Barpolar(
+            r=[r1 - r0] * n, base=[r0] * n, theta=[(k + 0.5) * 360 / n for k in range(n)], width=[360 / n - 2] * n,
+            marker_color=["#c8ff00" if c >= 2 else "#7a9a00" if c == 1 else "#2a2f37" for c in band["sectors"]],
+            hovertext=[f"{band['lo']:.0f}–{band['hi']:.0f}° up · {c} photo(s)" for c in band["sectors"]],
+            hoverinfo="text", showlegend=False))
+    if stt.get("last"):
+        el = stt["last"]["el"]
+        fig.add_trace(go.Scatterpolar(r=[0.81 if el < 25 else 0.45 if el < 55 else 0.14], theta=[stt["last"]["az"]],
+                                      mode="markers", marker=dict(size=13, color="white", line=dict(color="#111", width=2)),
+                                      hoverinfo="skip", showlegend=False))
+    fig.update_layout(polar=dict(bgcolor="rgba(0,0,0,0)", radialaxis=dict(visible=False, range=[0, 1]),
+                                 angularaxis=dict(visible=False, rotation=90, direction="clockwise")),
+                      paper_bgcolor="rgba(0,0,0,0)", margin=dict(l=10, r=10, t=10, b=10), height=330)
+    return fig
+
+
+with t_live:
+    st.markdown('<div class="an-step">Shoot with your phone and watch coverage fill in. Every photo is checked as it '
+                'arrives (sharp? overlapping?), the set is re-aligned in the background, and the dome shows which '
+                'angles are still missing. Phone and laptop must be on the same Wi-Fi.</div>', unsafe_allow_html=True)
+    srv = ss.get("live_server")
+    if srv is None:
+        c1, c2 = st.columns([1, 2])
+        has_inside = c1.toggle("Object has an inside to capture", False,
+                               help="Bags, caps, cups, boxes, car interiors: adds an Inside pass to the score.")
+        if c1.button("📱 Start live capture", type="primary"):
+            from src.live import LiveCapture
+            from src.capture_server import CaptureServer
+            tmp = Path(tempfile.mkdtemp(prefix="alignner_live_"))
+            sess = LiveCapture(str(tmp / "input"), has_inside=has_inside)
+            try:
+                srv = CaptureServer(sess, port=8765)
+            except OSError:
+                srv = CaptureServer(sess, port=0)
+            ss["live_server"] = srv.start(); ss["live_dir"] = str(tmp)
+            st.rerun()
+        c2.caption("Tip: walk round the object in small steps (about 15° each), keep it centred, then do a "
+                   "lower and a higher ring. Use Close-up for dark or plain parts and Inside for openings.")
+    else:
+        sess = srv.session
+        c1, c2 = st.columns([1, 2])
+        with c1:
+            import streamlit.components.v1 as components
+            components.html(f"""
+              <div id="q" style="background:#fff;padding:10px;border-radius:10px;width:220px"></div>
+              <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+              <script>new QRCode(document.getElementById('q'),{{text:{json.dumps(srv.url)},width:200,height:200}});</script>""",
+                            height=250)
+        with c2:
+            st.markdown("**Scan with your phone camera**, or open this on the phone:")
+            st.code(srv.url, language=None)
+            st.caption("If nothing loads: check both are on the same Wi-Fi, and allow Python on *private networks* "
+                       "if Windows asks. Only someone with this link can send photos; it stops when you end the session.")
+
+        def live_panel():
+            stt = sess.status(points=15000)
+            m = st.columns(4)
+            m[0].metric("Capture score", f"{stt['score']}/100", stt["grade"], delta_color="off")
+            m[1].metric("Photos", stt["photos"])
+            m[2].metric("Placed", stt["placed"])
+            m[3].metric("Re-align", "updating…" if stt["solving"] else f"{stt['solve_seconds']} s")
+            st.info("**Next:** " + stt["next"])
+            d1, d2 = st.columns([1, 1.4])
+            with d1:
+                st.plotly_chart(_dome_figure(stt), key="live_dome", **FULL)
+                st.caption("Seen from above: outer ring low, centre top. Bright = 2+ sharp photos, white dot = last photo.")
+                st.dataframe([{"Part": k.capitalize(), "Done": f"{v['value']:.0%}", "Weight": v["weight"]}
+                              for k, v in stt["parts"].items()], hide_index=True, **FULL)
+            with d2:
+                if stt.get("points"):
+                    P = np.array(stt["points"]); C = np.array(stt["colors"]); cams = np.array(stt["cameras"])
+                    fig = go.Figure([go.Scatter3d(x=P[:, 0], y=P[:, 1], z=P[:, 2], mode="markers",
+                                                  marker=dict(size=1.6, color=[f"rgb({r},{g},{b})" for r, g, b in C]),
+                                                  hoverinfo="skip", name="points"),
+                                     go.Scatter3d(x=cams[:, 0], y=cams[:, 1], z=cams[:, 2], mode="markers",
+                                                  marker=dict(size=4, color=ACCENT), name="photos")])
+                    fig.update_layout(scene=dict(aspectmode="data", xaxis_visible=False, yaxis_visible=False,
+                                                 zaxis_visible=False, bgcolor="#0d0f12"),
+                                      paper_bgcolor="rgba(0,0,0,0)", margin=dict(l=0, r=0, t=0, b=0), height=420,
+                                      showlegend=False, uirevision="live")
+                    st.plotly_chart(fig, key="live_pts", **FULL)
+                elif stt.get("error") and stt["photos"] >= 3:
+                    st.caption("Not enough overlap yet to place the photos — keep shooting in small steps.")
+            bad = [s_ for s_ in stt["shots"] if s_["issues"] or (stt["solves"] and not s_["placed"])]
+            if bad:
+                st.caption("Photos to retake: " + ", ".join(
+                    f"#{s_['i'] + 1} ({s_['issues'][0] if s_['issues'] else 'not placed'})" for s_ in bad[-8:]))
+
+        frag = getattr(st, "fragment", None)
+        if frag is not None:
+            frag(run_every=3)(live_panel)()
+        else:
+            live_panel(); st.button("Refresh")
+        b1, b2 = st.columns(2)
+        if b1.button("✅ Use these photos → ② Align", type="primary", disabled=len(sess.shots) < 3):
+            paths = [s_.path for s_ in sess.shots]
+            srv.stop(); ss.pop("live_server", None)
+            ss["inputs"] = paths
+            ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
+            ss["workdir"] = ss["live_dir"]
+            for k in ("rec", "rec_aligned", "out_dir"):
+                ss.pop(k, None)
+            st.success(f"{len(paths)} photos sent to ① Inputs — go to ② Align (use Normal or High quality).")
+        if b2.button("Stop session"):
+            srv.stop(); ss.pop("live_server", None); st.rerun()
 
 with t_in:
     st.markdown('<div class="an-step">Add the photos (or a video) of one subject or site. 60–80 % overlap between neighbouring shots works best.</div>', unsafe_allow_html=True)
