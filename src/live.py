@@ -112,10 +112,11 @@ class Shot:
 class LiveCapture:
     """One capture session. Thread-safe: add() from any thread, a worker re-solves."""
 
-    def __init__(self, folder: str, *, has_inside: bool = False, max_features: int = 6000,
+    def __init__(self, folder: str, *, has_inside: bool = False, span: float = 360, max_features: int = 6000,
                  feature_max_side: int = 1600, min_new: int = 1):
         self.folder = Path(folder); self.folder.mkdir(parents=True, exist_ok=True)
         self.has_inside = has_inside
+        self.span = span
         self.shots: List[Shot] = []
         self.rec: Optional[Reconstruction] = None
         self.solving = False
@@ -275,7 +276,7 @@ class LiveCapture:
                   "has_inside": self.has_inside,
                   "shots": [{"i": k, "mode": s.mode, "ok": s.check["ok"], "issues": s.check["issues"],
                              "placed": s.placed, "sharpness": round(s.check["sharpness"])} for k, s in enumerate(shots)]}
-        st.update(coverage(shots, rec, self.has_inside))
+        st.update(coverage(shots, rec, self.has_inside, self.span))
         if points and rec is not None:
             P = np.array([t.xyz for t in rec.points]) if rec.points else np.zeros((0, 3))
             C = np.array([t.color for t in rec.points]) if rec.points else np.zeros((0, 3))
@@ -322,8 +323,21 @@ def _angles(c, centre, up, ref, side):
     return az, el, r
 
 
-def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool) -> dict:
-    """Dome coverage, capture score (0–100) and the next thing to do."""
+def _active(n: int, centre_az: float, span: float) -> List[bool]:
+    """Which of n sectors lie inside the arc you mean to cover (span° around centre_az)."""
+    if span >= 359:
+        return [True] * n
+    out = []
+    for k in range(n):
+        mid = (k + 0.5) * 360 / n
+        d = abs((mid - centre_az + 180) % 360 - 180)
+        out.append(d <= span / 2 + 0.5 * 360 / n * 0.5)
+    return out
+
+
+def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool, span: float = 360) -> dict:
+    """Dome coverage, capture score (0–100) and the next thing to do. span: the arc you
+    mean to cover (360 = all round; 180 = half; 90 = front only, e.g. a TV on a wall)."""
     by_path = {s.path: s for s in shots}
     dome = [{"lo": lo, "hi": hi, "sectors": [0] * n} for lo, hi, n in BANDS]
     inside = [0] * INSIDE_SECTORS
@@ -350,6 +364,11 @@ def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool)
                     break
             if el < BANDS[0][0]:
                 dome[0]["sectors"][int(az // 30) % 12] += 1
+        # the arc to cover is centred on where the photos actually are
+        azs = [_angles(camera_center(v), centre, up, ref, side)[0] for v in outside_views or placed_views]
+        if azs:
+            cm = math.degrees(math.atan2(np.mean(np.sin(np.radians(azs))), np.mean(np.cos(np.radians(azs)))))
+            out["span_centre"] = cm % 360
         last = next((v for v in reversed(placed_views) if v.path == shots[-1].path), None)
         if last is None and placed_views:
             last = max(placed_views, key=lambda v: v.path)
@@ -361,8 +380,18 @@ def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool)
     n = len(shots)
     placed = len(placed_views)
     sharp = sum(1 for s in shots if s.check["ok"])
-    band_cov = [sum(1 for c in b["sectors"] if c) / len(b["sectors"]) for b in dome]
-    cov = 0.45 * band_cov[0] + 0.4 * band_cov[1] + 0.15 * band_cov[2]
+    cz = out.get("span_centre", 0.0)
+    for b in dome:
+        b["active"] = _active(len(b["sectors"]), cz, span)
+    if span < 359:
+        dome[2]["active"] = [False] * len(dome[2]["sectors"])        # no top ring for a part view
+    band_cov = []
+    for b in dome:
+        act = [c for c, a in zip(b["sectors"], b["active"]) if a]
+        band_cov.append(sum(1 for c in act if c) / len(act) if act else 1.0)
+    cov = (0.45 * band_cov[0] + 0.4 * band_cov[1] + 0.15 * band_cov[2]) if span >= 359 else \
+        (0.35 * band_cov[0] + 0.65 * band_cov[1])
+    out["span"] = span
     depth = 0.0
     if rec is not None and rec.points:
         depth = min(1.0, (rec.stats()["mean_track_length"] or 0) / 3.0)
@@ -387,11 +416,11 @@ def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool)
     out["grade"] = ("Ready — capture is complete" if score >= 85 else "Good — fill the last gaps" if score >= 70
                     else "Getting there" if score >= 40 else "Keep going")
     out["placed"] = placed
-    out["next"] = _next_step(shots, out, band_cov, close, has_inside, rec is not None)
+    out["next"] = _next_step(shots, out, band_cov, close, has_inside, rec is not None, span)
     return out
 
 
-def _next_step(shots, cov, band_cov, close, has_inside, solved) -> str:
+def _next_step(shots, cov, band_cov, close, has_inside, solved, span: float = 360) -> str:
     if not shots:
         return "Start anywhere: put the object in the middle and take the first photo."
     last = shots[-1]
@@ -402,7 +431,7 @@ def _next_step(shots, cov, band_cov, close, has_inside, solved) -> str:
     if not solved:
         return "Keep going in small steps around the object."
     names = {0: "low (camera near the object's base)", 1: "middle height", 2: "high (looking down)"}
-    for b in (1, 0, 2):
+    for b in ((1, 0, 2) if span >= 359 else (1, 0)):
         if band_cov[b] < 0.8:
             sectors = cov["dome"][b]["sectors"]
             n = len(sectors)
@@ -412,16 +441,19 @@ def _next_step(shots, cov, band_cov, close, has_inside, solved) -> str:
                 lvl = cov["last"]["el"]
                 lo, hi = cov["dome"][b]["lo"], cov["dome"][b]["hi"]
                 if not (lo <= lvl < hi):
-                    return (f"Go {'lower' if lvl >= hi else 'higher'} ({names[b]}) and walk round at that "
-                            f"height in small steps.")
-                gaps = [k for k in range(n) if not sectors[k] and k != here]
+                    return (f"Go {'lower' if lvl >= hi else 'higher'} ({names[b]}) and "
+                            + ("walk round at that height in small steps." if span >= 359 else
+                               "sweep across the front at that height in small steps."))
+                act = cov["dome"][b].get("active") or [True] * n
+                gaps = [k for k in range(n) if not sectors[k] and k != here and act[k]]
                 if gaps:
                     k = min(gaps, key=lambda g: min((g - here) % n, (here - g) % n))
                     steps = (k - here) % n
                     turn = "right" if steps <= n // 2 else "left"
                     deg = round(min(steps, n - steps) * 360 / n)
                     return f"Move {turn} about {deg}°: the {names[b]} ring has a gap there."
-            return f"Fill the {names[b]} ring: walk round at that height."
+            return (f"Fill the {names[b]} ring: walk round at that height." if span >= 359 else
+                    f"Fill the {names[b]} row: sweep across the front at that height.")
     if close < 4:
         return "Take 4–6 close-ups of details and dark or plain areas (switch to Close-up)."
     if has_inside and sum(1 for c in cov["inside"] if c) < INSIDE_SECTORS * 0.75:

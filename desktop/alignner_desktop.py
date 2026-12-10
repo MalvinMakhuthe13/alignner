@@ -210,6 +210,23 @@ def update_by_download(splash: Splash) -> None:
         shutil.rmtree(tmp.parent, ignore_errors=True)
 
 
+def _git_head() -> str:
+    code, out = run(["git", "rev-parse", "HEAD"], 10) if shutil.which("git") else (1, "")
+    return out.strip() if code == 0 else ""
+
+
+def _kill(pid: int) -> None:
+    if pid <= 0:
+        return
+    try:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=NO_WINDOW)
+        else:
+            os.kill(pid, 15)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def relaunch() -> None:
     """The launcher itself was updated: start the new one and leave."""
     log("launcher updated: restarting it")
@@ -301,15 +318,30 @@ def main(argv=None) -> int:
     ap.add_argument("--exit-after-start", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
 
-    # Already open? Just bring up another window on it.
+    # Already open? Bring up another window on it, unless a newer version is out: then
+    # stop the old server so this start updates (otherwise a server left running in the
+    # background would keep serving the old version forever).
     try:
         st = json.loads(STATE.read_text())
         if healthy(st["url"], a.health_path):
-            log("already running at " + st["url"])
-            if not a.no_window:
-                if not browser_app_window(st["url"]):
-                    webbrowser.open(st["url"])
-            return 0
+            newer = False
+            if not os.environ.get("ALIGNNER_NO_UPDATE"):
+                sha = latest_sha()
+                have = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else ""
+                newer = bool(sha and have and sha != have) or bool(sha and (ROOT / ".git").exists()
+                                                                    and _git_head() not in ("", sha))
+            if not newer:
+                log("already running at " + st["url"])
+                if not a.no_window:
+                    if not browser_app_window(st["url"]):
+                        webbrowser.open(st["url"])
+                return 0
+            log("newer version available: stopping the running Alignner to update")
+            _kill(int(st.get("pid") or 0))
+            for _ in range(20):
+                if not healthy(st["url"], a.health_path):
+                    break
+                time.sleep(0.5)
     except Exception:
         pass
 

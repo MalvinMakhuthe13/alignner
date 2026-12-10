@@ -210,3 +210,21 @@ def test_quick_preview_from_a_live_session():
             assert Path(info["html"]).stat().st_size > 10_000 and Path(info["ply"]).exists()
         finally:
             srv.stop()
+
+
+def test_front_only_goal_scores_only_the_front():
+    """A TV on a wall: covering just the front arc counts as complete coverage there, and
+    the guidance never asks to walk round the back."""
+    with tempfile.TemporaryDirectory() as td:
+        paths, _, _ = make_scene(td + "/img", n=24)
+        front = paths[:6]                                   # ~90° of the orbit
+        full = LiveCapture(td + "/a")
+        part = LiveCapture(td + "/b", span=90)
+        for p in front:
+            full.add(Path(p).read_bytes()); part.add(Path(p).read_bytes())
+        full.solve(); part.solve()
+        f, p_ = full.status(), part.status()
+        assert p_["parts"]["coverage"]["value"] > 2 * f["parts"]["coverage"]["value"]
+        assert p_["score"] > f["score"]
+        assert "walk round" not in p_["next"]
+        assert not any(p_["dome"][2]["active"])

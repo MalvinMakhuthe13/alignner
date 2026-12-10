@@ -160,25 +160,33 @@ def _shots(grays: List[np.ndarray], colors: List[np.ndarray], allm: np.ndarray) 
 
 
 def _overlay_mask(grays: List[np.ndarray], allm: np.ndarray, shots, win: int = 6, static_px: float = 4.0):
-    """Burned-in overlays (channel logo, lower-thirds, black bars, captions) stay put on
-    screen while the picture moves under them. Pixels that are still in many windows of
-    moving footage are overlay. Returns a 0/1 mask (1 = overlay) at analysis size, or None."""
+    """Burned-in overlays (channel logo, watermark, frames, black bars) stay put on screen
+    *and look the same in shot after shot* while the picture moves under them. A car in a
+    tracking shot also stays put on screen, but only within that shot and looking
+    different from shot to shot, so it is never taken for an overlay.
+    Returns a 0/1 mask (1 = overlay) at analysis size, or None."""
     h, w = grays[0].shape
-    freq = np.zeros((h, w), np.float32); n = 0
+    per_shot = []                                      # (still map, look) of each moving shot
     for a, b in shots:
+        still = np.zeros((h, w), np.float32); n = 0
         for k in range(a, b - win + 1, win // 2):
-            if np.median(allm[k + 1:k + win]) < 1.0:          # camera not moving: says nothing
+            if np.median(allm[k + 1:k + win]) < 1.0:      # camera not moving: says nothing
                 continue
             st = np.stack(grays[k:k + win]).astype(np.float32).std(axis=0)
-            freq += st < static_px; n += 1
-    if n < 3:
+            still += st < static_px; n += 1
+        if n >= 1:
+            per_shot.append((still / n > 0.6, np.median(np.stack(grays[a:b]), axis=0).astype(np.float32)))
+    if len(per_shot) < 3:
         return None
-    # still AND with edges: text, logos, frames, bar edges (plain sky or walls are still too,
-    # but have no edges and give no features anyway)
-    ref = np.median(np.stack(grays[::max(1, len(grays) // 40)]), axis=0).astype(np.float32)
+    still_share = np.mean([m for m, _ in per_shot], axis=0)
+    looks = np.stack([g for _, g in per_shot])
+    # same look wherever it is still: compare each shot's look with the typical look
+    typical = np.median(looks, axis=0)
+    same = np.mean([(np.abs(g - typical) < 14) & m for m, g in per_shot], axis=0)
+    ref = typical
     edge = cv2.magnitude(cv2.Sobel(ref, cv2.CV_32F, 1, 0), cv2.Sobel(ref, cv2.CV_32F, 0, 1)) > 40
     edge = cv2.dilate(edge.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
-    m = ((freq / n > 0.4) & edge).astype(np.uint8)
+    m = ((still_share > 0.4) & (same > 0.35) & edge).astype(np.uint8)
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
     m = cv2.dilate(m, np.ones((9, 9), np.uint8))
