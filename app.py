@@ -267,16 +267,31 @@ with t_live:
         c1, c2 = st.columns([1, 2])
         has_inside = c1.toggle("Object has an inside to capture", False,
                                help="Bags, caps, cups, boxes, car interiors: adds an Inside pass to the score.")
+        reach = c1.radio("Phone connects over", ["Same Wi-Fi", "Anywhere (mobile data)"], horizontal=True,
+                         help="Anywhere: the phone reaches this computer over the internet through a free, "
+                              "temporary Cloudflare link (no account). Photos go straight to this computer; "
+                              "they are not stored in the cloud. Uses the phone's data.")
         if c1.button("📱 Start live capture", type="primary"):
             from src.live import LiveCapture
             from src.capture_server import CaptureServer
             tmp = Path(tempfile.mkdtemp(prefix="alignner_live_"))
             sess = LiveCapture(str(tmp / "input"), has_inside=has_inside)
+            anywhere = reach.startswith("Anywhere")
+            host = "127.0.0.1" if anywhere else "0.0.0.0"     # anywhere: only the tunnel can reach it
             try:
-                srv = CaptureServer(sess, port=8765)
+                srv = CaptureServer(sess, port=8765, host=host)
             except OSError:
-                srv = CaptureServer(sess, port=0)
-            ss["live_server"] = srv.start(); ss["live_dir"] = str(tmp)
+                srv = CaptureServer(sess, port=0, host=host)
+            srv.start()
+            if anywhere:
+                bar = st.progress(0.0, "Opening the internet link…")
+                try:
+                    srv.open_to_internet(progress=lambda f, m: bar.progress(min(1.0, f), m))
+                except Exception as e:
+                    srv.stop()
+                    st.error(f"Couldn't open the internet link ({e}). Use *Same Wi-Fi* or the phone's hotspot.")
+                    st.stop()
+            ss["live_server"] = srv; ss["live_dir"] = str(tmp)
             st.rerun()
         c2.caption("Tip: walk round the object in small steps (about 15° each), keep it centred, then do a "
                    "lower and a higher ring. Use Close-up for dark or plain parts and Inside for openings.")
@@ -293,7 +308,10 @@ with t_live:
         with c2:
             st.markdown("**Scan with your phone camera**, or open this on the phone:")
             st.code(srv.url, language=None)
-            st.caption("**First time only:** the phone warns that the connection isn't private (Alignner makes its own "
+            if srv.tunnel is not None:
+                st.caption("🌍 **Anywhere link:** works over mobile data from any location, with a normal secure "
+                           "connection (no warning). It changes every session and stops when you end it.")
+            st.caption("**First time only (Wi-Fi link):** the phone warns that the connection isn't private (Alignner makes its own "
                        "certificate, because phones only allow the camera over HTTPS). Tap *Advanced → Proceed*. "
                        "Then hold the phone up and move slowly round the object: with *Auto shoot* on, a photo is "
                        "taken each time you've moved to a new angle and the phone is steady; tap the shutter any time.")
