@@ -175,13 +175,15 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
             ss.append(float(structural_similarity(gt, ren, channel_axis=2, data_range=1.0)))
             m = alpha > 0.5                                         # where the splats actually draw
             cov.append(float(m.mean()))
+            pcv = 10 * np.log10(1.0 / max(float(np.mean((ren[m] - gt[m]) ** 2)), 1e-10)) if m.any() else 0.0
             if m.any():
-                pc.append(10 * np.log10(1.0 / max(float(np.mean((ren[m] - gt[m]) ** 2)), 1e-10)))
+                pc.append(pcv)
             row.append((ren * 255).astype(np.uint8)[:, :, ::-1])
-            per_view.append({"image": scene.names[i], "psnr": ps[-1], "ssim": ss[-1], "coverage": cov[-1]})
+            per_view.append({"image": scene.names[i], "psnr": ps[-1], "ssim": ss[-1], "psnr_covered": pcv,
+                             "coverage": cov[-1]})
             if progress:
                 progress(f"{name}: view {n + 1}/{len(test)}")
-        res[name] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "views": len(test), "splats": len(sp["xyz"]),
+        res[name] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "psnr_min": float(np.min(ps)), "ssim_min": float(np.min(ss)), "views": len(test), "splats": len(sp["xyz"]),
                      "psnr_covered": float(np.mean(pc)) if pc else 0.0, "coverage": float(np.mean(cov)),
                      "per_view": per_view}
         rows.append(row)

@@ -1424,6 +1424,33 @@ def _qvec(rvec) -> np.ndarray:
     return q / np.linalg.norm(q)
 
 
+def _inner_rect(cam: Camera) -> Tuple[int, int, int, int]:
+    """Largest axis-aligned rectangle (x0, y0, x1, y1) of the undistorted frame that holds
+    only real image pixels (no black border). Found by shrinking whichever edge still
+    touches the border, on a reduced-size validity mask."""
+    w, h = cam.width, cam.height
+    s = min(1.0, 700 / max(w, h))
+    sw, sh = max(8, int(round(w * s))), max(8, int(round(h * s)))
+    K = np.array([[cam.f * s, 0, cam.cx * s], [0, cam.f * s, cam.cy * s], [0, 0, 1]], np.float64)
+    mask = cv2.undistort(np.full((sh, sw), 255, np.uint8), K, np.array([cam.k, cam.k2, 0, 0], np.float64), None, K,)
+    valid = mask > 250
+    x0, y0, x1, y1 = 0, 0, sw, sh
+    while x1 - x0 > sw // 3 and y1 - y0 > sh // 3:
+        bad = {"top": int((~valid[y0, x0:x1]).sum()), "bottom": int((~valid[y1 - 1, x0:x1]).sum()),
+               "left": int((~valid[y0:y1, x0]).sum()), "right": int((~valid[y0:y1, x1 - 1]).sum())}
+        edge = max(bad, key=bad.get)
+        if bad[edge] == 0:
+            break
+        if edge == "top": y0 += 1
+        elif edge == "bottom": y1 -= 1
+        elif edge == "left": x0 += 1
+        else: x1 -= 1
+    # back to full resolution, one reduced pixel inside for safety
+    X0, Y0 = int(np.ceil((x0 + 1) / s)), int(np.ceil((y0 + 1) / s))
+    X1, Y1 = int(np.floor((x1 - 1) / s)), int(np.floor((y1 - 1) / s))
+    return max(0, X0), max(0, Y0), min(w, max(X1, X0 + 16)), min(h, max(Y1, Y0 + 16))
+
+
 def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: float = 0.005,
                   copy_images: bool = True, extra_points=None, color_correction=None) -> dict:
     """
@@ -1467,9 +1494,19 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
         seen.add(name.lower())
         names[v.id] = name
 
-    def undistorted_px(cam: Camera, px: np.ndarray) -> np.ndarray:
+    # Undistorting bends the frame, leaving black curved borders. Trainers (Brush, gsplat)
+    # treat those as real black pixels and grow junk at the edges, so crop every undistorted
+    # camera to its largest fully-valid rectangle (RealityScan's "inner region").
+    crop = {c: (_inner_rect(rec.cameras[c]) if undistort[c] else
+                (0, 0, rec.cameras[c].width, rec.cameras[c].height)) for c in used_cams}
+
+    def out_cam(c: int):
+        cam = rec.cameras[c]; x0, y0, x1, y1 = crop[c]
+        return x1 - x0, y1 - y0, cam.f, cam.cx - x0, cam.cy - y0
+
+    def undistorted_px(cam: Camera, px: np.ndarray, c: int) -> np.ndarray:
         n = undistort_points(cam, px)
-        return np.stack([cam.f * n[:, 0] + cam.cx, cam.f * n[:, 1] + cam.cy], axis=1)
+        return np.stack([cam.f * n[:, 0] + cam.cx - crop[c][0], cam.f * n[:, 1] + cam.cy - crop[c][1]], axis=1)
 
     if copy_images:
         for v in reg:
@@ -1483,6 +1520,8 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
                 if undistort[v.camera_id]:
                     K = cam.K()
                     img = cv2.undistort(img, K, np.array([cam.k, cam.k2, 0, 0], dtype=np.float64), None, K)
+                    x0, y0, x1, y1 = crop[v.camera_id]
+                    img = img[y0:y1, x0:x1]
                 if gb is not None:
                     from .color import apply_correction
                     img = apply_correction(img, gb)
@@ -1508,7 +1547,10 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
         kps = sorted(mapping)
         px = v.keypoints[kps] if kps else np.zeros((0, 2))
         if undistort[v.camera_id] and len(px):
-            px = undistorted_px(cam, px)
+            px = undistorted_px(cam, px, v.camera_id)
+            x0, y0, x1, y1 = crop[v.camera_id]
+            inside = (px[:, 0] >= 0) & (px[:, 1] >= 0) & (px[:, 0] < x1 - x0) & (px[:, 1] < y1 - y0)
+            px, kps = px[inside], [k for k, ok in zip(kps, inside) if ok]
         pts2d = [(float(px[n, 0]), float(px[n, 1]), mapping[k]) for n, k in enumerate(kps)]
         image_rows.append((img_id[v.id], _qvec(v.rvec), v.tvec, v.camera_id, names[v.id], pts2d, kps))
 
@@ -1524,8 +1566,8 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
         f.write("# Camera list with one line of data per camera:\n#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n")
         f.write(f"# Number of cameras: {len(used_cams)}\n")
         for c in used_cams:
-            cam = rec.cameras[c]
-            f.write(f"{c} PINHOLE {cam.width} {cam.height} {cam.f:.17g} {cam.f:.17g} {cam.cx:.17g} {cam.cy:.17g}\n")
+            w_, h_, f_, cx_, cy_ = out_cam(c)
+            f.write(f"{c} PINHOLE {w_} {h_} {f_:.17g} {f_:.17g} {cx_:.17g} {cy_:.17g}\n")
     with open(sp / "images.txt", "w") as f:
         f.write("# Image list with two lines of data per image:\n#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME\n"
                 "#   POINTS2D[] as (X, Y, POINT3D_ID)\n")
@@ -1549,9 +1591,9 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
     with open(sp / "cameras.bin", "wb") as f:
         f.write(struct.pack("<Q", len(used_cams)))
         for c in used_cams:
-            cam = rec.cameras[c]
-            f.write(struct.pack("<iiQQ", c, 1, cam.width, cam.height))  # model 1 = PINHOLE
-            f.write(struct.pack("<4d", cam.f, cam.f, cam.cx, cam.cy))
+            w_, h_, f_, cx_, cy_ = out_cam(c)
+            f.write(struct.pack("<iiQQ", c, 1, w_, h_))  # model 1 = PINHOLE
+            f.write(struct.pack("<4d", f_, f_, cx_, cy_))
     with open(sp / "images.bin", "wb") as f:
         f.write(struct.pack("<Q", len(image_rows)))
         for iid, q, t, c, name, p2d, _ in image_rows:
