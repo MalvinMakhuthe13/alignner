@@ -148,3 +148,38 @@ def make_video(path: str, kind: str = "orbit", n: int = 150, w: int = 960, h: in
         vw.write(img); gt.append(C)
     vw.release()
     return path, np.array(gt), K
+
+
+def make_edited_video(path: str, w: int = 960, h: int = 540, fps: int = 25):
+    """An 'edited review video' of the test object: three moving shots at different
+    zooms, a static talking-head shot in between, hard cuts, a burned-in channel logo
+    and changing subtitles. Returns the shots' ground-truth camera centres."""
+    shots = [  # (start angle, end angle, frames, focal) ; None = static unrelated shot
+        (0.0, 80.0, 60, 800.0), None, (130.0, 220.0, 60, 1100.0), (250.0, 340.0, 60, 650.0)]
+    vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    rng = np.random.default_rng(5)
+    talk = cv2.GaussianBlur((rng.random((h, w, 3)) * 255).astype(np.uint8), (0, 0), 25)
+    cv2.circle(talk, (w // 2, h // 2), h // 4, (90, 120, 200), -1)
+    gt, n = [], 0
+    subs = ["this car feels fast", "look at the wheels", "the interior is nice", "lets talk price"]
+    for s in shots:
+        frames = 40 if s is None else s[2]
+        for k in range(frames):
+            if s is None:
+                img = talk.copy()
+            else:
+                a0, a1, _, f = s
+                a = math.radians(a0 + (a1 - a0) * k / (frames - 1))
+                C = np.array([5.0 * math.cos(a), 5.0 * math.sin(a), 2.6])
+                R, t = look_at(C, (0, 0, 0.5))
+                K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]])
+                img = render(R, t, K, w, h)
+                gt.append(C)
+            # burned-in overlays: channel logo (static) + subtitles (change every 30 frames)
+            cv2.rectangle(img, (w - 190, 18), (w - 22, 70), (255, 255, 255), -1)
+            cv2.putText(img, "CARTV", (w - 178, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (20, 20, 220), 4)
+            cv2.putText(img, subs[(n // 30) % 4], (w // 2 - 200, h - 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+                        (255, 255, 255), 3)
+            vw.write(img); n += 1
+    vw.release()
+    return np.array(gt)

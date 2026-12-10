@@ -383,7 +383,7 @@ class IncrementalSfM:
                 results.append(r)
                 if not isinstance(r, str):
                     self._p(0.15 * (n + 1) / len(paths), f"Features {n + 1}/{len(paths)}: {len(r['pts'])} in {Path(path).name}")
-        self._split_lenses = self._own_lens(results)
+        self._split_lenses = self._own_lens(results, paths)
         for n, (path, r) in enumerate(zip(paths, results)):
             if isinstance(r, str):
                 self._note(r)
@@ -421,7 +421,14 @@ class IncrementalSfM:
             del cams[c]
         self._note(f"mixed sources: every photo refined with its own lens ({len(cams)} lenses)")
 
-    def _own_lens(self, results) -> bool:
+    @staticmethod
+    def _shot_of(path) -> Optional[str]:
+        """Shot tag of a frame from an edited video ("…_s03_0012.png" → "03")."""
+        import re
+        m = re.search(r"_s(\d{2})_\d{4}\.", str(path))
+        return m.group(1) if m else None
+
+    def _own_lens(self, results, paths=()) -> bool:
         """Should every photo get its own lens? Yes when asked, and in "auto" when the set
         clearly mixes sources: no lens data and three or more different image sizes."""
         if self.per_image_lens in (True, False):
@@ -429,6 +436,11 @@ class IncrementalSfM:
         ok = [r for r in results if not isinstance(r, str)]
         if len(ok) < 3 or self.focal_override:
             return False
+        # frames from several shots of an edited video: each shot can be zoomed differently.
+        # (Tested: one shared lens per shot settled on wrong zooms; a lens per frame, refined
+        # at the end, placed the cameras 2x more accurately.)
+        if len({self._shot_of(p_) for p_ in paths} - {None}) >= 2:
+            return True
         sizes = {(r["w"], r["h"]) for r in ok}
         no_exif = sum(1 for r in ok if not r["known"]) >= 0.8 * len(ok)
         return no_exif and len(sizes) >= 3
@@ -1339,7 +1351,8 @@ class IncrementalSfM:
         larger sets retry with them only if more than 5 % of photos weren't placed."""
         if self.affine_mode != "auto" or self.detector_name == "orb":
             return self._run(paths)
-        if len(paths) <= 10:
+        if len(paths) <= 10 or len({self._shot_of(p_) for p_ in paths} - {None}) >= 2:
+            # few photos, or shots of an edited video (big jumps between shots): wide-angle at once
             self.affine = True
             return self._run(paths)
         self.affine = False

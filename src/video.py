@@ -128,6 +128,65 @@ def _foreground_masks(colors: List[np.ndarray], thresh: float = 28.0) -> List[np
     return masks
 
 
+# ─────────────────────────────────────────────── edited footage (reviews, ads)
+
+
+def _shots(grays: List[np.ndarray], colors: List[np.ndarray], allm: np.ndarray) -> List[tuple]:
+    """Hard cuts: the picture changes all at once (colour histogram and pixels) and the
+    tracked features don't carry over. Returns [(start, end)) ranges of analysis frames."""
+    n = len(grays)
+    pix = np.zeros(n); corr = np.ones(n)
+    prev_h = None
+    for k, c in enumerate(colors):
+        hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+        hst = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
+        cv2.normalize(hst, hst)
+        if prev_h is not None:
+            corr[k] = cv2.compareHist(prev_h, hst, cv2.HISTCMP_CORREL)
+            pix[k] = float(np.mean(cv2.absdiff(grays[k], grays[k - 1])))
+        prev_h = hst
+    cuts = [0]
+    for k in range(1, n):
+        near = np.r_[pix[max(1, k - 6):k], pix[k + 1:k + 7]]
+        base = float(np.median(near)) if len(near) else 0.0
+        jump = allm[k] > max(15.0, 6 * float(np.median(np.r_[allm[max(1, k - 6):k], allm[k + 1:k + 7]] + 1e-6)))
+        # a cut: the picture jumps at once, far more than just before and after it
+        if (pix[k] > max(15.0, 2.5 * base) and (jump or corr[k] < 0.8 or pix[k] > 3.5 * base)) or \
+                (corr[k] < 0.55 and pix[k] > 18):
+            if k - cuts[-1] >= 2:
+                cuts.append(k)
+    cuts.append(len(grays))
+    return [(a, b) for a, b in zip(cuts[:-1], cuts[1:]) if b > a]
+
+
+def _overlay_mask(grays: List[np.ndarray], allm: np.ndarray, shots, win: int = 6, static_px: float = 4.0):
+    """Burned-in overlays (channel logo, lower-thirds, black bars, captions) stay put on
+    screen while the picture moves under them. Pixels that are still in many windows of
+    moving footage are overlay. Returns a 0/1 mask (1 = overlay) at analysis size, or None."""
+    h, w = grays[0].shape
+    freq = np.zeros((h, w), np.float32); n = 0
+    for a, b in shots:
+        for k in range(a, b - win + 1, win // 2):
+            if np.median(allm[k + 1:k + win]) < 1.0:          # camera not moving: says nothing
+                continue
+            st = np.stack(grays[k:k + win]).astype(np.float32).std(axis=0)
+            freq += st < static_px; n += 1
+    if n < 3:
+        return None
+    # still AND with edges: text, logos, frames, bar edges (plain sky or walls are still too,
+    # but have no edges and give no features anyway)
+    ref = np.median(np.stack(grays[::max(1, len(grays) // 40)]), axis=0).astype(np.float32)
+    edge = cv2.magnitude(cv2.Sobel(ref, cv2.CV_32F, 1, 0), cv2.Sobel(ref, cv2.CV_32F, 0, 1)) > 40
+    edge = cv2.dilate(edge.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+    m = ((freq / n > 0.4) & edge).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    m = cv2.dilate(m, np.ones((9, 9), np.uint8))
+    if m.mean() > 0.4 or not m.any():                       # whole frame "still": not overlays
+        return None
+    return m
+
+
 def _pick(motion: np.ndarray, sharp: np.ndarray, target: int, min_rel_sharp: float):
     cum = np.cumsum(motion)
     total = float(cum[-1])
@@ -161,10 +220,38 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
     grays, colors, idx, sharp, total, fps = _analyse(video_path, analysis_frames, analysis_side, pr)
     pr(0.45, "Measuring motion")
     allm, movm, static = _motion(grays)
-    tt = _is_turntable(allm, movm, static) if mode == "auto" else (mode == "turntable")
+    shots = _shots(grays, colors, allm)
+    footage = mode == "footage" or (mode == "auto" and len(shots) >= 2)
+    tt = (not footage) and (_is_turntable(allm, movm, static) if mode == "auto" else (mode == "turntable"))
     masks = _foreground_masks(colors) if tt else None
-    motion = movm if tt else allm
-    picked, skipped = _pick(motion, sharp, target, min_rel_sharp)
+    overlay = _overlay_mask(grays, allm, shots) if footage else None
+    shot_of = np.zeros(len(grays), int)
+    if footage:
+        # frames go to the shots where the camera really moves; still shots (talking
+        # heads, static beauty shots) get at most one; each cut starts afresh
+        picked, skipped = [], 0
+        mot = allm.copy()
+        for si, (a, b) in enumerate(shots):
+            shot_of[a:b] = si
+            mot[a] = 0.0
+        total_motion = float(sum(mot[a:b].sum() for a, b in shots)) or 1.0
+        min_len = max(2, int(0.6 * len(grays) * fps / max(1, total)))      # ~0.6 s
+        for si, (a, b) in enumerate(shots):
+            m = mot[a:b]
+            if b - a < min_len:
+                continue
+            share = m.sum() / total_motion
+            want_n = int(round(target * share))
+            if want_n < 2 or float(np.median(m[1:] if len(m) > 1 else m)) < 0.5:
+                k = a + int(np.argmax(sharp[a:b]))
+                if sharp[k] >= min_rel_sharp * float(np.median(sharp)):
+                    picked.append(k)
+                continue
+            pk, sk = _pick(m, sharp[a:b], want_n, min_rel_sharp)
+            picked += [a + k for k in pk]; skipped += sk
+    else:
+        motion = movm if tt else allm
+        picked, skipped = _pick(motion, sharp, target, min_rel_sharp)
     want = {idx[k]: k for k in picked}
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     stem = Path(video_path).stem
@@ -179,7 +266,19 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
             ok, fr = cap.retrieve()
             if ok:
                 k = want[i]
-                if tt:
+                if footage:
+                    h, w = fr.shape[:2]
+                    tag = f"{stem}_s{shot_of[k]:02d}_{len(paths):04d}"
+                    if overlay is not None:
+                        # overlays hidden (transparent): no features there, nothing to train on
+                        m = cv2.resize((1 - overlay) * 255, (w, h), interpolation=cv2.INTER_NEAREST).astype(np.uint8)
+                        fr = fr.copy(); fr[m < 128] = 0
+                        p = out / f"{tag}.png"
+                        cv2.imwrite(str(p), np.dstack([fr, m]))
+                    else:
+                        p = out / f"{tag}.jpg"
+                        cv2.imwrite(str(p), fr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                elif tt:
                     h, w = fr.shape[:2]
                     m = cv2.resize(masks[k] * 255, (w, h), interpolation=cv2.INTER_LINEAR)
                     m = cv2.GaussianBlur(m, (5, 5), 0)
@@ -193,7 +292,9 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
                 pr(0.5 + 0.5 * len(paths) / max(1, len(want)), f"Saving frame {len(paths)}/{len(want)}")
         i += 1
     cap.release()
-    info = {"mode": "turntable" if tt else "orbit",
+    info = {"mode": "footage" if footage else "turntable" if tt else "orbit",
+            "shots": len(shots), "shots_used": len({int(shot_of[k]) for k in picked}) if footage else 1,
+            "overlay_share": float(overlay.mean()) if overlay is not None else 0.0,
             "static_share": float(np.median(static[movm > 0.8])) if (movm > 0.8).any() else 0.0}
     return VideoFrames(paths=paths, turntable=tt, frames_in_video=total, fps=fps,
                        picked=sorted(want), skipped_blurry=skipped, info=info)
