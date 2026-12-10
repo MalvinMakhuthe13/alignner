@@ -229,6 +229,9 @@ def _make_handler(server: CaptureServer):
         def do_POST(self):
             if not self._ok_token():
                 return self._send(403, b"Not allowed", "text/plain")
+            if urlparse(self.path).path == "/finish":
+                server.session.finished = True
+                return self._json(200, {"finished": True, "photos": len(server.session.shots)})
             if urlparse(self.path).path == "/settings":
                 q = parse_qs(urlparse(self.path).query)
                 try:
@@ -296,6 +299,9 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
 #count{font:700 18px/1 system-ui;text-align:center}#count small{display:block;font:500 11px/1.2 system-ui;color:var(--mut)}
 #msg{font-size:13px;min-height:18px;margin-bottom:6px;text-shadow:0 1px 2px #000}
 .bad{color:#ff8a8a}.good{color:var(--a)}
+#done{position:absolute;z-index:4;right:12px;top:calc(96px + env(safe-area-inset-top));box-shadow:0 2px 10px #0008;background:#fff;color:#111;border:0;border-radius:22px;padding:11px 18px;font-weight:800;font-size:15px}
+#fin{display:none;position:absolute;z-index:6;inset:0;background:#0d0f12;padding:calc(40px + env(safe-area-inset-top)) 22px;text-align:center}
+#fin h2{color:#c8ff00;margin:.2em 0}#fin p{color:#cfd3d8}#fin button{margin-top:18px;padding:14px 20px;border-radius:12px;border:1px solid #2b313a;background:#1b2027;color:#e8eaed;font-weight:600}
 #steady{position:absolute;left:50%;top:50%;width:64px;height:64px;margin:-32px 0 0 -32px;border-radius:50%;border:3px solid #fff8;pointer-events:none;transition:border-color .15s}
 #fallback{display:none;position:absolute;inset:0;padding:24px;background:var(--bg)}
 #fallback label{display:block;margin-top:16px;padding:16px;border-radius:14px;background:var(--a);color:#111;font-weight:700;text-align:center}
@@ -307,6 +313,10 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
   <div class="pill" style="flex:1"><div id="next">Point at the object, then move slowly around it.</div></div>
   <div class="pill" style="padding:4px"><svg id="dome" viewBox="-110 -110 220 220"></svg></div>
  </div>
+ <button id="done">✓ Done</button>
+ <div id="fin"><h2>✓ Capture done</h2><p id="finTxt">Sending the last photos…</p>
+  <p style="color:#8a919b;font-size:13px">The computer takes it from here: it aligns the photos and builds the model.</p>
+  <button id="more">Keep shooting</button></div>
  <div class="bottom">
   <div id="msg"></div><div id="autoTxt" style="font-size:12px;color:#aab;min-height:16px;margin-bottom:6px"></div>
   <div class="modes" id="goal"><button data-s="360" class="on">All round</button><button data-s="180">Half</button><button data-s="90">Front only</button></div>
@@ -396,6 +406,25 @@ function drawDome(s){const g=[];const radii=[[70,100],[38,68],[0,36]];
  $('dome').innerHTML=g.join('')}
 async function poll(){try{const r=await fetch('/status?t='+T);const s=await r.json();
  $('score').textContent=s.score;$('grade').textContent=s.solving?'updating…':`${s.placed}/${s.photos} placed`;
- $('next').textContent=s.next;drawDome(s)}catch(e){}}
+ $('next').textContent=s.next;drawDome(s);maybePause(s)}catch(e){}}
+
+// ───────────── finish: stop shooting, send what's left, hand over to the computer
+let finishing=false,autoPaused=false;
+async function finish(){if(finishing)return;finishing=true;auto=false;
+ const tog=document.getElementById('auto');if(tog)tog.classList.remove('on');
+ try{(v.srcObject&&v.srcObject.getTracks()||[]).forEach(t=>t.stop())}catch(e){}
+ document.getElementById('fin').style.display='block';
+ for(let k=0;k<240;k++){const w=await Promise.resolve(queue.length+(sending?1:0));
+  document.getElementById('finTxt').textContent=w?`Sending the last ${w} photo(s)…`:'All photos are on the computer.';
+  if(!w)break;await new Promise(r=>setTimeout(r,1000))}
+ try{await fetch('/finish?t='+T,{method:'POST'});
+  document.getElementById('finTxt').textContent='All photos are on the computer. It is aligning them now.'}
+ catch(e){document.getElementById('finTxt').textContent='Could not reach the computer: the photos stay on this phone; tap Done again when connected.';finishing=false}}
+document.getElementById('done').onclick=finish;
+document.getElementById('more').onclick=()=>{document.getElementById('fin').style.display='none';finishing=false;start()};
+// coverage complete (or plenty of photos): stop auto shoot and say so
+function maybePause(s){if(autoPaused||!auto||!s)return;
+ if(s.score>=85||s.photos>=150){autoPaused=true;auto=false;const tog=document.getElementById('auto');if(tog)tog.classList.remove('on');
+  msg(s.score>=85?'Coverage complete ✓ Tap Done to finish (or turn Auto shoot back on).':'That is plenty of photos. Tap Done to finish.','good')}}
 start();poll();setInterval(poll,2000);counts();
 </script></body></html>"""

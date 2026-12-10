@@ -43,6 +43,9 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
 #pvBar{position:absolute;left:14px;right:14px;top:calc(14px + env(safe-area-inset-top));display:flex;justify-content:space-between;align-items:center}
 #pvBar b{color:var(--a)}#pvBar button{background:#1b2027;border:1px solid #2b313a;color:#e8eaed;border-radius:10px;padding:8px 12px}
 #pvHint{position:absolute;left:0;right:0;bottom:calc(18px + env(safe-area-inset-bottom));text-align:center;color:#999}
+#done{position:absolute;z-index:4;right:12px;top:calc(96px + env(safe-area-inset-top));box-shadow:0 2px 10px #0008;background:#fff;color:#111;border:0;border-radius:22px;padding:11px 18px;font-weight:800;font-size:15px}
+#fin{display:none;position:absolute;z-index:6;inset:0;background:#0d0f12;padding:calc(40px + env(safe-area-inset-top)) 22px;text-align:center}
+#fin h2{color:#c8ff00;margin:.2em 0}#fin p{color:#cfd3d8}#fin button{margin-top:18px;padding:14px 20px;border-radius:12px;border:1px solid #2b313a;background:#1b2027;color:#e8eaed;font-weight:600}
 #start{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:var(--bg);padding:24px;text-align:center}
 #start button{padding:16px 26px;border-radius:14px;border:0;background:var(--a);color:#111;font-weight:800;font-size:17px}
 </style></head><body>
@@ -54,6 +57,10 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
   <div class="pill" style="padding:4px"><svg id="dome" viewBox="-110 -110 220 220"></svg></div>
  </div>
  <div id="menu"><button id="mSession">Session</button></div>
+ <button id="done">✓ Done</button>
+ <div id="fin"><h2>✓ Capture done</h2><p id="finTxt">Sending the last photos…</p>
+  <p style="color:#8a919b;font-size:13px">The computer takes it from here: it aligns the photos and builds the model.</p>
+  <button id="more">Keep shooting</button></div>
  <div class="bottom">
   <div id="msg"></div><div id="autoTxt" style="font-size:12px;color:#aab;min-height:16px;margin-bottom:6px"></div>
   <div class="modes"><button data-m="outside" class="on">Outside</button><button data-m="detail">Close-up</button><button data-m="inside">Inside</button></div>
@@ -188,7 +195,7 @@ function drawDome(s){const g=[];const radii=[[70,100],[38,68],[0,36]];
 async function poll(){let s=null;
  if(SERVER&&sessionOk){try{const r=await fetch(`${SERVER}/status?t=${TOKEN}`);if(r.status===403){sessionOk=false}else{s=await r.json();online=true}}catch(e){online=false}}
  const a=await counts();
- if(s){$('score').textContent=s.score;$('grade').textContent=s.solving?'updating…':`${s.placed}/${s.photos} placed`;$('next').textContent=s.next;drawDome(s)}
+ if(s){$('score').textContent=s.score;$('grade').textContent=s.solving?'updating…':`${s.placed}/${s.photos} placed`;$('next').textContent=s.next;drawDome(s);maybePause(s)}
  else{const d=localDome(a);drawDome(d);$('score').textContent='–';$('grade').textContent='offline';
   const filled=d.dome[0].sectors.concat(d.dome[1].sectors).filter(c=>c).length;
   $('next').textContent=taken<3?'Move slowly round the object; photos take themselves.':
@@ -234,6 +241,25 @@ pv.onpointerdown=e=>{if(e.target.tagName==='BUTTON')return;pvDrag=true;pvSpin=fa
 pv.onpointermove=e=>{if(!pvDrag)return;pvK=pvK0+Math.round((pvX-e.clientX)/(pv.clientWidth/Math.max(1,pvFrames.length)/1.5));pvShow()};
 pv.onpointerup=()=>{pvDrag=false};
 $('pvClose').onclick=()=>{$('pv').style.display='none'};
+
+// ───────────── finish: stop shooting, send what's left, hand over to the computer
+let finishing=false,autoPaused=false;
+async function finish(){if(finishing)return;finishing=true;auto=false;
+ const tog=document.getElementById('auto');if(tog)tog.classList.remove('on');
+ try{(v.srcObject&&v.srcObject.getTracks()||[]).forEach(t=>t.stop())}catch(e){}
+ document.getElementById('fin').style.display='block';
+ for(let k=0;k<240;k++){const w=await all().then(a=>a.filter(p=>!p.sent).length);
+  document.getElementById('finTxt').textContent=w?`Sending the last ${w} photo(s)…`:'All photos are on the computer.';
+  if(!w)break;await new Promise(r=>setTimeout(r,1000))}
+ try{if(!SERVER||!sessionOk)throw new Error('no session');await pump();await fetch(`${SERVER}/finish?t=${TOKEN}`,{method:'POST'});
+  document.getElementById('finTxt').textContent='All photos are on the computer. It is aligning them now.'}
+ catch(e){document.getElementById('finTxt').textContent='Could not reach the computer: the photos stay on this phone; tap Done again when connected.';finishing=false}}
+document.getElementById('done').onclick=finish;
+document.getElementById('more').onclick=()=>{document.getElementById('fin').style.display='none';finishing=false;start()};
+// coverage complete (or plenty of photos): stop auto shoot and say so
+function maybePause(s){if(autoPaused||!auto||!s)return;
+ if(s.score>=85||s.photos>=150){autoPaused=true;auto=false;const tog=document.getElementById('auto');if(tog)tog.classList.remove('on');
+  msg(s.score>=85?'Coverage complete ✓ Tap Done to finish (or turn Auto shoot back on).':'That is plenty of photos. Tap Done to finish.','good')}}
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
 open().then(()=>{counts();poll();setInterval(poll,2000);linkText()});
 </script></body></html>
