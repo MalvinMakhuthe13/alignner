@@ -90,9 +90,13 @@ with st.sidebar:
     max_frames = st.slider("Frames to keep per video", 12, 300, 80,
                            help="Picked by how far the view moved, sharpest first — pauses and blurry frames are skipped. "
                                 "For a full circle round an object, 36–80 is plenty; 12 is the minimum.")
-    video_mode = st.radio("Kind of video", ["Auto-detect", "Camera moves round it", "Object spins (turntable)"],
+    video_mode = st.radio("Kind of video", ["Auto-detect", "Camera moves round it", "Object spins (turntable)",
+                                            "Edited video (reviews, ads)"],
                           help="Turntable: camera on a tripod, object rotating. The still background is removed "
-                               "so only the object is aligned and splatted.")
+                               "so only the object is aligned and splatted. Edited video: cuts between shots "
+                               "(car reviews, product videos, YouTube): each shot is handled on its own and gets "
+                               "its own lens, still shots are skipped, and burned-in logos/captions are hidden. "
+                               "Auto-detect switches to it when it finds cuts.")
     st.header("Preflight")
     use_selection = st.checkbox("Remove strong near-duplicates", value=False)
     review_threshold = st.slider("Flag blur below", 5.0, 80.0, 18.0, 1.0)
@@ -421,7 +425,8 @@ with t_in:
             for f in image_files or []:
                 p_ = src / Path(f.name).name
                 p_.write_bytes(f.getvalue()); paths.append(str(p_))
-            mode = {"Auto-detect": "auto", "Camera moves round it": "orbit", "Object spins (turntable)": "turntable"}[video_mode]
+            mode = {"Auto-detect": "auto", "Camera moves round it": "orbit", "Object spins (turntable)": "turntable",
+                    "Edited video (reviews, ads)": "footage"}[video_mode]
             for vf in video_files or []:
                 bar = st.progress(0.0)
                 try:
@@ -432,6 +437,9 @@ with t_in:
                 paths += res.paths
                 st.caption(f"{vf.name}: {len(res.paths)} frames from {res.frames_in_video:,}"
                            + (" · turntable — background removed" if res.turntable else "")
+                           + (f" · edited video: {res.info.get('shots_used', 0)} of {res.info.get('shots', 0)} shots used"
+                              + (" · on-screen logos/captions hidden" if res.info.get("overlay_share") else "")
+                              if res.info.get("mode") == "footage" else "")
                            + (f" · {res.skipped_blurry} blurry stretch(es) skipped" if res.skipped_blurry else ""))
             if use_selection and len(paths) > 2:
                 sel = IntelligentImageSelector(min_sharpness_for_review=review_threshold).analyze(paths)

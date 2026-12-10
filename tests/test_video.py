@@ -55,3 +55,28 @@ def test_turntable_video_is_masked_and_aligns_from_12_frames():
         print("turntable align", rec.stats(), f"pose err max {err.max():.4f}, focal {f:.0f} (true 850)")
         assert err.max() < 0.03                             # orbit radius 4.2
         assert abs(f - 850) < 20
+
+
+def test_edited_video_shots_overlays_and_lenses():
+    """An edited review video: cuts are found (even between two shots of the same object),
+    the still talking-head shot is skipped, the burned-in channel logo is hidden, and the
+    frames are tagged by shot so each gets its own lens and wide-angle matching."""
+    import collections
+    import tempfile
+    from tests.synthetic_scene import make_edited_video
+    from src.sfm import IncrementalSfM
+    with tempfile.TemporaryDirectory() as td:
+        make_edited_video(td + "/review.mp4")
+        r = smart_frames(td + "/review.mp4", td + "/frames", target=40)
+        assert r.info["mode"] == "footage" and r.info["shots"] == 4
+        shots = collections.Counter(Path(p).stem.split("_s")[-1][:2] for p in r.paths)
+        assert set(shots) == {"00", "02", "03"}                     # 01 = talking head, skipped
+        assert min(shots.values()) >= 8
+        im = cv2.imread(r.paths[0], cv2.IMREAD_UNCHANGED)
+        assert im.shape[2] == 4
+        h, w = im.shape[:2]
+        assert (im[25:65, w - 180:w - 30, 3] == 0).mean() > 0.9       # "CARTV" logo hidden
+        assert (im[h // 2 - 50:h // 2 + 50, w // 2 - 50:w // 2 + 50, 3] == 255).all()   # object kept
+        sfm = IncrementalSfM()
+        assert sfm._shot_of(r.paths[0]) == "00"
+        assert sfm._own_lens([{"w": w, "h": h, "known": None}] * 3, r.paths)
