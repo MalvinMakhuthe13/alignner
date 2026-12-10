@@ -714,14 +714,25 @@ with t_scene:
                 box = (xs[0] / sc_, ys[0] / sc_, xs[1] / sc_, ys[1] / sc_)
         except (AttributeError, KeyError, IndexError, TypeError):
             box = None
-        st.caption("Drag on the photo to draw the box." if box is None else
-                   f"Box: {int(box[2] - box[0])}×{int(box[3] - box[1])} px on {names[pick]}")
-        if st.button("Find it in all photos", type="primary", disabled=box is None, key="mask_go"):
+        boxes = ss.setdefault("mask_boxes", [])
+        b1_, b2_ = st.columns([1, 2])
+        if b1_.button("➕ Add this box", disabled=box is None, key="mask_add"):
+            boxes.append((pick, box)); st.rerun()
+        b2_.caption("Drag on the photo to draw a box, then *Add this box*. Add boxes on a few sides "
+                    "(front, back, side) for a complete object, or on any photo where the cut-out is wrong."
+                    if box is None else f"Box: {int(box[2] - box[0])}×{int(box[3] - box[1])} px on {names[pick]}")
+        if boxes:
+            st.caption("Boxes: " + " · ".join(f"{names[i_]}" for i_, _ in boxes))
+            if st.button("Remove the boxes", key="mask_rm"):
+                ss["mask_boxes"] = []; st.rerun()
+        use_boxes = boxes + ([(pick, box)] if box is not None and (pick, box) not in boxes else [])
+        if st.button(f"Find it in all photos ({len(use_boxes)} box{'es' if len(use_boxes) != 1 else ''})",
+                     type="primary", disabled=not use_boxes, key="mask_go"):
             pts = ss["dense"].points.astype(np.float64) if ss.get("dense") is not None else \
                 np.array([t_.xyz for t_ in rec.points])
             bar = st.progress(0.0, "Finding the object…")
             try:
-                masks, obj = masks_from_3d(vs, pts, pick, box, return_points=True,
+                masks, obj = masks_from_3d(vs, pts, use_boxes, return_points=True,
                                            progress=lambda f, m: bar.progress(min(1.0, f), m))
                 ss["object_masks"] = masks; ss["object_points"] = obj; ss["object_use"] = True
                 ss.pop("export_zip", None)

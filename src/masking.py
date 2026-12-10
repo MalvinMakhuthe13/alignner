@@ -448,16 +448,22 @@ def silhouette(points: np.ndarray, K: np.ndarray, R: np.ndarray, t: np.ndarray, 
     return m
 
 
-def masks_from_3d(scene, points: np.ndarray, seed_index: int, box_px: Tuple[float, float, float, float],
+def masks_from_3d(scene, points: np.ndarray, seed_index, box_px=None,
                   progress: Optional[Callable[[float, str], None]] = None, sharpen: bool = True,
                   return_points: bool = False):
-    """Masks for every photo of an aligned scene (splat_make.Scene or ViewSet) from a box
-    drawn on photo `seed_index` (box in that photo's full-resolution pixels). Masks at
-    work size. return_points: also return the object's 3D points."""
+    """Masks for every photo of an aligned scene (splat_make.Scene or ViewSet) from boxes
+    drawn round the object: either one (seed_index, box_px) or a list of
+    (photo index, box) pairs in seed_index. Each box adds what its photo sees of the
+    object, so boxes on a few sides make the object complete. Masks at work size."""
     pr = progress or (lambda f, m: None)
+    boxes = list(seed_index) if box_px is None else [(seed_index, box_px)]
     ups = [-np.asarray(R)[1] for R in scene.R]
     up = np.mean(ups, axis=0); up /= np.linalg.norm(up) + 1e-12
-    obj = object_points(points, scene.K[seed_index], scene.R[seed_index], scene.t[seed_index], box_px, up=up)
+    parts = []
+    for k, (i, b) in enumerate(boxes):
+        parts.append(object_points(points, scene.K[i], scene.R[i], scene.t[i], b, up=up))
+        pr(0.1 * (k + 1) / len(boxes), f"Object from box {k + 1}/{len(boxes)}")
+    obj = np.unique(np.concatenate(parts)) if parts else np.zeros(0, int)
     pts = points[obj]
     out = {}
     for i, p in enumerate(scene.paths):
@@ -465,7 +471,7 @@ def masks_from_3d(scene, points: np.ndarray, seed_index: int, box_px: Tuple[floa
         h, w = img.shape[:2]
         K = scene.K[i].copy(); K[:2] *= s
         out[p] = silhouette(pts, K, scene.R[i], scene.t[i], w, h, img if sharpen else None)
-        pr((i + 1) / len(scene.paths), f"Object outline {i + 1}/{len(scene.paths)}")
+        pr(0.1 + 0.9 * (i + 1) / len(scene.paths), f"Object outline {i + 1}/{len(scene.paths)}")
     return (out, pts) if return_points else out
 
 
