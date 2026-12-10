@@ -25,7 +25,7 @@ from .live import LiveCapture, MODES
 
 MAX_UPLOAD = 40 * 1024 * 1024
 # the installable phone app (works offline, keeps photos until they're sent)
-APP_URL = "https://malvinmakhuthe13.github.io/alignner/capture/"
+APP_URL = "https://malvinmakhuthe13.github.io/alignner/docs/capture/"
 APP_ORIGIN = "https://malvinmakhuthe13.github.io"
 
 
