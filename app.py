@@ -293,6 +293,10 @@ with t_live:
         with c2:
             st.markdown("**Scan with your phone camera**, or open this on the phone:")
             st.code(srv.url, language=None)
+            st.caption("**First time only:** the phone warns that the connection isn't private (Alignner makes its own "
+                       "certificate, because phones only allow the camera over HTTPS). Tap *Advanced → Proceed*. "
+                       "Then hold the phone up and move slowly round the object: with *Auto shoot* on, a photo is "
+                       "taken each time you've moved to a new angle and the phone is steady; tap the shutter any time.")
             st.caption("If nothing loads: check both are on the same Wi-Fi, and allow Python on *private networks* "
                        "if Windows asks. Only someone with this link can send photos; it stops when you end the session.")
 

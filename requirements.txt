@@ -5,3 +5,4 @@ plotly>=5.18
 pillow>=10.0
 scipy>=1.11
 scikit-image>=0.22.0
+cryptography>=41
