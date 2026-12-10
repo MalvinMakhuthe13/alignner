@@ -220,6 +220,7 @@ class IncrementalSfM:
         complete: bool = True,
         progress: Optional[Callable[[float, str], None]] = None,
         diagnostics_dir: Optional[str] = None,
+        per_image_lens="auto",
     ):
         self.detector_name = detector.lower()
         self.max_features = max_features
@@ -241,6 +242,9 @@ class IncrementalSfM:
         self.ba_tr_options = {}
         self.diagnostics_dir = diagnostics_dir
         self._diagnostics = None
+        # photos from different cameras / crops / zooms (web images, video frames from
+        # several sources): every photo gets its own lens instead of sharing one by size
+        self.per_image_lens = per_image_lens
 
     # -- helpers ------------------------------------------------------------
     def _p(self, frac: float, msg: str):
@@ -373,26 +377,61 @@ class IncrementalSfM:
         views: List[View] = []
         # photos in parallel (OpenCV releases the GIL); results and progress in order, on this thread
         workers = max(1, min(6, (os.cpu_count() or 2)))
+        results = []
         with ThreadPoolExecutor(max_workers=workers) as ex:
             for n, (path, r) in enumerate(zip(paths, ex.map(self._features_one, paths))):
-                if isinstance(r, str):
-                    self._note(r)
-                    continue
-                w, h, known = r["w"], r["h"], r["known"]
-                f = known or 1.2 * max(w, h)
-                key = (w, h, round(f, 1))
-                if key not in cameras:
-                    cameras[key] = Camera(id=len(cameras) + 1, width=w, height=h, f=float(f), cx=w / 2.0, cy=h / 2.0,
-                                          f_prior=float(known) if known else None)
-                views.append(View(id=len(views), path=str(path), camera_id=cameras[key].id,
-                                  keypoints=r["pts"], descriptors=r["desc"], colors=r["colors"]))
-                self._p(0.15 * (n + 1) / len(paths), f"Features {n + 1}/{len(paths)}: {len(r['pts'])} in {Path(path).name}")
+                results.append(r)
+                if not isinstance(r, str):
+                    self._p(0.15 * (n + 1) / len(paths), f"Features {n + 1}/{len(paths)}: {len(r['pts'])} in {Path(path).name}")
+        self._split_lenses = self._own_lens(results)
+        for n, (path, r) in enumerate(zip(paths, results)):
+            if isinstance(r, str):
+                self._note(r)
+                continue
+            w, h, known = r["w"], r["h"], r["known"]
+            f = known or 1.2 * max(w, h)
+            key = (w, h, round(f, 1))
+            if key not in cameras:
+                cameras[key] = Camera(id=len(cameras) + 1, width=w, height=h, f=float(f), cx=w / 2.0, cy=h / 2.0,
+                                      f_prior=float(known) if known else None)
+            views.append(View(id=len(views), path=str(path), camera_id=cameras[key].id,
+                              keypoints=r["pts"], descriptors=r["desc"], colors=r["colors"]))
         cams = {c.id: c for c in cameras.values()}
         for c in cams.values():
             self._note(f"camera {c.id}: {c.width}×{c.height}, focal {c.f:.0f}px")
         if self.affine:
             self._note("wide-angle features on (photos far apart): slower matching, many more matches")
         return cams, views
+
+    def _split_cameras(self, cams, views) -> None:
+        """Mixed sources: the model is built with one lens per image size (a stable shape),
+        then every placed photo gets its own copy of that lens for the final refinement,
+        softly anchored to the shared value, so crops and zooms get their own focal."""
+        nxt = max(cams) + 1
+        for v in views:
+            if not v.registered:
+                continue
+            c = cams[v.camera_id]
+            if sum(1 for w in views if w.camera_id == c.id) == 1:
+                continue
+            cams[nxt] = Camera(id=nxt, width=c.width, height=c.height, f=c.f, cx=c.cx, cy=c.cy,
+                               k=c.k, k2=c.k2, f_prior=c.f_prior or c.f)
+            v.camera_id = nxt; nxt += 1
+        for c in [c for c in cams if not any(w.camera_id == c for w in views)]:
+            del cams[c]
+        self._note(f"mixed sources: every photo refined with its own lens ({len(cams)} lenses)")
+
+    def _own_lens(self, results) -> bool:
+        """Should every photo get its own lens? Yes when asked, and in "auto" when the set
+        clearly mixes sources: no lens data and three or more different image sizes."""
+        if self.per_image_lens in (True, False):
+            return bool(self.per_image_lens)
+        ok = [r for r in results if not isinstance(r, str)]
+        if len(ok) < 3 or self.focal_override:
+            return False
+        sizes = {(r["w"], r["h"]) for r in ok}
+        no_exif = sum(1 for r in ok if not r["known"]) >= 0.8 * len(ok)
+        return no_exif and len(sizes) >= 3
 
     # -- 3 matching ----------------------------------------------------------
     def _matcher(self):
@@ -1378,6 +1417,8 @@ class IncrementalSfM:
             self._note(f"track completion: {added:,} more observations of existing points")
             if self._diagnostics is not None:
                 self._diagnostics.stage_snapshot("after_track_completion", tracks, views, cams)
+        if getattr(self, "_split_lenses", False):
+            self._split_cameras(cams, views)
         for _ in range(2):
             self.bundle_adjust(cams, views, tracks, max_nfev=80, tol=1e-5)
             self.filter_points(cams, views, tracks)

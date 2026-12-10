@@ -78,6 +78,11 @@ with st.sidebar:
         wide = st.radio("Wide-angle matching", ["Auto", "On", "Off"], horizontal=True,
                         help="For photos taken far apart (few photos round an object). Auto: on for 16 photos or "
                              "fewer, and as a retry when photos weren't placed. Slower matching.")
+        mixed = st.radio("Mixed sources (different cameras / videos / web photos)", ["Auto", "On", "Off"],
+                         horizontal=True,
+                         help="Photos of one object from different phones, videos or websites, each with its own "
+                              "lens and zoom. Every photo then gets its own focal length in the final refinement. "
+                              "Auto: on when the photos have no lens data and come in 3+ sizes.")
         diag = st.toggle("Save matching diagnostics", False,
                          help="Records how feature tracks were joined, rejected and kept (for investigating "
                               "matching). Results are unchanged; files can be large.")
@@ -415,6 +420,7 @@ with t_align:
                                  min_inliers=p["min_inliers"], exhaustive_limit=exhaustive_limit,
                                  sequential_window=window, focal_px=focal or None, progress=prog,
                                  affine={"Auto": "auto", "On": True, "Off": False}[wide],
+                                 per_image_lens={"Auto": "auto", "On": True, "Off": False}[mixed],
                                  diagnostics_dir=str(Path(ss["workdir"]) / "diagnostics") if diag else None)
             shutil.rmtree(Path(ss["workdir"]) / "diagnostics", ignore_errors=True)   # no stale diagnostics
             try:
