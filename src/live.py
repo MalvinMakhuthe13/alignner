@@ -306,6 +306,10 @@ def _frame(views) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         centre = np.linalg.solve(A + 1e-9 * np.eye(3), b)
     except np.linalg.LinAlgError:
         return None
+    cams = np.array([camera_center(v) for v in views])
+    spread = float(np.median(np.linalg.norm(cams - np.median(cams, axis=0), axis=1))) + 1e-9
+    if np.linalg.norm(centre - np.median(cams, axis=0)) > 3 * spread:
+        return None                     # lines of sight nearly parallel: no reliable centre yet
     up = np.mean(ups, axis=0); up /= np.linalg.norm(up) + 1e-12
     first = camera_center(views[0]) - centre
     ref = first - up * (first @ up)

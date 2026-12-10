@@ -80,3 +80,20 @@ def test_edited_video_shots_overlays_and_lenses():
         sfm = IncrementalSfM()
         assert sfm._shot_of(r.paths[0]) == "00"
         assert sfm._own_lens([{"w": w, "h": h, "known": None}] * 3, r.paths)
+
+
+def test_subject_frames_keep_the_subject_across_shots():
+    """Edited video → the subject's shots only (the talking head is dropped), with more
+    frames than the first quick look."""
+    import collections
+    import tempfile
+    from tests.synthetic_scene import make_edited_video
+    from src.subject import subject_frames
+    with tempfile.TemporaryDirectory() as td:
+        make_edited_video(td + "/review.mp4")
+        r = subject_frames(td + "/review.mp4", td + "/out", first=24, dense=60)
+        assert r["subject_shots"] and set(r["subject_shots"]) <= {"00", "02", "03"}
+        assert len(r["subject_shots"]) >= 2
+        shots = collections.Counter(Path(p).stem.split("_s")[-1][:2] for p in r["paths"])
+        assert "01" not in shots
+        assert len(r["paths"]) > 24

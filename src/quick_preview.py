@@ -34,6 +34,16 @@ def _orbit_frame(rec: Reconstruction):
         M = np.eye(3) - np.outer(d, d); A += M; b += M @ c
         ups.append(-R[1]); dirs.append(c)
     centre = np.linalg.solve(A + 1e-9 * np.eye(3), b)
+    cams = np.array(dirs)
+    spread = float(np.median(np.linalg.norm(cams - np.median(cams, axis=0), axis=1))) + 1e-9
+    if not np.isfinite(centre).all() or np.linalg.norm(centre - np.median(cams, axis=0)) > 3 * spread:
+        # lines of sight nearly parallel (tracking shots): the subject is what most photos
+        # see, so use the middle of the points with the most sightings
+        pts = [t for t in rec.points]
+        if pts:
+            n = np.array([len(t.obs) for t in pts]); P = np.array([t.xyz for t in pts])
+            top = P[n >= np.percentile(n, 80)]
+            centre = np.median(top, axis=0)
     up = np.mean(ups, axis=0); up /= np.linalg.norm(up)
     rel = np.array(dirs) - centre
     dist = np.linalg.norm(rel, axis=1)
@@ -93,7 +103,10 @@ def make_quick_preview(rec: Reconstruction, out_dir: str, *, frames: int = 48, w
     p = progress or (lambda f, m: None)
     p(0.02, "Quick dense cloud…")
     if dense is None:
-        dense = densify(rec, max_side=800, per_image=2, step=1, voxels_across=700, refine=False,
+        # point spacing from the subject's size, not the whole scene (footage from several
+        # places spans far more than the subject)
+        _, _, _, radius, _ = _orbit_frame(rec)
+        dense = densify(rec, max_side=800, per_image=2, step=1, voxel=0.55 * radius * 2 / 350, refine=False,
                         progress=lambda f, m: p(0.02 + 0.38 * f, m))
     with tempfile.TemporaryDirectory() as td:
         export_colmap(rec, td)

@@ -97,6 +97,10 @@ with st.sidebar:
                                "(car reviews, product videos, YouTube): each shot is handled on its own and gets "
                                "its own lens, still shots are skipped, and burned-in logos/captions are hidden. "
                                "Auto-detect switches to it when it finds cuts.")
+    keep_subject = st.toggle("Edited video: keep only the main subject", True,
+                             help="For reviews and product videos: keeps the frames that match across many shots "
+                                  "(the car / product) with many more of its angles, and drops the road, interior, "
+                                  "screens and other cars. Slower (the video is read three times).")
     st.header("Preflight")
     use_selection = st.checkbox("Remove strong near-duplicates", value=False)
     review_threshold = st.slider("Flag blur below", 5.0, 80.0, 18.0, 1.0)
@@ -143,10 +147,30 @@ FULL = {"width": "stretch"} if _ver >= (1, 50) else {"use_container_width": True
 
 
 # ─────────────────────────────────────────── helpers
-def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=None):
+def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=None, subject=True):
     vp = tmpdir.parent / Path(filename).name
     vp.write_bytes(video_bytes)
     try:
+        if mode in ("auto", "footage") and subject:
+            look = tmpdir.parent / f"_look_{Path(filename).stem}"
+            vf = smart_frames(str(vp), str(look), target=target, mode=mode,
+                              progress=(lambda f, m: progress(0.25 * f, m)) if progress else None)
+            if vf.info.get("mode") == "footage":
+                # edited video: keep only the main subject (what matches across shots), with many frames
+                from src.subject import subject_frames
+                r = subject_frames(str(vp), str(tmpdir.parent / f"_subject_{Path(filename).stem}"), first_look=vf,
+                                   progress=(lambda f, m: progress(0.25 + 0.75 * f, m)) if progress else None)
+                if r.get("subject_shots"):
+                    for p_ in r["paths"]:
+                        shutil.move(p_, tmpdir / Path(p_).name)
+                    vf.paths = [str(tmpdir / Path(p_).name) for p_ in r["paths"]]
+                    vf.info.update(subject_shots=len(r["subject_shots"]), dropped=r.get("dropped", 0))
+                    return vf
+            # not edited footage (or no clear subject): keep the first pass's frames
+            for p_ in vf.paths:
+                shutil.move(p_, tmpdir / Path(p_).name)
+            vf.paths = [str(tmpdir / Path(p_).name) for p_ in vf.paths]
+            return vf
         vf = smart_frames(str(vp), str(tmpdir), target=target, mode=mode, progress=progress)
     finally:
         vp.unlink(missing_ok=True)
@@ -437,7 +461,7 @@ with t_in:
                 bar = st.progress(0.0)
                 try:
                     res = extract_frames(vf.getvalue(), vf.name, max_frames, mode, src,
-                                         progress=lambda f, m: bar.progress(min(1.0, f), m))
+                                         progress=lambda f, m: bar.progress(min(1.0, f), m), subject=keep_subject)
                 except ValueError as e:
                     st.error(str(e)); continue
                 paths += res.paths
@@ -445,6 +469,8 @@ with t_in:
                            + (" · turntable — background removed" if res.turntable else "")
                            + (f" · edited video: {res.info.get('shots_used', 0)} of {res.info.get('shots', 0)} shots used"
                               + (" · on-screen logos/captions hidden" if res.info.get("overlay_share") else "")
+                              + (f" · kept the main subject ({res.info['subject_shots']} shots), dropped "
+                                 f"{res.info.get('dropped', 0)} other frames" if res.info.get("subject_shots") else "")
                               if res.info.get("mode") == "footage" else "")
                            + (f" · {res.skipped_blurry} blurry stretch(es) skipped" if res.skipped_blurry else ""))
             if use_selection and len(paths) > 2:
@@ -640,7 +666,13 @@ with t_scene:
             side, step, vox_n = {"Preview": (700, 2, 500), "Normal": (1000, 1, 1000), "High": (1600, 1, 1400)}[dq]
             bar = st.progress(0.0)
             try:
-                ss["dense"] = densify(rec, max_side=side, step=step, voxels_across=vox_n, refine=precise, progress=lambda f, m: bar.progress(min(1.0, f), m))
+                vox = None
+                if sum(1 for v in rec.views if IncrementalSfM._shot_of(v.path)) >= 0.5 * len(rec.views):
+                    # edited video shot in several places: space points by the subject's size,
+                    # not the whole multi-location scene
+                    from src.quick_preview import _orbit_frame
+                    vox = 0.55 * _orbit_frame(rec)[3] * 2 / (0.7 * vox_n)
+                ss["dense"] = densify(rec, max_side=side, step=step, voxels_across=vox_n, voxel=vox, refine=precise, progress=lambda f, m: bar.progress(min(1.0, f), m))
                 ss["dense_log_len"] = len(log)
                 log.append(f"Dense cloud: {len(ss['dense']):,} points from {ss['dense'].pairs_used} photo pairs")
             except ValueError as e:
