@@ -793,6 +793,11 @@ with t_export:
                                 help="Phones change exposure and white balance between shots (constantly in video). "
                                      "Brush turns that into haze and floaters. Each photo gets a gentle colour "
                                      "correction so the same surface has the same colour everywhere.")
+        fill_side = st.toggle("Fill the side nobody filmed (mirror)", False,
+                              help="For symmetric things — cars, bottles, most products. Finds the object's mirror line "
+                                   "from its own 3D shape and adds mirrored cameras looking at the side that was never "
+                                   "filmed (each real photo flipped). Real photos always win where they exist. Exports the "
+                                   "object only (cut out — found automatically if you didn't mask it).")
         if st.button("Prepare export", type="primary"):
             if out_dir.exists():
                 shutil.rmtree(out_dir)
@@ -849,6 +854,20 @@ with t_export:
                     ss.pop("export_dense", None)
                 report = {**rec.stats(), **info, "scene_edits": ss.get("scene_log", []),
                           "cameras": [{"id": c.id, "width": c.width, "height": c.height, "f": c.f, "k1": c.k, "k2": c.k2} for c in rec.cameras.values()]}
+                ss.pop("fill_preview", None)
+                if fill_side:
+                    from src.complete import fill_hidden_side, preview as fill_preview
+                    tmp_fill = out_dir.parent / (out_dir.name + "_filled")
+                    try:
+                        fr = fill_hidden_side(str(out_dir), str(tmp_fill))
+                        report["fill"] = {k: v for k, v in fr.__dict__.items() if k != "out"}
+                        info["fill"] = report["fill"]
+                        if fr.out:                     # filled: the object-only folder replaces the export
+                            shutil.rmtree(out_dir); shutil.move(str(tmp_fill), str(out_dir))
+                            ss["fill_preview"] = fill_preview(str(out_dir), str(out_dir.parent / "fill_preview.jpg"))
+                            ss.pop("export_brush", None); ss.pop("export_dense", None)
+                    except ValueError as e:
+                        st.warning(f"Couldn't fill the hidden side: {e}")
                 (out_dir / "alignner_report.json").write_text(json.dumps(report, indent=2))
                 ss["export_zip"] = zip_folder(out_dir)
                 ss["export_ply"] = (out_dir / "sparse_points.ply").read_bytes()
@@ -862,6 +881,16 @@ with t_export:
                        + (" · images undistorted for training" if info["undistorted"] else "")
                        + (f" · exposure evened (colour mismatch {info['colour']['colour_error_before']:.0f} → "
                           f"{info['colour']['colour_error_after']:.0f})" if info.get("colour") else ""))
+            fi = info.get("fill")
+            if fi:
+                if fi.get("skipped"):
+                    st.info(fi["skipped"])
+                else:
+                    st.success(f"Hidden side filled: {fi['mirrored']} mirrored cameras added to {fi['real']} real ones · "
+                               f"seen all round {fi['coverage_before'] * 100:.0f}% → {fi['coverage_after'] * 100:.0f}% "
+                               f"· object {fi['info'].get('object_from', '')}")
+                if ss.get("fill_preview") and Path(ss["fill_preview"]).exists():
+                    st.image(ss["fill_preview"], caption="From above: real cameras (green), mirrored cameras (magenta)", width=420)
             c = st.columns(4)
             if ss.get("export_brush"):
                 c[3].download_button("⬇️ Brush-ready cloud (.ply)", ss["export_brush"], "brush_points.ply")

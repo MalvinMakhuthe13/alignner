@@ -66,8 +66,19 @@ On synthetic scenes with known cameras it recovers poses to <0.02 % of the scene
 python align.py path/to/photos out_colmap
 python align.py drone_photos out_colmap --gps --level z --clean
 python align.py photos out_colmap --dense --brush 300000   # even, gap-filled start for Brush
-# then open out_colmap in Brush
+python align.py photos out_colmap --dense --fill-hidden     # + fill the side nobody filmed → out_colmap_filled
+python -m src.complete any_colmap_folder filled_folder --preview top.jpg   # same, on any COLMAP folder
+# then open out_colmap (or *_filled) in Brush
 ```
+
+### Fill the side nobody filmed
+
+A review video or a walk round half a car leaves one side unseen, and Brush invents mush there.
+For symmetric things (cars, bottles, most products) Alignner finds the object (no box needed),
+finds its mirror line from its own 3D shape, and adds **mirrored cameras** — each real camera
+reflected to the unseen side, with its photo flipped — only where no real camera looks. The
+result is an object-only, Brush-ready folder. Objects already filmed all round, lopsided objects
+and scenes (rooms) are left as they were. In the app: *Export → Fill the side nobody filmed*.
 
 ## Capture tips
 
