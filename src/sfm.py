@@ -641,10 +641,14 @@ class IncrementalSfM:
             from concurrent.futures import ThreadPoolExecutor
             used = sorted({k for pair in cand for k in pair})
             desc = {k: np.ascontiguousarray(views[k].descriptors, dtype=np.float32) for k in used}
+            cv2.setRNGSeed(0)
             index = {k: cv2.flann_Index(desc[k], dict(algorithm=1, trees=4)) for k in used}
 
             def work(pair):
                 i, j = pair
+                # each pair gets its own seed, so the result doesn't depend on which
+                # worker thread (and what it ran before) picks the pair up
+                cv2.setRNGSeed(1 + i * 100003 + j)
                 if self.affine:
                     mm = self._flann_matches(index[j], desc[i], index[i], desc[j], views[i].keypoints, views[j].keypoints)
                 else:
@@ -1381,6 +1385,9 @@ class IncrementalSfM:
         return first
 
     def _run(self, paths: List[str]) -> Reconstruction:
+        # OpenCV's random numbers (FLANN trees, RANSAC) are per thread and carry over from
+        # whatever ran before: start from the same state so a set always aligns the same way
+        cv2.setRNGSeed(0)
         self.log = []
         self._gauge = None
         if self.diagnostics_dir:
