@@ -73,6 +73,10 @@ def main(argv=None) -> int:
     if a.clean:
         print(f"Removed {T.clean_points(rec):,} stray points")
     extra = None
+    # save the alignment first: the dense and Brush steps are the heavy ones, and if
+    # one of them runs out of memory the finished alignment must not be lost with it
+    info = export_colmap(rec, a.out)
+    print(f"Saved the alignment to {a.out} (sparse/0, {info.get('points', len(rec.points)):,} points)", flush=True)
     if a.dense:
         from src.dense import densify, write_ply
         cloud = densify(rec)
@@ -88,7 +92,8 @@ def main(argv=None) -> int:
         Path(a.out).mkdir(parents=True, exist_ok=True)
         write_ply(str(Path(a.out) / "brush_points.ply"), DenseCloud(points=P, colors=C, support=np.zeros(len(P), np.int32), pairs_used=0))
         print(f"Brush-ready cloud: {binfo['points']:,} points ({binfo['gaps_filled']:,} gaps filled)")
-    info = export_colmap(rec, a.out, extra_points=extra)
+    if extra is not None:   # add the dense/Brush points; the photos are already there
+        info = export_colmap(rec, a.out, extra_points=extra, copy_images=False)
     print(json.dumps({**rec.stats(), **info}, indent=2))
     return 0
 
