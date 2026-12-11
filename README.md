@@ -68,6 +68,7 @@ python align.py drone_photos out_colmap --gps --level z --clean
 python align.py photos out_colmap --dense --brush 300000   # even, gap-filled start for Brush
 python align.py photos out_colmap --dense --fill-hidden     # + fill the side nobody filmed → out_colmap_filled
 python -m src.complete any_colmap_folder filled_folder --preview top.jpg   # same, on any COLMAP folder
+python align.py car_photos out_colmap --object-first --fill-hidden   # several days / places / videos of one object
 # then open out_colmap (or *_filled) in Brush
 ```
 
@@ -79,6 +80,25 @@ finds its mirror line from its own 3D shape, and adds **mirrored cameras** — e
 reflected to the unseen side, with its photo flipped — only where no real camera looks. The
 result is an object-only, Brush-ready folder. Objects already filmed all round, lopsided objects
 and scenes (rooms) are left as they were. In the app: *Export → Fill the side nobody filmed*.
+
+### One object from different places, days and distances
+
+Film a car on Monday in a car park and on Friday at home, or take two clips of a review video, and
+the room around it doesn't match the car any more: it was moved or turned. Lined up as whole
+photos, the room wins and the car comes out doubled. **Object first** cuts the object out of every
+photo before lining up, so the setups join on the object itself:
+
+1. Setups are worked out from the edited-video shot, the subfolder (one per setup is clearest), the
+   file names or the capture times.
+2. Each setup is lined up on its own; the object is what its cameras look at (or your box, where
+   they don't), grown in 3D and lifted off the floor it stands on.
+3. Its outline is drawn in every photo, the cut-outs are written next to the output
+   (`OUT_cutouts`, with a contact sheet), and only the cut-outs are lined up together.
+
+On a test scene where a box was turned 90° and moved between two setups in the same room, whole
+photos put the cameras out by 3.3 units (camera ring of radius 5 to 6.5); object first, 0.03. In
+the app: *Align → Line up the object only*. Add *Fill the side nobody filmed* for the side neither
+setup saw.
 
 ## Capture tips
 
@@ -93,6 +113,7 @@ python tests/test_sfm.py          # end-to-end on rendered scenes with known cam
 python tests/test_scene_tools.py  # level, GPS, define distance, cleanup
 python tests/test_dense.py         # dense cloud lies on the true surfaces
 python -m pytest -q tests/test_image_selector.py
+python -m pytest -q tests/test_object_first.py   # two setups of a moved box join on the box
 ```
 
 ## Current limitations

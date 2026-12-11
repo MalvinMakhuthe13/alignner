@@ -42,6 +42,10 @@ def main(argv=None) -> int:
     ap.add_argument("--fill-hidden", action="store_true",
                     help="symmetric objects (cars, bottles…): fill the side nobody filmed with mirrored cameras; "
                          "writes an object-only, Brush-ready folder next to OUT (OUT_filled)")
+    ap.add_argument("--object-first", action="store_true",
+                    help="photos of one object from different setups (days, places, distances, zoom; put each "
+                         "setup in its own subfolder or name group): cut the object out of every photo first, "
+                         "then line up only the object, so the setups join on it and not on the room")
     ap.add_argument("--diagnostics", metavar="DIR", help="save matching/track diagnostics to DIR (results unchanged)")
     ap.add_argument("-q", "--quiet", action="store_true")
     a = ap.parse_args(argv)
@@ -54,9 +58,25 @@ def main(argv=None) -> int:
               "and paste it here in quotes.", file=sys.stderr)
         return 2
     paths = sorted(str(p) for p in folder.iterdir() if p.suffix.lower() in EXTS)
+    if a.object_first:      # one subfolder per setup is the clearest way to say which is which
+        paths += sorted(str(p) for d in sorted(folder.iterdir()) if d.is_dir()
+                        for p in d.iterdir() if p.suffix.lower() in EXTS)
     if len(paths) < 2:
         print(f"Found {len(paths)} photo(s) in {folder}; need at least two (.jpg, .png, .tif, .webp).", file=sys.stderr)
         return 2
+    if a.object_first:
+        from src.object_first import contact_sheet, object_first
+        cut_dir = Path(str(Path(a.out).expanduser()).rstrip("/\\") + "_cutouts")
+        print(f"Cutting the object out of {len(paths)} photos ...")
+        try:
+            of = object_first(paths, str(cut_dir), progress=None if a.quiet else
+                              (lambda f, m: print(f"\r{m[:70]:70s}", end="", flush=True)))
+        except ValueError as e:
+            print("\n" + str(e), file=sys.stderr)
+            return 1
+        contact_sheet(of, str(cut_dir / "_cutouts.jpg"))
+        print("\n" + of.summary() + f" -> {cut_dir}")
+        paths = of.paths
     print(f"Aligning {len(paths)} photos from {folder} ...")
     sfm = IncrementalSfM(detector=a.detector, max_features=a.features, ratio=a.ratio, min_inliers=a.min_inliers,
                          focal_px=a.focal, exhaustive_limit=a.exhaustive_limit, sequential_window=a.window,

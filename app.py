@@ -522,6 +522,22 @@ with t_align:
         st.info("Add photos in ① Inputs first.")
     else:
         exclude = st.multiselect("Leave out images (optional)", [Path(x).name for x in inputs])
+        obj_first = st.toggle(
+            "Line up the object only (different places, days or distances)", ss.get("obj_first", False),
+            key="obj_first",
+            help="For one object filmed in more than one setup: moved or turned between them, in another spot, "
+                 "closer or further, a different video. Alignner first works out which photos belong to which setup "
+                 "(edited-video shots, subfolders, file names, capture times), finds the object in each setup and "
+                 "cuts it out of every photo, then lines up only the object. The setups then join on the object "
+                 "and not on the room or car park around it. Works best when each setup goes round the object.")
+        if obj_first:
+            from src.object_first import setups_of
+            groups = setups_of([x for x in inputs if Path(x).name not in set(exclude)])
+            counts = {}
+            for g in groups.values():
+                counts[g] = counts.get(g, 0) + 1
+            st.caption("Setups found: " + " · ".join(f"{g} ({n})" for g, n in counts.items())
+                       + ("" if len(counts) > 1 else ". Only one, so the object is found from what the cameras look at."))
         go_btn = st.button(f"🚀 Align {len(inputs) - len(exclude)} images", type="primary")
         if ss.pop("auto_align", False):
             go_btn = True                    # capture finished on the phone: align straight away
@@ -539,7 +555,23 @@ with t_align:
                                  per_image_lens={"Auto": "auto", "On": True, "Off": False}[mixed],
                                  diagnostics_dir=str(Path(ss["workdir"]) / "diagnostics") if diag else None)
             shutil.rmtree(Path(ss["workdir"]) / "diagnostics", ignore_errors=True)   # no stale diagnostics
+            ss.pop("object_first", None)
+            if obj_first:
+                from src.object_first import contact_sheet, object_first
+                cut_dir = Path(ss["workdir"]) / "object_first"
+                shutil.rmtree(cut_dir, ignore_errors=True)
+                try:
+                    of = object_first(paths, str(cut_dir), progress=lambda f, m: prog(0.5 * f, "Finding the object: " + m))
+                    contact_sheet(of, str(cut_dir / "_cutouts.jpg"))
+                    ss["object_first"] = {"summary": of.summary(), "sheet": str(cut_dir / "_cutouts.jpg"),
+                                          "missing": [Path(x).name for x in of.missing]}
+                    paths = of.paths
+                    sfm._progress = lambda f, m: prog(0.5 + 0.5 * f, m)
+                except ValueError as e:
+                    st.error(str(e)); paths = []
             try:
+                if not paths:
+                    raise ValueError("Nothing to align.")
                 rec = sfm.run(paths)
                 out_dir = str(Path(ss["workdir"]) / "colmap")
                 set_rec(rec, out_dir)
@@ -556,6 +588,12 @@ with t_align:
             m[2].metric("Mean error", f"{s['mean_reprojection_error_px'] or 0:.2f} px", help="Under 1 px is excellent.")
             m[3].metric("Track length", f"{s['mean_track_length'] or 0:.1f} views")
             m[4].metric("Components", len(comps), help="Groups of photos that connect to each other. 1 is ideal.")
+            if ss.get("object_first"):
+                ofi = ss["object_first"]
+                st.caption(ofi["summary"] + (f". Not found in: {', '.join(ofi['missing'][:10])}" if ofi["missing"] else ""))
+                if Path(ofi["sheet"]).exists():
+                    with st.expander("The object as cut out of each photo"):
+                        st.image(ofi["sheet"], **FULL)
             lens = " · ".join(f"{c.width}×{c.height}  f {c.f:.0f}px  k1 {c.k:+.3f}  k2 {c.k2:+.3f}" for c in rec.cameras.values())
             st.caption(f"Lens: {lens}")
             unplaced = [Path(v.path).name for v in rec.views if not v.registered]
