@@ -552,12 +552,19 @@ def densify(rec: Reconstruction, *, max_side: int = 1000, per_image: int = 3, st
     vox = voxel or ext / float(voxels_across)
     pad = (hi - lo) * 0.3
     inside = np.all((P > lo - pad) & (P < hi + pad), axis=1)
-    P, C, sup = P[inside].astype(np.float64), C[inside].astype(np.float64), sup[inside]
+    P, C, sup = P[inside], C[inside], sup[inside]
+    del inside
+    # Many photos can fuse to tens of millions of points: average per voxel one
+    # axis at a time (same sums, in float64) instead of copying every point to
+    # float64 — that copy ran a 100-photo 4K set out of memory.
     keys = _voxel_keys(P, lo - pad, vox)
     uniq, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
-    sp = np.zeros((len(uniq), 3)); sc = np.zeros((len(uniq), 3))
-    np.add.at(sp, inv, P); np.add.at(sc, inv, C)
-    ssup = np.zeros(len(uniq), np.int64); np.maximum.at(ssup, inv, sup)
+    del keys
+    nv = len(uniq)
+    sp = np.stack([np.bincount(inv, weights=P[:, k], minlength=nv) for k in range(3)], axis=1)
+    sc = np.stack([np.bincount(inv, weights=C[:, k], minlength=nv) for k in range(3)], axis=1)
+    del P, C
+    ssup = np.zeros(nv, np.int64); np.maximum.at(ssup, inv, sup)
     pts = (sp / counts[:, None]).astype(np.float32)
     cols = np.clip(sc / counts[:, None], 0, 255).astype(np.uint8)
     sup = ssup.astype(np.int32)
