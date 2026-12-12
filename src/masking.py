@@ -250,6 +250,7 @@ def write_cutouts(masks: Dict[str, np.ndarray], out_dir: str, *, feather: int = 
     from PIL import Image
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     done = {}
+    stems = [Path(p).stem for p in masks]
     for p, m in masks.items():
         img = cv2.imread(p, cv2.IMREAD_UNCHANGED)
         if img is None:
@@ -263,7 +264,10 @@ def write_cutouts(masks: Dict[str, np.ndarray], out_dir: str, *, feather: int = 
         if img.shape[2] == 4:                       # already a cut-out: keep both
             a = np.minimum(a, img[:, :, 3])
         rgb = img[:, :, :3].copy(); rgb[a < 8] = 0
-        dst = out / (Path(p).stem + ".png")
+        stem = Path(p).stem
+        if stems.count(stem) > 1:                   # same name in two folders (one per setup)
+            stem = f"{Path(p).parent.name}_{stem}"
+        dst = out / (stem + ".png")
         im = Image.fromarray(np.dstack([rgb[:, :, ::-1], a]))
         exif = None
         try:

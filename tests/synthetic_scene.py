@@ -22,6 +22,10 @@ def texture(seed: int, size: int = 1024) -> np.ndarray:
         c = tuple(int(x) for x in rng.integers(0, 255, 3))
         p = tuple(int(x) for x in rng.integers(0, size, 2))
         cv2.circle(img, p, int(rng.integers(6, 40)), c, -1)
+    if seed >= 100:      # floors and walls of the two-setup scenes: duller than the object
+        img = cv2.GaussianBlur(img, (0, 0), 2.5)
+        g = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+        img = cv2.addWeighted(img, 0.35, g, 0.65, 0)
     return img
 
 
@@ -183,3 +187,55 @@ def make_edited_video(path: str, w: int = 960, h: int = 540, fps: int = 25):
             vw.write(img); n += 1
     vw.release()
     return np.array(gt)
+
+
+def _tiles(seed, g=9.0, cx=0.0, cy=0.0, n=6):
+    out, s = [], 2 * g / n
+    for i in range(n):
+        for j in range(n):
+            x0, y0 = cx - g + i * s, cy - g + j * s
+            out.append((np.array([[x0, y0, 0], [x0 + s, y0, 0], [x0 + s, y0 + s, 0], [x0, y0 + s, 0]], float),
+                        seed + i * n + j))
+    return out
+
+
+def _walls(seed, g=9.0, hgt=5.0, cx=0.0, cy=0.0):
+    c = [(cx - g, cy - g), (cx + g, cy - g), (cx + g, cy + g), (cx - g, cy + g)]
+    out = []
+    for k in range(4):
+        (x0, y0), (x1, y1) = c[k], c[(k + 1) % 4]
+        for m in range(6):
+            a0, a1 = m / 6, (m + 1) / 6
+            xa, ya, xb, yb = x0 + (x1 - x0) * a0, y0 + (y1 - y0) * a0, x0 + (x1 - x0) * a1, y0 + (y1 - y0) * a1
+            q = np.array([[xa, ya, 0], [xb, yb, 0], [xb, yb, hgt], [xa, ya, hgt]], float)
+            out += [(q, seed + k * 6 + m), (q[::-1].copy(), seed + k * 6 + m)]
+    return out
+
+
+def make_two_setups(out_dir: str, n_per: int = 14, w: int = 960, h: int = 720, f: float = 820.0,
+                    same_room: bool = True, spans=((0, 200), (150, 360))):
+    """The same box filmed in two setups: between them it was turned 90 degrees and moved,
+    and the camera ring changed (radius 5, then 6.5). same_room: the room around it stayed
+    put, so lining up the room puts the two halves of the box in the wrong place, which is
+    what happens with a car filmed in one car park from two days. Otherwise each setup has
+    its own floor and walls. Returns the photos, the true camera centres in the BOX's own
+    frame, and K."""
+    out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
+    K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]])
+    setups = [(0.0, np.array([0.0, 0.0, 0.0]), 100, 300, 5.0),
+              (90.0, np.array([1.5, -0.7, 0.0]), 100 if same_room else 200, 300 if same_room else 400, 6.5)]
+    paths, gt = [], []
+    for s, ((yaw, T, gseed, wseed, rad), (a0, a1)) in enumerate(zip(setups, spans)):
+        c, sn = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+        Ro = np.array([[c, -sn, 0], [sn, c, 0], [0, 0, 1]])
+        cx, cy = (0.0, 0.0) if same_room else (T[0], T[1])
+        fl = _tiles(gseed, cx=cx, cy=cy) + _walls(wseed, cx=cx, cy=cy) + \
+            [(cor @ Ro.T + T, sd) for cor, sd in faces()[1:]]
+        for i in range(n_per):
+            a = math.radians(a0 + (a1 - a0) * i / (n_per - 1))
+            Co = np.array([rad * math.cos(a), rad * math.sin(a), 2.6 + 0.3 * math.sin(3 * a)])
+            R, t = look_at(Ro @ Co + T, Ro @ np.array([0, 0, 0.5]) + T)
+            p = out / f"sess{s}_{i:03d}.jpg"
+            cv2.imwrite(str(p), render(R, t, K, w, h, face_list=fl), [cv2.IMWRITE_JPEG_QUALITY, 94])
+            paths.append(str(p)); gt.append(Co)
+    return paths, np.array(gt), K
