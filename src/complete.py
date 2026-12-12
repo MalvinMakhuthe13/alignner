@@ -435,8 +435,8 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
     # Never let a mistaken output path delete the input model (or its parent).
     root_resolved = root.resolve()
     out_resolved = out.resolve()
-    if out_resolved == root_resolved or root_resolved.is_relative_to(out_resolved):
-        raise ValueError("Output folder must be separate from, and must not contain, the input COLMAP folder.")
+    if out_resolved == root_resolved or out_resolved.is_relative_to(root_resolved) or root_resolved.is_relative_to(out_resolved):
+        raise ValueError("Output folder must be separate from, and must not contain or sit inside, the input COLMAP folder.")
     out.parent.mkdir(parents=True, exist_ok=True)
     stage = out.with_name(f".{out.name}.staging")
     backup = out.with_name(f".{out.name}.backup")
