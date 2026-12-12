@@ -53,20 +53,24 @@ class CachedSfM(IncrementalSfM):
         names = [v.path for v in views]
         todo = [(i, j) for i, j in all_cand if (names[i], names[j]) not in self._pairs]
         self._todo = todo
+        loop, self.loop_check = self.loop_check, False      # checked below, on all pairs at once
         try:
             fresh = super().match(cameras, views) if todo else []
         finally:
             self._todo = None
+            self.loop_check = loop
         got = {(g.i, g.j): g for g in fresh}
         for i, j in todo:
             g = got.get((i, j))
             self._pairs[(names[i], names[j])] = None if g is None else \
-                TwoViewGeometry(-1, -1, g.matches, g.inliers, g.h_ratio)
+                TwoViewGeometry(-1, -1, g.matches, g.inliers, g.h_ratio, g.R, g.R_alt)
         out = []
         for i, j in all_cand:
             g = self._pairs.get((names[i], names[j]))
             if g is not None:
-                out.append(TwoViewGeometry(i, j, g.matches, g.inliers, g.h_ratio))
+                out.append(TwoViewGeometry(i, j, g.matches, g.inliers, g.h_ratio, g.R, g.R_alt))
+        if self.loop_check:
+            out = self._loop_check(out, cameras, views)
         return out
 
     def candidate_pairs(self, n, views=None):
