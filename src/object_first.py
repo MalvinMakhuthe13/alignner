@@ -387,7 +387,7 @@ def masks_3d(paths: List[str], seeds: Optional[Dict[str, np.ndarray]], feats: Di
     from .sfm import IncrementalSfM
     from .masking import views_of, silhouette, _load
     pr = progress or (lambda f, m: None)
-    rec = IncrementalSfM(max_features=5000, feature_max_side=1600, affine=False, guided=False, complete=False,
+    rec = IncrementalSfM(max_features=5000, feature_max_side=1600, affine="auto", guided=True, complete=False,
                          progress=lambda f, m: pr(0.7 * f, "Lining up the setup: " + m)).run(paths)
     tracks = rec.points
     vs = views_of(rec)
