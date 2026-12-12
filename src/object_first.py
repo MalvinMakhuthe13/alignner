@@ -476,23 +476,31 @@ def object_first(paths: Sequence[str], out_dir: str, *,
         how = "found automatically"
     # 3D, setup by setup: the whole object, also the sides only one setup sees
     found3d: Dict[str, np.ndarray] = {}
+    setup_failures: List[str] = []
     todo = [(s_, ps) for s_, ps in by_setup.items() if use_3d and len(ps) >= 4]
     for k, (s_, ps) in enumerate(todo):
         own = {p: seeds[p] for p in ps if p in seeds}
         if boxes and not own and len(seeds):
             continue                      # boxes elsewhere: this setup is followed from them below
         try:
-            found3d.update(masks_3d(ps, own or None, feats,
-                                    progress=lambda f, m, k=k, s_=s_: pr(0.25 + 0.5 * (k + f) / len(todo), f"{s_}: {m}")))
-        except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error):
-            pass
+            found = masks_3d(ps, own or None, feats,
+                             progress=lambda f, m, k=k, s_=s_: pr(0.25 + 0.5 * (k + f) / len(todo), f"{s_}: {m}"))
+            if found:
+                found3d.update(found)
+            else:
+                setup_failures.append(f"{s_}: 3D object finder returned no usable masks")
+        except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error) as exc:
+            setup_failures.append(f"{s_}: {type(exc).__name__}: {exc}")
     refs = {**seeds, **found3d}
     if not boxes and len(set(st.values())) >= 2 and not {st[p] for p in found3d} >= set(st.values()):
         # setups 3D couldn't settle (too few photos, tracking shots): what matches across setups
         refs = {**auto_seeds(paths, st, feats, progress=lambda f, m: pr(0.75 + 0.1 * f, m)), **refs}
     if not refs:
-        raise ValueError("Couldn't find the object on its own. Draw a box round it on one photo (one per "
-                         "setup is best), or walk round it so the photos all look at it.")
+        message = ("Couldn't find the object on its own. Draw a box round it on one photo (one per "
+                   "setup is best), or walk round it so the photos all look at it.")
+        if setup_failures:
+            message += "\\nSetup diagnostics: " + " | ".join(setup_failures)
+        raise ValueError(message)
     # the rest (setups too small to line up on their own, photos that weren't placed): followed in 2D
     masks, _, fgs = follow(paths, refs, feats, st, progress=lambda f, m: pr(0.85 + 0.13 * f, m))
     full = {p: (_generous(m, np.zeros((0, 2)), grow=0.012) if p in found3d
