@@ -617,6 +617,17 @@ class IncrementalSfM:
         if len(m) < self.min_inliers:
             return None
         p1, p2 = vi.keypoints[m[:, 0]], vj.keypoints[m[:, 1]]
+        ci, cj = cameras[vi.camera_id], cameras[vj.camera_id]
+        # A date stamp, watermark or screen edge burned into every photo stays at the same
+        # spot while everything else moves: those matches say nothing about the cameras
+        # (and let look-alike pairs pass), so they go.
+        d = np.linalg.norm(p1 - p2, axis=1)
+        w = float(max(ci.width, cj.width))
+        if np.median(d) > 0.1 * w:
+            moving = d >= 0.012 * w
+            if moving.sum() < self.min_inliers:
+                return None
+            m, p1, p2 = m[moving], p1[moving], p2[moving]
         F, mask = cv2.findFundamentalMat(p1, p2, cv2.USAC_MAGSAC, 1.5, 0.9999, 10000)
         if F is None or mask is None or F.shape != (3, 3):
             return None
@@ -624,7 +635,6 @@ class IncrementalSfM:
         if keep.sum() < self.min_inliers:
             return None
         m, p1, p2 = m[keep], p1[keep], p2[keep]
-        ci, cj = cameras[vi.camera_id], cameras[vj.camera_id]
         n1, n2 = undistort_points(ci, p1), undistort_points(cj, p2)
         thr = 2.0 / ((ci.f + cj.f) / 2)
         if self._degenerate(n1, n2, thr):
@@ -636,9 +646,28 @@ class IncrementalSfM:
         ne = int(ekeep.sum())
         if ne < self.min_inliers:
             return None
+        if self._one_patch(p1[ekeep], p2[ekeep], ci, cj):
+            return None
         H, hmask = cv2.findHomography(p1[ekeep], p2[ekeep], cv2.RANSAC, 4.0)
         hr = float(hmask.sum()) / ne if hmask is not None else 1.0
         return TwoViewGeometry(i, j, m[ekeep], ne, hr)
+
+    def _one_patch(self, p1: np.ndarray, p2: np.ndarray, ci: Camera, cj: Camera, grid: int = 12) -> bool:
+        """Most matches on one small patch and only a handful elsewhere: typically one wheel
+        matched to another wheel (the same rim on all four), or one badge to another. A small
+        patch can't tell where the cameras are, so the rest of the photo has to agree."""
+        def blob(p, cam):
+            gx = np.clip((p[:, 0] / cam.width * grid).astype(int), 0, grid - 1)
+            gy = np.clip((p[:, 1] / cam.height * grid).astype(int), 0, grid - 1)
+            M = np.zeros((grid + 2, grid + 2))
+            np.add.at(M, (gy + 1, gx + 1), 1)
+            c = np.cumsum(np.cumsum(M, 0), 1)
+            c = np.pad(c, ((1, 0), (1, 0)))
+            s = c[3:, 3:] - c[:-3, 3:] - c[3:, :-3] + c[:-3, :-3]      # every 3x3 block of cells
+            return float(s.max())
+        n = len(p1)
+        top = max(blob(p1, ci), blob(p2, cj))
+        return top > 0.6 * n and n - top < max(15, self.min_inliers // 2)
 
     @staticmethod
     def _degenerate(n1: np.ndarray, n2: np.ndarray, thr: float) -> bool:
