@@ -165,3 +165,33 @@ def test_look_at_centre_and_coverage():
     assert np.linalg.norm(c - np.array([1.0, 0, 2.0])) < 1e-6
     cov = azimuth_coverage(vs, c, np.array([0, -1.0, 0]))
     assert 0.35 < cov < 0.5            # 160° of 360°, in 10° steps
+
+
+def test_noop_mirror_fill_preserves_an_existing_output_folder():
+    rng = np.random.default_rng(17)
+    P = np.vstack([rng.normal([0.0, -0.5, 0.0], [1.2, 0.4, 0.6], (2500, 3)),
+                   rng.normal([1.4, -1.0, 0.8], [0.3, 0.3, 0.3], (1200, 3)),
+                   rng.normal([-0.9, -0.2, -0.4], [0.5, 0.2, 0.2], (800, 3))])
+    cols = np.full((len(P), 3), 150, np.uint8)
+    with tempfile.TemporaryDirectory() as td:
+        root = _folder(td, P, cols, _half_orbit())
+        out = Path(td) / "out"
+        out.mkdir()
+        sentinel = out / "previous-good-result.txt"
+        sentinel.write_text("keep this result")
+        result = fill_hidden_side(str(root), str(out))
+        assert result.mirrored == 0 and result.skipped
+        assert sentinel.read_text() == "keep this result"
+        assert not list(Path(td).glob(".out.staging*"))
+
+
+def test_mirror_fill_refuses_output_that_contains_or_overwrites_input():
+    rng = np.random.default_rng(19)
+    P = _car(rng, 1200)
+    cols = np.full((len(P), 3), 150, np.uint8)
+    with tempfile.TemporaryDirectory() as td:
+        root = _folder(td, P, cols, _half_orbit())
+        with np.testing.assert_raises_regex(ValueError, "separate from"):
+            fill_hidden_side(str(root), str(root))
+        with np.testing.assert_raises_regex(ValueError, "separate from"):
+            fill_hidden_side(str(root), str(Path(td)))
