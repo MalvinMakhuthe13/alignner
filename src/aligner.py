@@ -133,9 +133,12 @@ class ImageAligner:
         pts2 = np.float32([kp2[m.trainIdx].pt for m in matches])
 
         # Fundamental matrix
-        F, mask = cv2.findFundamentalMat(
-            pts1, pts2, cv2.FM_RANSAC, self.ransac_thresh, 0.99
-        )
+        try:
+            F, mask = cv2.findFundamentalMat(
+                pts1, pts2, cv2.FM_RANSAC, self.ransac_thresh, 0.99
+            )
+        except cv2.error:
+            return None, None, 0, []
         if F is None or mask is None:
             return None, None, 0, []
 
@@ -164,13 +167,15 @@ class ImageAligner:
         pts1 = np.float32([kp1[m.queryIdx].pt for m in matches])
         pts2 = np.float32([kp2[m.trainIdx].pt for m in matches])
 
-        E, mask = cv2.findEssentialMat(
-            pts1, pts2, K, method=cv2.RANSAC, prob=0.999, threshold=1.0
-        )
-        if E is None:
+        try:
+            E, mask = cv2.findEssentialMat(
+                pts1, pts2, K, method=cv2.RANSAC, prob=0.999, threshold=1.0
+            )
+            if E is None or E.shape != (3, 3):
+                return None, None, 0
+            _, R, t, pose_mask = cv2.recoverPose(E, pts1, pts2, K)
+        except cv2.error:                        # degenerate pair (no motion, one line)
             return None, None, 0
-
-        _, R, t, pose_mask = cv2.recoverPose(E, pts1, pts2, K)
         inliers = int(np.sum(pose_mask)) if pose_mask is not None else 0
         return R, t, inliers
 

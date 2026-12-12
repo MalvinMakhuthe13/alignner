@@ -135,7 +135,10 @@ def _match(a: _Feat, b: _Feat, ratio: float = 0.8):
     if len(good) < 12:
         return np.zeros((0, 2)), np.zeros((0, 2))
     pa = a.pts[[g.queryIdx for g in good]]; pb = b.pts[[g.trainIdx for g in good]]
-    F, inl = cv2.findFundamentalMat(pa, pb, cv2.USAC_MAGSAC, 2.0, 0.999, 5000)
+    try:
+        F, inl = cv2.findFundamentalMat(pa, pb, cv2.USAC_MAGSAC, 2.0, 0.999, 5000)
+    except cv2.error:                            # degenerate matches: treat as no match
+        F, inl = None, None
     if F is None or inl is None:
         return np.zeros((0, 2)), np.zeros((0, 2))
     inl = inl.ravel().astype(bool)
