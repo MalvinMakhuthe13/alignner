@@ -392,7 +392,8 @@ def masks_3d(paths: List[str], seeds: Optional[Dict[str, np.ndarray]], feats: Di
     tracks = rec.points
     vs = views_of(rec)
     if len(tracks) < 200 or len(vs.paths) < 3:
-        return {}
+        raise ValueError(f"Only {len(vs.paths)}/{len(paths)} photos registered with {len(tracks)} 3D tracks; "
+                         "automatic 3D object finding needs at least 3 registered views and 200 tracks.")
     P = np.array([t.xyz for t in tracks], float)
     seed_idx: List[int] = []
     for k, t in enumerate(tracks):
@@ -408,7 +409,8 @@ def masks_3d(paths: List[str], seeds: Optional[Dict[str, np.ndarray]], feats: Di
         Cs = np.array([-R.T @ t for R, t in zip(vs.R, vs.t)]); Ds = np.array([R[2] for R in vs.R])
         c, spread = _look_at(Cs, Ds)
         if c is None or spread < 0.08:
-            return {}                     # tracking shot / no clear centre: can't tell without a seed
+            raise ValueError(f"Camera viewing rays do not converge on a stable object centre (spread={spread:.3f}); "
+                             "use a box on one frame or a more complete walk-around.")
         d = np.linalg.norm(P - c, axis=1)
         seed_idx = list(np.argsort(d)[: max(30, len(P) // 25)])
     up = np.mean([-R[1] for R in vs.R], axis=0); up /= np.linalg.norm(up) + 1e-12
