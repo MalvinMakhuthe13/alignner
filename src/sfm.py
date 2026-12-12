@@ -561,7 +561,10 @@ class IncrementalSfM:
         count as ambiguity — many more true matches survive."""
         i, j = g.i, g.j
         pi, pj = views[i].keypoints, views[j].keypoints
-        F, _ = cv2.findFundamentalMat(pi[g.matches[:, 0]], pj[g.matches[:, 1]], cv2.FM_LMEDS)
+        try:
+            F, _ = cv2.findFundamentalMat(pi[g.matches[:, 0]], pj[g.matches[:, 1]], cv2.FM_LMEDS)
+        except cv2.error:
+            return g
         if F is None or F.shape != (3, 3):
             return g
 
@@ -601,6 +604,15 @@ class IncrementalSfM:
         return TwoViewGeometry(i, j, allm, len(allm), g.h_ratio)
 
     def _verify_pair(self, cameras, views, i, j, m) -> Optional[TwoViewGeometry]:
+        """Check one pair's matches against two-view geometry. A pair OpenCV can't solve
+        (e.g. two identical frames, or all matches on one line: the 5-point solver then
+        stops with "solvePoly" in OpenCV 5) is left out, it never stops the whole run."""
+        try:
+            return self._verify_pair_cv(cameras, views, i, j, m)
+        except cv2.error:
+            return None
+
+    def _verify_pair_cv(self, cameras, views, i, j, m) -> Optional[TwoViewGeometry]:
         vi, vj = views[i], views[j]
         if len(m) < self.min_inliers:
             return None
@@ -615,6 +627,8 @@ class IncrementalSfM:
         ci, cj = cameras[vi.camera_id], cameras[vj.camera_id]
         n1, n2 = undistort_points(ci, p1), undistort_points(cj, p2)
         thr = 2.0 / ((ci.f + cj.f) / 2)
+        if self._degenerate(n1, n2, thr):
+            return None
         E, emask = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.9999, thr)
         if E is None or emask is None or E.shape != (3, 3):
             return None
@@ -626,13 +640,29 @@ class IncrementalSfM:
         hr = float(hmask.sum()) / ne if hmask is not None else 1.0
         return TwoViewGeometry(i, j, m[ekeep], ne, hr)
 
+    @staticmethod
+    def _degenerate(n1: np.ndarray, n2: np.ndarray, thr: float) -> bool:
+        """Matches the essential-matrix solver can't use: nothing moved between the two
+        photos (the same frame twice), or all points lie on one line in either photo."""
+        if np.median(np.linalg.norm(n1 - n2, axis=1)) < 0.25 * thr:
+            return True
+        for n in (n1, n2):
+            sv = np.linalg.svd(n - n.mean(axis=0), compute_uv=False)
+            if sv[0] <= 0 or sv[-1] / sv[0] < 1e-3:
+                return True
+        return False
+
     def match(self, cameras: Dict[int, Camera], views: List[View]) -> List[TwoViewGeometry]:
         cand = self.candidate_pairs(len(views), views)
         out: List[TwoViewGeometry] = []
         if self.detector_name == "orb":
             matcher = self._matcher()
             for k, (i, j) in enumerate(cand):
-                g = self._verify_pair(cameras, views, i, j, self._ratio_matches(matcher, views[i].descriptors, views[j].descriptors))
+                try:
+                    mm = self._ratio_matches(matcher, views[i].descriptors, views[j].descriptors)
+                except cv2.error:
+                    continue
+                g = self._verify_pair(cameras, views, i, j, mm)
                 if g is not None:
                     out.append(g)
         else:
@@ -645,6 +675,12 @@ class IncrementalSfM:
             index = {k: cv2.flann_Index(desc[k], dict(algorithm=1, trees=4)) for k in used}
 
             def work(pair):
+                try:
+                    return work_cv(pair)
+                except cv2.error:
+                    return None                  # one pair OpenCV can't handle is left out
+
+            def work_cv(pair):
                 i, j = pair
                 # each pair gets its own seed, so the result doesn't depend on which
                 # worker thread (and what it ran before) picks the pair up
@@ -655,7 +691,10 @@ class IncrementalSfM:
                     mm = self._flann_matches(index[j], desc[i], index[i], desc[j])
                 g = self._verify_pair(cameras, views, i, j, mm)
                 if g is not None and self.guided:
-                    g = self._guided(views, g, index, desc)
+                    try:
+                        g = self._guided(views, g, index, desc)
+                    except cv2.error:
+                        pass                     # keep the pair as verified, without extra matches
                 return g
 
             workers = max(1, min(8, (os.cpu_count() or 2)))
@@ -819,10 +858,13 @@ class IncrementalSfM:
             ci, cj = cams[vi.camera_id], cams[vj.camera_id]
             n1 = undistort_points(ci, vi.keypoints[p.matches[:, 0]])
             n2 = undistort_points(cj, vj.keypoints[p.matches[:, 1]])
-            E, mask = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.9999, 1.5 / ci.f)
-            if E is None or E.shape != (3, 3):
-                continue
-            good, R, t, pmask = cv2.recoverPose(E, n1, n2, np.eye(3), mask=mask)
+            try:
+                E, mask = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.9999, 1.5 / ci.f)
+                if E is None or E.shape != (3, 3):
+                    continue
+                good, R, t, pmask = cv2.recoverPose(E, n1, n2, np.eye(3), mask=mask)
+            except cv2.error:
+                continue                         # a pair OpenCV can't solve: try the next one
             if good < self.min_inliers:
                 continue
             vi.rvec, vi.tvec = np.zeros(3), np.zeros(3)
@@ -932,13 +974,16 @@ class IncrementalSfM:
             v, cam = views[vid], cams[views[vid].camera_id]
             obj = np.array([x for _, x in items], dtype=np.float64)
             img = undistort_points(cam, v.keypoints[[k for k, _ in items]])
-            ok, rvec, tvec, inl = cv2.solvePnPRansac(
-                obj, img, np.eye(3), None, iterationsCount=2000,
-                reprojectionError=self.max_reproj_px / cam.f, confidence=0.9999, flags=cv2.SOLVEPNP_SQPNP)
-            if not ok or inl is None or len(inl) < max(12, self.min_inliers // 2):
-                continue
-            inl = inl.ravel()
-            rvec, tvec = cv2.solvePnPRefineLM(obj[inl], img[inl], np.eye(3), None, rvec, tvec)
+            try:
+                ok, rvec, tvec, inl = cv2.solvePnPRansac(
+                    obj, img, np.eye(3), None, iterationsCount=2000,
+                    reprojectionError=self.max_reproj_px / cam.f, confidence=0.9999, flags=cv2.SOLVEPNP_SQPNP)
+                if not ok or inl is None or len(inl) < max(12, self.min_inliers // 2):
+                    continue
+                inl = inl.ravel()
+                rvec, tvec = cv2.solvePnPRefineLM(obj[inl], img[inl], np.eye(3), None, rvec, tvec)
+            except cv2.error:
+                continue                         # this photo can't be placed from these points yet
             v.rvec, v.tvec = rvec.reshape(3), tvec.reshape(3)
             return vid
         return None
