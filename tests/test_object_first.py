@@ -23,6 +23,15 @@ def test_setups_from_names_folders_and_shot_tags(tmp_path):
     assert len(set(setups_of(["a.jpg", "b.jpg"]).values())) == 1
 
 
+def test_setups_keep_videos_apart():
+    # The same shot number in two videos is two setups; a plain video's frames are one more.
+    two = ["a_s00_0000.jpg", "a_s00_0001.jpg", "b_s00_0002.jpg", "b_s00_0003.jpg",
+           "c_0004.jpg", "c_0005.jpg"]
+    s = setups_of(two)
+    assert s[two[0]] == s[two[1]] != s[two[2]] == s[two[3]]
+    assert s[two[4]] == s[two[5]] not in (s[two[0]], s[two[2]])
+
+
 def test_look_at_needs_cameras_from_round_the_object():
     ring = [np.array([5 * math.cos(a), 5 * math.sin(a), 2.0]) for a in np.linspace(0, 3, 8)]
     dirs = [(np.array([0, 0, 0.5]) - C) / np.linalg.norm(np.array([0, 0, 0.5]) - C) for C in ring]

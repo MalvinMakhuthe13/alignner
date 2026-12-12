@@ -70,8 +70,19 @@ def setups_of(paths: Sequence[str], *, gap_minutes: float = 15.0) -> Dict[str, s
         return len(n) >= 2 and sum(1 for c in n.values() if c >= 2) >= 2
 
     shots = {p: IncrementalSfM._shot_of(p) for p in paths}
-    if all(shots.values()) and usable(shots):
-        return {p: "shot " + s for p, s in shots.items()}
+    if any(shots.values()):
+        # Frames from edited videos: each shot of each video is its own setup ("a_s00_…" and
+        # "b_s00_…" are different videos). Frames without a tag group by their video's name.
+        def shot_group(p: str) -> str:
+            if not shots[p]:
+                return _name_group(p)
+            video = re.sub(r"_s\d{2}_\d{4}$", "", Path(p).stem)
+            return f"{video} shot {shots[p]}"
+        tagged = {p: shot_group(p) for p in paths}
+        if usable(tagged):
+            if len({re.sub(r" shot \d{2}$", "", g) for g in tagged.values()}) == 1:
+                return {p: "shot " + shots[p] if shots[p] else g for p, g in tagged.items()}
+            return tagged
     folders = {p: str(Path(p).parent) for p in paths}
     if usable(folders):
         return {p: Path(f).name for p, f in folders.items()}

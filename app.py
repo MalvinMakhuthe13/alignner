@@ -186,6 +186,19 @@ def _video_key(vf) -> str:
     return f"{vf.name}:{vf.size}"
 
 
+_section_marker = None
+
+
+def section_marker(**kw):
+    """Buttons under a playing video to mark sections while it plays (components/section_marker)."""
+    global _section_marker
+    if _section_marker is None:
+        import streamlit.components.v1 as components
+        _section_marker = components.declare_component(
+            "section_marker", path=str(Path(__file__).parent / "components" / "section_marker"))
+    return _section_marker(**kw)
+
+
 def _video_on_disk(vf) -> Path:
     """The uploaded video written to disk once, to look at its frames while marking sections."""
     cache = ss.setdefault("video_cache", {})
@@ -238,16 +251,39 @@ def section_picker(vf) -> None:
         if dur <= 0:
             st.warning("Couldn't read how long this video is.")
             return
-        st.caption("Move to a part where the subject really shows, press **Start here**, move to where it ends, "
-                   "press **End here**, then **Add section**. Add as many as you like: frames are only taken from "
-                   "inside them (the presenter, road, dashboard and other cars stay out). Leave it empty to use "
-                   "the whole video. Optional: drag a box round the subject on the frame before adding the "
+        st.caption("Play the video and mark the parts where the subject really shows: press **Start here** and "
+                   "**End here**, or press **Mark while playing** (or hold-tap **M**) at the start and again at the "
+                   "end. Add as many as you like: frames are only taken from inside them (the presenter, road, "
+                   "dashboard and other cars stay out). Leave it empty to use the whole video.")
+        st.video(str(vp))
+        ev_ = section_marker(sections=[{"start": s_.start, "end": s_.end} for s_ in secs], duration=dur,
+                             key=f"marker_{key}", default=None)
+        seen_ = ss.setdefault("marker_seen", set())
+        if isinstance(ev_, dict) and ev_.get("id") and ev_["id"] not in seen_:
+            seen_.add(ev_["id"])
+            try:
+                if ev_.get("action") == "add":
+                    a_, b_ = sorted((float(ev_["start"]), float(ev_["end"])))
+                    if b_ - a_ >= 0.2:
+                        secs.append(Section(a_, b_))
+                        secs = clean_sections(secs, dur)
+                        store[key] = [s_.to_dict() for s_ in secs]
+                elif ev_.get("action") == "frame":            # look at this frame below (to draw a box)
+                    ss[f"sec_t_{key}"] = round(min(dur, max(0.0, float(ev_["t"]))), 1)
+            except (KeyError, TypeError, ValueError):
+                pass
+        st.caption("If the video doesn't play here (some phone videos don't play in a browser), use the "
+                   "slider below instead. Optional: drag a box round the subject on the frame before adding a "
                    "section; *Line up the object only* then cuts it out starting from your box.")
         if secs:
             png = _timeline_png(str(vp), json.dumps([s_.to_dict() for s_ in secs]))
             if png:
                 st.image(png, caption="Green = your sections (the rest is left out) · orange dot = box", **FULL)
-        t = st.slider("Look at (seconds)", 0.0, dur, 0.0, step=0.1, format="%.1f", key=f"sec_t_{key}")
+        t_key = f"sec_t_{key}"
+        if t_key in ss:
+            t = st.slider("Look at (seconds)", 0.0, dur, step=0.1, format="%.1f", key=t_key)
+        else:
+            t = st.slider("Look at (seconds)", 0.0, dur, 0.0, step=0.1, format="%.1f", key=t_key)
         img = frame_at(str(vp), t, side=900)
         box = None
         if img is not None:
@@ -311,6 +347,35 @@ def section_picker(vf) -> None:
                             n_.box, n_.box_at = o_.box, o_.box_at
                 store[key] = [s_.to_dict() for s_ in clean_sections(new, dur)]
                 st.rerun()
+        if secs:
+            clip_key, sig_ = f"sec_clips_{key}", sections_text(secs)
+            made = ss.get(clip_key)
+            if made and made[0] != sig_:
+                made = None; ss.pop(clip_key, None)
+            if made is None:
+                if st.button(f"🎞️ Make {len(secs)} clip{'s' if len(secs) != 1 else ''} of these sections",
+                             key=f"sec_mkclips_{key}"):
+                    from src.sections import cut_clips
+                    out_ = Path(tempfile.mkdtemp(prefix="alignner_clips_")) / f"{Path(vf.name).stem}_sections"
+                    with st.spinner("Cutting the sections out of the video…"):
+                        try:
+                            cut_clips(str(vp), secs, str(out_))
+                        except (ValueError, OSError) as e:
+                            st.error(f"Couldn't cut the clips: {e}")
+                        else:
+                            ss[clip_key] = (sig_, zip_folder(out_), str(out_))
+                            st.rerun()
+            else:
+                d1_, d2_ = st.columns(2)
+                d1_.download_button(f"⬇️ Download the {len(secs)} section clip{'s' if len(secs) != 1 else ''} (.zip)",
+                                    made[1], f"{Path(vf.name).stem}_sections.zip", "application/zip",
+                                    key=f"sec_dlclips_{key}", **FULL)
+                if DESKTOP and d2_.button("📂 Save the clips in a folder", key=f"sec_saveclips_{key}", **FULL):
+                    dst_ = save_folder(f"{Path(vf.name).stem}_sections")
+                    for f_ in Path(made[2]).glob("*"):
+                        shutil.copy2(f_, dst_ / f_.name)
+                    open_folder(dst_)
+                    st.caption(f"Saved in {dst_}")
 
 
 def thumb_b64(path, w=240):
@@ -654,6 +719,19 @@ with t_in:
         q = {Path(x.name).name: x for x in T.image_quality(rec)} if rec else {}
         reg = sum(1 for x in q.values() if x.registered)
         st.caption(f"{len(inputs)} images" + (f" · {reg} placed" if rec else ""))
+        if ss.get("frames_zip_for") != inputs:
+            ss.pop("frames_zip", None)
+        if "frames_zip" in ss:
+            st.download_button(f"⬇️ Download these {len(inputs)} frames (.zip)", ss["frames_zip"],
+                               "alignner_frames.zip", "application/zip", key="dl_frames")
+        elif st.button(f"📦 Get these {len(inputs)} frames as a .zip", key="mk_frames_zip"):
+            buf_ = io.BytesIO()
+            with zipfile.ZipFile(buf_, "w", zipfile.ZIP_STORED) as z_:
+                for p_ in inputs:
+                    if Path(p_).exists():
+                        z_.write(p_, Path(p_).name)
+            ss["frames_zip"], ss["frames_zip_for"] = buf_.getvalue(), list(inputs)
+            st.rerun()
         cols = st.columns(6)
         for i, path in enumerate(inputs):
             name = Path(path).name

@@ -1,0 +1,206 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+  Alignner · subject section marker.
+  Sits right under a video player (st.video) and marks sections on it while it plays:
+  it finds that player in the page, reads its time, and sends each new section to Python.
+  Plain HTML/JS, no build step. Talks to Streamlit with its component messages (API v1).
+-->
+<style>
+  :root { --bg:#15181d; --line:#23272e; --txt:#e6e6e6; --mut:#8a919b; --acc:#c8ff00; --rec:#ff4d4d; }
+  html, body { margin:0; background:transparent; color:var(--txt); font:14px/1.35 system-ui, sans-serif; }
+  .bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .time { font:600 15px/1 ui-monospace, monospace; padding:6px 8px; background:var(--bg); border:1px solid var(--line); border-radius:8px; min-width:118px; text-align:center; }
+  button { background:var(--bg); color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:6px 10px; font:500 13px system-ui; cursor:pointer; }
+  button:hover { border-color:#3a4049; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.primary { border-color:#4a5d00; color:var(--acc); }
+  button.rec { border-color:var(--rec); color:#fff; background:#3a1010; }
+  button.small { padding:4px 7px; font-size:12px; }
+  .msg { color:var(--mut); font-size:12.5px; margin:6px 0 2px; min-height:17px; }
+  .msg b { color:var(--txt); }
+  .chips { display:flex; flex-wrap:wrap; gap:5px; margin-top:4px; }
+  .chip { display:flex; align-items:center; gap:4px; background:#18210a; border:1px solid #3a5a00; border-radius:14px; padding:2px 4px 2px 9px; font-size:12px; }
+  .chip button { border:0; background:transparent; padding:2px 5px; color:var(--acc); }
+  .lane { position:relative; height:10px; background:#24282f; border-radius:5px; margin:7px 0 2px; overflow:hidden; cursor:pointer; }
+  .lane .sec { position:absolute; top:0; bottom:0; background:#50c83c; }
+  .lane .pend { position:absolute; top:0; bottom:0; background:rgba(255,77,77,.65); }
+  .lane .head { position:absolute; top:-2px; bottom:-2px; width:2px; background:#fff; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <span class="time" id="time">waiting…</span>
+  <button id="start" title="Start a section at the current moment">⏮ Start here</button>
+  <button id="end" class="primary" title="End the section here and add it">⏭ End here + add</button>
+  <button id="rec" title="Press once where the subject comes in and once where it goes (or press M on the keyboard while it plays)">● Mark while playing</button>
+  <button id="frame" title="Show this frame below to draw a box round the subject">🖼 This frame</button>
+  <span style="flex:1"></span>
+  <button class="small" data-rate="0.5">0.5×</button>
+  <button class="small" data-rate="1">1×</button>
+  <button class="small" data-rate="2">2×</button>
+</div>
+<div class="lane" id="lane" title="Your sections (green). Click to jump."></div>
+<div class="msg" id="msg"></div>
+<div class="chips" id="chips"></div>
+
+<script>
+(function () {
+  "use strict";
+  var args = { sections: [], duration: 0 };
+  var video = null, pending = null, stopAt = null, lastH = 0;
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ── Streamlit component messages (API v1)
+  function post(type, data) {
+    var m = { isStreamlitMessage: true, type: type };
+    for (var k in (data || {})) m[k] = data[k];
+    window.parent.postMessage(m, "*");
+  }
+  function sendValue(v) { post("streamlit:setComponentValue", { value: v, dataType: "json" }); }
+  function fitHeight() {
+    var h = Math.ceil(document.body.scrollHeight) + 4;
+    if (h !== lastH) { lastH = h; post("streamlit:setFrameHeight", { height: h }); }
+  }
+  var uid = function () { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); };
+
+  // ── the player right above this marker
+  function findVideo() {
+    var doc, me = window.frameElement;
+    try { doc = window.parent.document; } catch (e) { return null; }
+    if (!doc || !me) return null;
+    var vids = doc.querySelectorAll("video"), best = null;
+    for (var i = 0; i < vids.length; i++) {
+      if (vids[i].compareDocumentPosition(me) & 4) best = vids[i];   // the marker comes after it
+    }
+    return best;
+  }
+
+  function fmt(t) {
+    if (!isFinite(t)) return "–";
+    t = Math.max(0, t);
+    var m = Math.floor(t / 60), s = t - 60 * m;
+    return m + ":" + (s < 10 ? "0" : "") + s.toFixed(1);
+  }
+  function now() { return video ? video.currentTime : 0; }
+  function dur() { return (video && isFinite(video.duration) && video.duration) || args.duration || 0; }
+
+  function say(html) { $("msg").innerHTML = html; fitHeight(); }
+
+  function addSection(a, b) {
+    var lo = Math.min(a, b), hi = Math.max(a, b);
+    if (hi - lo < 0.2) { say("That section is too short: keep it going a little longer."); return; }
+    args.sections = args.sections.concat([{ start: lo, end: hi }]);      // shown at once, Python confirms
+    sendValue({ action: "add", start: lo, end: hi, id: uid() });
+    pending = null;
+    say("Added <b>" + fmt(lo) + " → " + fmt(hi) + "</b>. Keep going and mark the next one.");
+    draw();
+  }
+
+  function toggleRec() {
+    if (!video) return;
+    if (pending === null) {
+      pending = now();
+      if (video.paused) video.play();
+      say("Marking from <b>" + fmt(pending) + "</b>… press again (or M) where the subject leaves.");
+    } else {
+      addSection(pending, now());
+    }
+    draw();
+  }
+
+  function draw() {
+    var d = dur(), lane = $("lane");
+    var html = "";
+    if (d > 0) {
+      args.sections.forEach(function (s) {
+        html += '<div class="sec" style="left:' + (100 * s.start / d) + '%;width:' + (100 * (s.end - s.start) / d) + '%"></div>';
+      });
+      if (pending !== null) {
+        var a = Math.min(pending, now()), b = Math.max(pending, now());
+        html += '<div class="pend" style="left:' + (100 * a / d) + '%;width:' + (100 * (b - a) / d) + '%"></div>';
+      }
+      html += '<div class="head" style="left:' + (100 * now() / d) + '%"></div>';
+    }
+    lane.innerHTML = html;
+    $("time").textContent = video ? fmt(now()) + " / " + fmt(d) : "waiting…";
+    $("rec").className = pending === null ? "" : "rec";
+    $("rec").textContent = pending === null ? "● Mark while playing" : "■ End section (M)";
+    ["start", "end", "rec", "frame"].forEach(function (id) { $(id).disabled = !video; });
+    $("end").disabled = !video || pending === null;
+  }
+
+  function drawChips() {
+    var c = $("chips"); c.innerHTML = "";
+    args.sections.forEach(function (s, i) {
+      var el = document.createElement("span"); el.className = "chip";
+      el.appendChild(document.createTextNode((i + 1) + ". " + fmt(s.start) + " → " + fmt(s.end)));
+      var b = document.createElement("button"); b.textContent = "▶"; b.title = "Play this section";
+      b.onclick = function () { if (!video) return; video.currentTime = s.start; stopAt = s.end; video.play(); };
+      el.appendChild(b); c.appendChild(el);
+    });
+    fitHeight();
+  }
+
+  function attach() {
+    var v = findVideo();
+    if (v && v !== video) {
+      video = v;
+      ["timeupdate", "seeked", "loadedmetadata", "play", "pause"].forEach(function (ev) { v.addEventListener(ev, tick); });
+      if (pending === null) say("Play the video. Press <b>● Mark while playing</b> (or <b>M</b>) where the subject comes in and again where it goes. Pause and use <b>Start here</b> / <b>End here</b> for exact frames.");
+    }
+    if (!v && !video) say("Couldn't find the video player above. Use the slider below instead.");
+    draw();
+  }
+  function tick() {
+    if (stopAt !== null && video && video.currentTime >= stopAt) { stopAt = null; video.pause(); }
+    draw();
+  }
+
+  // ── buttons
+  $("start").onclick = function () { pending = now(); say("Start at <b>" + fmt(pending) + "</b>. Move to the end and press <b>End here + add</b>."); draw(); };
+  $("end").onclick = function () { if (pending !== null) addSection(pending, now()); };
+  $("rec").onclick = toggleRec;
+  $("frame").onclick = function () {
+    if (!video) return;
+    video.pause();
+    sendValue({ action: "frame", t: now(), id: uid() });
+    say("Frame at <b>" + fmt(now()) + "</b> is shown below: drag a box round the subject there.");
+  };
+  Array.prototype.forEach.call(document.querySelectorAll("[data-rate]"), function (b) {
+    b.onclick = function () { if (video) video.playbackRate = parseFloat(b.getAttribute("data-rate")); };
+  });
+  $("lane").onclick = function (e) {
+    var r = this.getBoundingClientRect(), d = dur();
+    if (video && d > 0) video.currentTime = d * (e.clientX - r.left) / r.width;
+  };
+  // M on the keyboard while this player plays (not while typing somewhere)
+  function onKey(e) {
+    if ((e.key || "").toLowerCase() !== "m" || e.ctrlKey || e.metaKey || e.altKey) return;
+    var t = e.target || {}, tag = (t.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || t.isContentEditable) return;
+    if (video && !video.paused) { e.preventDefault(); toggleRec(); }
+  }
+  document.addEventListener("keydown", onKey);
+  try { window.parent.document.addEventListener("keydown", onKey); } catch (e) { /* no access: own keys only */ }
+
+  // ── from Python
+  window.addEventListener("message", function (e) {
+    var d = e.data || {};
+    if (d.type !== "streamlit:render") return;
+    var a = d.args || {};
+    args.sections = (a.sections || []).map(function (s) { return { start: +s.start, end: +s.end }; });
+    args.duration = +a.duration || 0;
+    attach(); drawChips();
+  });
+
+  setInterval(function () { if (!video || !video.isConnected) { video = null; attach(); } }, 700);
+  post("streamlit:componentReady", { apiVersion: 1 });
+  draw(); fitHeight();
+  window.__alignnerMarker = { findVideo: findVideo, state: function () { return { pending: pending, sections: args.sections, hasVideo: !!video }; } };
+})();
+</script>
+</body>
+</html>
