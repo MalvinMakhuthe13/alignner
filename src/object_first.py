@@ -501,7 +501,7 @@ def object_first(paths: Sequence[str], out_dir: str, *,
         message = ("Couldn't find the object on its own. Draw a box round it on one photo (one per "
                    "setup is best), or walk round it so the photos all look at it.")
         if setup_failures:
-            message += "\\nSetup diagnostics: " + " | ".join(setup_failures)
+            message += "\nSetup diagnostics: " + " | ".join(setup_failures)
         raise ValueError(message)
     # the rest (setups too small to line up on their own, photos that weren't placed): followed in 2D
     masks, _, fgs = follow(paths, refs, feats, st, progress=lambda f, m: pr(0.85 + 0.13 * f, m))
