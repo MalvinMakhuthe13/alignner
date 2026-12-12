@@ -165,23 +165,6 @@ class TrackDiagnostics:
             "descriptor_ratio": None,
             "descriptor_evidence_available": False,
        }
-                # Preserve full component membership for the primary conflict hotspot.
-        # Store as [view_id, keypoint_id] pairs to retain integer IDs.
-        target_pair = {
-            "20261028_144530(0).jpg",
-            "20261028_144531.jpg",
-        }
-
-        if {row["image_i"], row["image_j"]} == target_pair:
-            row["component_a_observations"] = [
-                [int(view_id), int(keypoint_id)]
-                for view_id, keypoint_id in sorted(r["obs_a"].items())
-            ]
-            row["component_b_observations"] = [
-                [int(view_id), int(keypoint_id)]
-                for view_id, keypoint_id in sorted(r["obs_b"].items())
-            ]
-
         self._write(self._reject_file, row)
         self._rejection_counts["total"] += 1
         self._rejection_counts["component_a_multiview"] += int(row["component_a_multiview"])

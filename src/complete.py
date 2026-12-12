@@ -12,7 +12,7 @@ Why the flip is exact: reflecting the world by S (a mirror, det −1) and the
 camera by the same S gives a camera that sees the reflected object exactly as
 the real one saw the real object, but left↔right swapped. With R' = F·R·S
 (F = diag(−1, 1, 1)) the camera-space point is F·x, i.e. u' = W − u: the
-flipped photo, a proper rotation (det = +1), principal point cx' = W − cx.
+flipped photo, a proper rotation (det = +1), principal point cx' = W − 1 − cx (pixel-centre convention).
 
 Only directions no real camera covers get a mirrored view (real pixels win),
 and only the object goes in: the cut-outs (transparent background) and the
@@ -24,6 +24,7 @@ so it runs after the app's export, from the command line, or on any model.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import struct
 from dataclasses import dataclass, field
@@ -175,7 +176,7 @@ def mirror_view(v: View, n: np.ndarray, d: float, name: str) -> View:
     S = np.eye(3) - 2.0 * np.outer(n, n)
     C2 = reflect_points(v.C[None], n, d)[0]
     R2 = F_FLIP @ v.R @ S
-    K2 = v.K.copy(); K2[0, 2] = v.w - v.K[0, 2]
+    K2 = v.K.copy(); K2[0, 2] = (v.w - 1.0) - v.K[0, 2]
     return View(name, K2, R2, -R2 @ C2, v.w, v.h, v.cam_id)
 
 
@@ -430,10 +431,21 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
     root, views, P, col = load_model(colmap_dir)
     if len(views) < 2 or len(P) < 60:
         raise ValueError("Need an aligned model with at least 2 photos and some 3D points.")
-    out = Path(out_dir)
-    if out.exists():
-        shutil.rmtree(out)
-    (out / "images").mkdir(parents=True)
+    out = Path(out_dir).expanduser()
+    # Never let a mistaken output path delete the input model (or its parent).
+    root_resolved = root.resolve()
+    out_resolved = out.resolve()
+    if out_resolved == root_resolved or out_resolved.is_relative_to(root_resolved) or root_resolved.is_relative_to(out_resolved):
+        raise ValueError("Output folder must be separate from, and must not contain or sit inside, the input COLMAP folder.")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage = out.with_name(f".{out.name}.staging")
+    backup = out.with_name(f".{out.name}.backup")
+    # Build beside the destination so publication is an atomic same-filesystem rename.
+    if stage.exists():
+        shutil.rmtree(stage) if stage.is_dir() else stage.unlink()
+    if backup.exists():
+        shutil.rmtree(backup) if backup.is_dir() else backup.unlink()
+    (stage / "images").mkdir(parents=True)
     up = scene_up(views)
     pr(0.02, "Finding the object")
     masks = _alpha_masks(root, views)
@@ -453,7 +465,7 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
     new_views: List[View] = []
     for v in views:
         name = Path(v.name).stem + ".png"
-        _write_rgba(_image_path(root, v.name), masks[v.name], out / "images" / name)
+        _write_rgba(_image_path(root, v.name), masks[v.name], stage / "images" / name)
         new_views.append(View(name, v.K, v.R, v.t, v.w, v.h, v.cam_id))
     Pout, Cout = O, Ocol
     added: List[View] = []
@@ -472,21 +484,35 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
             dvec = mv.C - centre; dvec /= np.linalg.norm(dvec) + 1e-12
             if np.max(real_dirs @ dvec) > cos_gap:
                 continue                        # a real camera already sees this side: real pixels win
-            _write_rgba(_image_path(root, v.name), masks[v.name], out / "images" / mv.name, flip=True)
+            _write_rgba(_image_path(root, v.name), masks[v.name], stage / "images" / mv.name, flip=True)
             added.append(mv)
             pr(0.8 + 0.18 * (k + 1) / len(views), f"Mirrored view {len(added)}")
         if added:
             M = reflect_points(O, mir.n, mir.d)
             Pout = np.vstack([O, M]); Cout = np.vstack([Ocol, Ocol])
     if not added:
-        shutil.rmtree(out, ignore_errors=True)
+        shutil.rmtree(stage, ignore_errors=True)
         pr(1.0, "Nothing filled")
         return FillResult(out="", mirrored=0, real=len(views), coverage_before=cov0, coverage_after=cov0,
                           mirror_score=float(mir.score) if mir else 0.0, object_points=int(len(obj)),
                           skipped=skipped or "No mirrored view was needed.",
                           info={"object_from": how, "mirror_contrast": float(mir.contrast) if mir else 0.0})
     allv = new_views + added
-    write_model(out, allv, Pout, Cout)
+    write_model(stage, allv, Pout, Cout)
+    # Preserve an existing good result until the replacement is complete.
+    moved_old = False
+    try:
+        if out.exists():
+            out.replace(backup)
+            moved_old = True
+        stage.replace(out)
+    except Exception:
+        if moved_old and backup.exists() and not out.exists():
+            backup.replace(out)
+        raise
+    else:
+        if backup.exists():
+            shutil.rmtree(backup) if backup.is_dir() else backup.unlink()
     cov1 = azimuth_coverage(allv, centre, up)
     pr(1.0, "Done")
     return FillResult(out=str(out), mirrored=len(added), real=len(views), coverage_before=cov0, coverage_after=cov1,

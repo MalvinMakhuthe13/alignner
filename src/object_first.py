@@ -387,12 +387,13 @@ def masks_3d(paths: List[str], seeds: Optional[Dict[str, np.ndarray]], feats: Di
     from .sfm import IncrementalSfM
     from .masking import views_of, silhouette, _load
     pr = progress or (lambda f, m: None)
-    rec = IncrementalSfM(max_features=5000, feature_max_side=1600, affine=False, guided=False, complete=False,
+    rec = IncrementalSfM(max_features=5000, feature_max_side=1600, affine="auto", guided=True, complete=False,
                          progress=lambda f, m: pr(0.7 * f, "Lining up the setup: " + m)).run(paths)
     tracks = rec.points
     vs = views_of(rec)
     if len(tracks) < 200 or len(vs.paths) < 3:
-        return {}
+        raise ValueError(f"Only {len(vs.paths)}/{len(paths)} photos registered with {len(tracks)} 3D tracks; "
+                         "automatic 3D object finding needs at least 3 registered views and 200 tracks.")
     P = np.array([t.xyz for t in tracks], float)
     seed_idx: List[int] = []
     for k, t in enumerate(tracks):
@@ -408,7 +409,8 @@ def masks_3d(paths: List[str], seeds: Optional[Dict[str, np.ndarray]], feats: Di
         Cs = np.array([-R.T @ t for R, t in zip(vs.R, vs.t)]); Ds = np.array([R[2] for R in vs.R])
         c, spread = _look_at(Cs, Ds)
         if c is None or spread < 0.08:
-            return {}                     # tracking shot / no clear centre: can't tell without a seed
+            raise ValueError(f"Camera viewing rays do not converge on a stable object centre (spread={spread:.3f}); "
+                             "use a box on one frame or a more complete walk-around.")
         d = np.linalg.norm(P - c, axis=1)
         seed_idx = list(np.argsort(d)[: max(30, len(P) // 25)])
     up = np.mean([-R[1] for R in vs.R], axis=0); up /= np.linalg.norm(up) + 1e-12
@@ -476,23 +478,31 @@ def object_first(paths: Sequence[str], out_dir: str, *,
         how = "found automatically"
     # 3D, setup by setup: the whole object, also the sides only one setup sees
     found3d: Dict[str, np.ndarray] = {}
+    setup_failures: List[str] = []
     todo = [(s_, ps) for s_, ps in by_setup.items() if use_3d and len(ps) >= 4]
     for k, (s_, ps) in enumerate(todo):
         own = {p: seeds[p] for p in ps if p in seeds}
         if boxes and not own and len(seeds):
             continue                      # boxes elsewhere: this setup is followed from them below
         try:
-            found3d.update(masks_3d(ps, own or None, feats,
-                                    progress=lambda f, m, k=k, s_=s_: pr(0.25 + 0.5 * (k + f) / len(todo), f"{s_}: {m}")))
-        except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error):
-            pass
+            found = masks_3d(ps, own or None, feats,
+                             progress=lambda f, m, k=k, s_=s_: pr(0.25 + 0.5 * (k + f) / len(todo), f"{s_}: {m}"))
+            if found:
+                found3d.update(found)
+            else:
+                setup_failures.append(f"{s_}: 3D object finder returned no usable masks")
+        except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error) as exc:
+            setup_failures.append(f"{s_}: {type(exc).__name__}: {exc}")
     refs = {**seeds, **found3d}
     if not boxes and len(set(st.values())) >= 2 and not {st[p] for p in found3d} >= set(st.values()):
         # setups 3D couldn't settle (too few photos, tracking shots): what matches across setups
         refs = {**auto_seeds(paths, st, feats, progress=lambda f, m: pr(0.75 + 0.1 * f, m)), **refs}
     if not refs:
-        raise ValueError("Couldn't find the object on its own. Draw a box round it on one photo (one per "
-                         "setup is best), or walk round it so the photos all look at it.")
+        message = ("Couldn't find the object on its own. Draw a box round it on one photo (one per "
+                   "setup is best), or walk round it so the photos all look at it.")
+        if setup_failures:
+            message += "\nSetup diagnostics: " + " | ".join(setup_failures)
+        raise ValueError(message)
     # the rest (setups too small to line up on their own, photos that weren't placed): followed in 2D
     masks, _, fgs = follow(paths, refs, feats, st, progress=lambda f, m: pr(0.85 + 0.13 * f, m))
     full = {p: (_generous(m, np.zeros((0, 2)), grow=0.012) if p in found3d
