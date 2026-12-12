@@ -15,6 +15,7 @@ import json
 import shutil
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 import cv2
@@ -27,6 +28,7 @@ from src.sfm import IncrementalSfM, camera_center, export_colmap
 from src import scene_tools as T
 from src.dense import densify, write_ply, brush_cloud, DenseCloud
 from src.video import smart_frames
+from src.sections import fmt_time
 from src.splat_clean import read_splat_ply, write_splat_ply, clean_splats
 
 st.set_page_config(page_title="Alignner", page_icon="📷", layout="wide", initial_sidebar_state="expanded")
@@ -147,10 +149,13 @@ FULL = {"width": "stretch"} if _ver >= (1, 50) else {"use_container_width": True
 
 
 # ─────────────────────────────────────────── helpers
-def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=None, subject=True):
+def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=None, subject=True, sections=None):
     vp = tmpdir.parent / Path(filename).name
     vp.write_bytes(video_bytes)
     try:
+        if sections:
+            # you marked where the subject is: frames from those parts only (no guessing)
+            return smart_frames(str(vp), str(tmpdir), target=target, mode=mode, sections=sections, progress=progress)
         if mode in ("auto", "footage") and subject:
             look = tmpdir.parent / f"_look_{Path(filename).stem}"
             vf = smart_frames(str(vp), str(look), target=target, mode=mode,
@@ -175,6 +180,137 @@ def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=N
     finally:
         vp.unlink(missing_ok=True)
     return vf
+
+
+def _video_key(vf) -> str:
+    return f"{vf.name}:{vf.size}"
+
+
+def _video_on_disk(vf) -> Path:
+    """The uploaded video written to disk once, to look at its frames while marking sections."""
+    cache = ss.setdefault("video_cache", {})
+    key = _video_key(vf)
+    p_ = cache.get(key)
+    if not p_ or not Path(p_).exists():
+        d = Path(tempfile.mkdtemp(prefix="alignner_vid_"))
+        p_ = str(d / Path(vf.name).name)
+        Path(p_).write_bytes(vf.getvalue())
+        cache[key] = p_
+    return Path(p_)
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _timeline_png(video_path: str, sections_json: str) -> bytes:
+    from src.sections import Section, timeline_strip
+    secs = [Section.from_dict(d) for d in json.loads(sections_json)]
+    img = timeline_strip(video_path, secs, n=14, thumb_h=64)
+    if img is None:
+        return b""
+    ok, buf = cv2.imencode(".png", img)
+    return buf.tobytes() if ok else b""
+
+
+def video_sections(vf) -> list:
+    """The subject sections marked for this video (Section objects, cleaned)."""
+    from src.sections import Section, clean_sections
+    return clean_sections([Section.from_dict(d) for d in ss.get("sections", {}).get(_video_key(vf), [])])
+
+
+def section_picker(vf) -> None:
+    """Mark as many stretches of one video as you like where the subject really shows,
+    each with an optional box round it."""
+    from src.sections import (Section, clean_sections, covered, fmt_time, frame_at, parse_sections,
+                              sections_text, video_info)
+    key = _video_key(vf)
+    store = ss.setdefault("sections", {})
+    secs = [Section.from_dict(d) for d in store.get(key, [])]
+    vp = _video_on_disk(vf)
+    try:
+        info = video_info(str(vp))
+    except ValueError:
+        st.warning(f"{vf.name}: couldn't open this video to mark sections.")
+        return
+    dur = float(info["duration"])
+    head = (f"🎬 {vf.name} · {len(secs)} subject section{'s' if len(secs) != 1 else ''} "
+            f"({fmt_time(covered(secs))} of {fmt_time(dur)})" if secs
+            else f"🎬 {vf.name} · whole video ({fmt_time(dur)}) · mark the parts that show the subject")
+    with st.expander(head, expanded=False):
+        if dur <= 0:
+            st.warning("Couldn't read how long this video is.")
+            return
+        st.caption("Move to a part where the subject really shows, press **Start here**, move to where it ends, "
+                   "press **End here**, then **Add section**. Add as many as you like: frames are only taken from "
+                   "inside them (the presenter, road, dashboard and other cars stay out). Leave it empty to use "
+                   "the whole video. Optional: drag a box round the subject on the frame before adding the "
+                   "section; *Line up the object only* then cuts it out starting from your box.")
+        if secs:
+            png = _timeline_png(str(vp), json.dumps([s_.to_dict() for s_ in secs]))
+            if png:
+                st.image(png, caption="Green = your sections (the rest is left out) · orange dot = box", **FULL)
+        t = st.slider("Look at (seconds)", 0.0, dur, 0.0, step=0.1, format="%.1f", key=f"sec_t_{key}")
+        img = frame_at(str(vp), t, side=900)
+        box = None
+        if img is not None:
+            h_, w_ = img.shape[:2]
+            fig = go.Figure(go.Image(z=img[:, :, ::-1]))
+            for s_ in secs:                               # show boxes of sections drawn near this frame
+                if s_.box and s_.box_at is not None and abs(s_.box_at - t) < 0.06:
+                    x0, y0, x1, y1 = s_.box
+                    fig.add_shape(type="rect", x0=x0 * w_, y0=y0 * h_, x1=x1 * w_, y1=y1 * h_,
+                                  line=dict(color="#ffa500", width=3))
+            fig.update_layout(dragmode="select", margin=dict(l=0, r=0, t=0, b=0), height=int(h_ * 0.62),
+                              xaxis=dict(visible=False), yaxis=dict(visible=False))
+            ev = st.plotly_chart(fig, key=f"sec_box_{key}_{t:.1f}", on_select="rerun", selection_mode="box", **FULL)
+            try:
+                bx = ev.selection.box[0] if ev and ev.selection and ev.selection.box else None
+                if bx:
+                    xs, ys = sorted(bx["x"]), sorted(bx["y"])
+                    box = (xs[0] / w_, ys[0] / h_, xs[1] / w_, ys[1] / h_)
+            except (AttributeError, KeyError, IndexError, TypeError):
+                box = None
+        a_key, b_key = f"sec_a_{key}", f"sec_b_{key}"
+        c1_, c2_, c3_ = st.columns(3)
+        if c1_.button("⏮ Start here", key=f"sec_start_{key}"):
+            ss[a_key] = t
+        if c2_.button("⏭ End here", key=f"sec_end_{key}"):
+            ss[b_key] = t
+        a_, b_ = ss.get(a_key), ss.get(b_key)
+        ready = a_ is not None and b_ is not None and abs(b_ - a_) >= 0.2
+        lo, hi = (min(a_, b_), max(a_, b_)) if ready else (None, None)
+        box_ok = box is not None and ready and lo <= t <= hi
+        if c3_.button("➕ Add section", type="primary", disabled=not ready, key=f"sec_add_{key}"):
+            secs.append(Section(lo, hi, box if box_ok else None, t if box_ok else None))
+            store[key] = [s_.to_dict() for s_ in clean_sections(secs, dur)]
+            ss.pop(a_key, None); ss.pop(b_key, None)
+            st.rerun()
+        new_txt = (f"New section: {fmt_time(a_) if a_ is not None else '…'} → "
+                   f"{fmt_time(b_) if b_ is not None else '…'}")
+        if box is not None:
+            new_txt += (" · with your box round the subject" if box_ok
+                        else " · the box is only kept when this frame is inside the section")
+        st.caption(new_txt)
+        for i_, s_ in enumerate(secs):
+            r1_, r2_ = st.columns([6, 1])
+            r1_.markdown(f"**{i_ + 1}.** {fmt_time(s_.start)} → {fmt_time(s_.end)} "
+                         f"({s_.end - s_.start:.1f} s)" + (f" · box at {fmt_time(s_.box_at)}" if s_.box else ""))
+            if r2_.button("✕", key=f"sec_rm_{key}_{i_}", help="Remove this section"):
+                secs.pop(i_)
+                store[key] = [x.to_dict() for x in secs]
+                st.rerun()
+        typed = st.text_input("Or type them (start-end, comma between sections)", value=sections_text(secs),
+                              placeholder="0:12-0:30, 1:05-1:20, 3:40-4:02", key=f"sec_txt_{key}_{zlib.crc32(sections_text(secs).encode())}")
+        if st.button("Use these times", key=f"sec_use_{key}", disabled=typed.strip() == sections_text(secs)):
+            try:
+                new = parse_sections(typed)
+            except ValueError as e:
+                st.error(str(e))
+            else:
+                for n_ in new:                            # keep a box whose frame is still inside
+                    for o_ in secs:
+                        if o_.box and o_.box_at is not None and n_.start <= o_.box_at <= n_.end and not n_.box:
+                            n_.box, n_.box_at = o_.box, o_.box_at
+                store[key] = [s_.to_dict() for s_ in clean_sections(new, dur)]
+                st.rerun()
 
 
 def thumb_b64(path, w=240):
@@ -433,6 +569,7 @@ with t_live:
             paths = [s_.path for s_ in sess.shots]
             srv.stop(); ss.pop("live_server", None)
             ss["inputs"] = paths
+            ss["section_boxes"] = {p_: b_ for p_, b_ in section_boxes.items() if p_ in set(paths)}
             ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
             ss["workdir"] = ss["live_dir"]
             for k in ("rec", "rec_aligned", "out_dir", "dense", "object_masks", "object_points"):
@@ -462,6 +599,10 @@ with t_in:
         image_files = st.file_uploader("Photos", type=["jpg", "jpeg", "png", "webp", "tif", "tiff"], accept_multiple_files=True)
     with c2:
         video_files = st.file_uploader("Videos", type=["mp4", "mov", "m4v", "avi", "mkv", "webm", "3gp"], accept_multiple_files=True)
+    if video_files:
+        st.markdown("**Subject sections** (optional): the parts of each video that really show the subject")
+        for vf_ in video_files:
+            section_picker(vf_)
     if st.button("Load inputs", type="primary", disabled=not (image_files or video_files)):
         tmp = Path(tempfile.mkdtemp(prefix="alignner_"))
         src = tmp / "input"; src.mkdir()
@@ -472,14 +613,18 @@ with t_in:
                 p_.write_bytes(f.getvalue()); paths.append(str(p_))
             mode = {"Auto-detect": "auto", "Camera moves round it": "orbit", "Object spins (turntable)": "turntable",
                     "Edited video (reviews, ads)": "footage"}[video_mode]
+            section_boxes = {}
             for vf in video_files or []:
                 bar = st.progress(0.0)
+                secs_ = video_sections(vf)
                 try:
                     res = extract_frames(vf.getvalue(), vf.name, max_frames, mode, src,
-                                         progress=lambda f, m: bar.progress(min(1.0, f), m), subject=keep_subject)
+                                         progress=lambda f, m: bar.progress(min(1.0, f), m), subject=keep_subject,
+                                         sections=secs_ or None)
                 except ValueError as e:
                     st.error(str(e)); continue
                 paths += res.paths
+                section_boxes.update(res.boxes)
                 st.caption(f"{vf.name}: {len(res.paths)} frames from {res.frames_in_video:,}"
                            + (" · turntable — background removed" if res.turntable else "")
                            + (f" · edited video: {res.info.get('shots_used', 0)} of {res.info.get('shots', 0)} shots used"
@@ -487,12 +632,16 @@ with t_in:
                               + (f" · kept the main subject ({res.info['subject_shots']} shots), dropped "
                                  f"{res.info.get('dropped', 0)} other frames" if res.info.get("subject_shots") else "")
                               if res.info.get("mode") == "footage" else "")
-                           + (f" · {res.skipped_blurry} blurry stretch(es) skipped" if res.skipped_blurry else ""))
+                           + (f" · {res.skipped_blurry} blurry stretch(es) skipped" if res.skipped_blurry else "")
+                           + (" · only your sections: " + ", ".join(
+                               f"{x['frames']} from {fmt_time(x['start'])}–{fmt_time(x['end'])}" for x in res.info["sections"])
+                              if res.info.get("sections") else ""))
             if use_selection and len(paths) > 2:
                 sel = IntelligentImageSelector(min_sharpness_for_review=review_threshold).analyze(paths)
                 ss["selection"] = sel
                 paths = sel.selected_paths
             ss["inputs"] = paths
+            ss["section_boxes"] = {p_: b_ for p_, b_ in section_boxes.items() if p_ in set(paths)}
             ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
             ss["workdir"] = str(tmp)
             for k in ("rec", "rec_aligned", "out_dir"):
@@ -538,6 +687,12 @@ with t_align:
                 counts[g] = counts.get(g, 0) + 1
             st.caption("Setups found: " + " · ".join(f"{g} ({n})" for g, n in counts.items())
                        + ("" if len(counts) > 1 else ". Only one, so the object is found from what the cameras look at."))
+        sec_boxes = {k_: v_ for k_, v_ in (ss.get("section_boxes") or {}).items()
+                     if k_ in inputs and Path(k_).name not in set(exclude)}
+        if sec_boxes:
+            st.caption(f"{len(sec_boxes)} box{'es' if len(sec_boxes) != 1 else ''} round the subject from your video "
+                       "sections: " + ("the object is cut out starting from them." if obj_first else
+                                       "turn on *Line up the object only* to cut it out starting from them."))
         go_btn = st.button(f"🚀 Align {len(inputs) - len(exclude)} images", type="primary")
         if ss.pop("auto_align", False):
             go_btn = True                    # capture finished on the phone: align straight away
@@ -561,7 +716,8 @@ with t_align:
                 cut_dir = Path(ss["workdir"]) / "object_first"
                 shutil.rmtree(cut_dir, ignore_errors=True)
                 try:
-                    of = object_first(paths, str(cut_dir), progress=lambda f, m: prog(0.5 * f, "Finding the object: " + m))
+                    of = object_first(paths, str(cut_dir), boxes={k_: v_ for k_, v_ in sec_boxes.items() if k_ in paths} or None,
+                                      progress=lambda f, m: prog(0.5 * f, "Finding the object: " + m))
                     contact_sheet(of, str(cut_dir / "_cutouts.jpg"))
                     ss["object_first"] = {"summary": of.summary(), "sheet": str(cut_dir / "_cutouts.jpg"),
                                           "missing": [Path(x).name for x in of.missing]}
