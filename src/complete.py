@@ -12,7 +12,7 @@ Why the flip is exact: reflecting the world by S (a mirror, det −1) and the
 camera by the same S gives a camera that sees the reflected object exactly as
 the real one saw the real object, but left↔right swapped. With R' = F·R·S
 (F = diag(−1, 1, 1)) the camera-space point is F·x, i.e. u' = W − u: the
-flipped photo, a proper rotation (det = +1), principal point cx' = W − cx.
+flipped photo, a proper rotation (det = +1), principal point cx' = W − 1 − cx (pixel-centre convention).
 
 Only directions no real camera covers get a mirrored view (real pixels win),
 and only the object goes in: the cut-outs (transparent background) and the
@@ -176,7 +176,7 @@ def mirror_view(v: View, n: np.ndarray, d: float, name: str) -> View:
     S = np.eye(3) - 2.0 * np.outer(n, n)
     C2 = reflect_points(v.C[None], n, d)[0]
     R2 = F_FLIP @ v.R @ S
-    K2 = v.K.copy(); K2[0, 2] = v.w - v.K[0, 2]
+    K2 = v.K.copy(); K2[0, 2] = (v.w - 1.0) - v.K[0, 2]
     return View(name, K2, R2, -R2 @ C2, v.w, v.h, v.cam_id)
 
 
