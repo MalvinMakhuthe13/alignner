@@ -121,8 +121,11 @@ def motion_groups(pa: np.ndarray, pb: np.ndarray, *, min_inliers: int = 15, max_
     for _ in range(max_groups):
         if len(left) < max(min_inliers, 8):
             break
-        F, inl = cv2.findFundamentalMat(pa[left].astype(np.float32), pb[left].astype(np.float32),
-                                        cv2.USAC_MAGSAC, thresh, 0.999, 4000)
+        try:
+            F, inl = cv2.findFundamentalMat(pa[left].astype(np.float32), pb[left].astype(np.float32),
+                                            cv2.USAC_MAGSAC, thresh, 0.999, 4000)
+        except cv2.error:
+            break
         if F is None or inl is None:
             break
         inl = inl.ravel().astype(bool)
