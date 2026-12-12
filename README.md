@@ -104,11 +104,19 @@ setup saw.
 
 A review video spends half its time on the presenter, the road, the dashboard and other cars;
 a walk-round on your phone points at the ground while you step round a pole. In
-*① Inputs*, open a video under **Subject sections** and mark as many stretches as you like
-(move to where the subject shows, **Start here**, move on, **End here**, **Add section**, or type
-`0:12-0:30, 1:05-1:20`). Frames are then only taken from inside them, still spread by how far
-the view moved and still the sharpest. A strip of the whole video shows your sections in green.
-Edited videos stay edited videos: each shot keeps its own lens and logos stay hidden.
+*① Inputs*, open a video under **Subject sections**, play it, and mark as many stretches as you
+like while it plays: **Start here** / **End here**, or **Mark while playing** (or the **M** key) at the
+start and again at the end. ▶ on a section plays just that part; 0.5× helps with fast cuts. You can
+also use the slider (**Start here**, **End here**, **Add section**) or type `0:12-0:30, 1:05-1:20`.
+Frames are then only taken from inside them, still spread by how far the view moved and still
+the sharpest. A strip of the whole video shows your sections in green. Edited videos stay edited
+videos: each shot keeps its own lens and logos stay hidden.
+
+**Make clips of these sections** gives you each section as its own video (.zip; with ffmpeg
+installed they keep the sound), and after **Load inputs** you can download the frames as a .zip.
+Add several videos of the same subject (two reviews, your own walk-round) and mark sections in
+each: **Load inputs** puts the frames of all of them together, so ② Align lines up every angle at
+once. Each shot of each video counts as its own setup for *Line up the object only*.
 
 Optionally drag a box round the subject on the frame before adding a section: that frame is
 always kept, and *Line up the object only* cuts the subject out starting from your boxes
@@ -116,6 +124,7 @@ instead of guessing where it is.
 
 ```bash
 python -m src.sections review.mp4 frames --sections "0:12-0:30, 1:05-1:20, 3:40-4:02" --frames 120
+python -m src.sections review.mp4 frames --sections "0:12-0:30, 1:05-1:20" --clips clips   # + one clip per section
 ```
 
 ## Capture tips
@@ -133,6 +142,7 @@ python tests/test_dense.py         # dense cloud lies on the true surfaces
 python -m pytest -q tests/test_image_selector.py
 python -m pytest -q tests/test_object_first.py   # two setups of a moved box join on the box
 python -m pytest -q tests/test_sections.py       # frames only from the video sections you marked
+python -m pytest -q tests/test_section_marker.py # the buttons under the playing video (needs Node + jsdom)
 ```
 
 ## Current limitations

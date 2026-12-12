@@ -96,3 +96,24 @@ def test_timeline_strip_shows_the_sections():
         left, right = img[:40, :W // 6].astype(float), img[:40, -W // 6:].astype(float)
         sat = lambda a: np.abs(a - a.mean(axis=2, keepdims=True)).mean()
         assert sat(right) < 1.0 <= sat(left) or right.mean() < 0.6 * left.mean()
+
+
+@pytest.mark.parametrize("use_ffmpeg", [True, False])
+def test_sections_are_cut_out_as_clips(monkeypatch, use_ffmpeg):
+    """Each marked section becomes its own clip of the right length (with ffmpeg, and
+    without it through OpenCV)."""
+    import shutil as _sh
+    from src import sections as S
+    if use_ffmpeg and not _sh.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    if not use_ffmpeg:
+        monkeypatch.setattr(_sh, "which", lambda *_a, **_k: None)
+    with tempfile.TemporaryDirectory() as td:
+        vp, _, _ = make_video(td + "/orbit.mp4", "orbit", n=90, w=320, h=240)   # 3 s at 30 fps
+        paths = S.cut_clips(vp, [Section(2.0, 2.8), Section(0.2, 1.0)], td + "/clips")
+        assert [Path(p).name for p in paths] == ["orbit_01_0:00.2-0:01.mp4".replace(":", "m"),
+                                                  "orbit_02_0:02-0:02.8".replace(":", "m") + ".mp4"]
+        for p in paths:
+            info = S.video_info(p)
+            assert 0.6 <= info["duration"] <= 1.0, (p, info)
+            assert S.frame_at(p, 0.1) is not None

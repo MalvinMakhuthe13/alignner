@@ -204,6 +204,59 @@ def timeline_strip(path: str, sections: Sequence[Section], n: int = 12, thumb_h:
     return np.concatenate([out, bar], axis=0)
 
 
+def cut_clips(video_path: str, sections: Sequence[Section], out_dir: str, *,
+              progress=None) -> List[str]:
+    """Each section as its own video clip (MP4), named by its times. Uses ffmpeg when it is
+    installed (keeps the sound, plays everywhere); otherwise OpenCV (picture only)."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+    pr = progress or (lambda f, m: None)
+    out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
+    stem = Path(video_path).stem
+    secs = clean_sections(sections, video_info(video_path)["duration"] or None)
+    ff = shutil.which("ffmpeg")
+    paths = []
+    for k, sc in enumerate(secs):
+        name = f"{stem}_{k + 1:02d}_{fmt_time(sc.start).replace(':', 'm')}-{fmt_time(sc.end).replace(':', 'm')}.mp4"
+        dst = out / name
+        pr(k / max(1, len(secs)), f"Clip {k + 1}/{len(secs)}")
+        done = False
+        if ff:
+            r = subprocess.run([ff, "-y", "-loglevel", "error", "-ss", f"{sc.start:.3f}", "-i", str(video_path),
+                                "-t", f"{sc.end - sc.start:.3f}", "-c:v", "libx264", "-preset", "veryfast",
+                                "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(dst)],
+                               capture_output=True)
+            done = r.returncode == 0 and dst.exists() and dst.stat().st_size > 0
+        if not done:
+            _cut_cv2(video_path, sc, str(dst))
+        paths.append(str(dst))
+    pr(1.0, f"{len(paths)} clips ready")
+    return paths
+
+
+def _cut_cv2(video_path: str, sc: Section, dst: str) -> None:
+    cap = cv2.VideoCapture(video_path)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 30.0
+    a, b = int(round(sc.start * fps)), int(round(sc.end * fps))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, a)
+    vw = None
+    i = a
+    while i <= b:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if vw is None:
+            h, w = fr.shape[:2]
+            vw = cv2.VideoWriter(dst, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+        vw.write(fr)
+        i += 1
+    cap.release()
+    if vw is None:
+        raise ValueError(f"Couldn't read {fmt_time(sc.start)}-{fmt_time(sc.end)} from the video")
+    vw.release()
+
+
 def main(argv=None) -> None:
     """python -m src.sections clip.mp4 frames_out --sections "0:12-0:30, 1:05-1:20" """
     import argparse
@@ -214,7 +267,11 @@ def main(argv=None) -> None:
     ap.add_argument("--sections", required=True, help='start-end, comma between sections: "0:12-0:30, 1:05-1:20"')
     ap.add_argument("--frames", type=int, default=80, help="about how many frames in all")
     ap.add_argument("--mode", default="auto", choices=["auto", "orbit", "turntable", "footage"])
+    ap.add_argument("--clips", metavar="DIR", help="also save each section as its own video clip in DIR")
     a = ap.parse_args(argv)
+    if a.clips:
+        for p in cut_clips(a.video, parse_sections(a.sections), a.clips):
+            print("clip", p)
     r = smart_frames(a.video, a.out, target=a.frames, mode=a.mode, sections=parse_sections(a.sections))
     print(f"{len(r.paths)} frames ({r.info['mode']}) → {a.out}")
     for s in r.info.get("sections", []):
