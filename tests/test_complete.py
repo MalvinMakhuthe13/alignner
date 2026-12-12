@@ -195,3 +195,7 @@ def test_mirror_fill_refuses_output_that_contains_or_overwrites_input():
             fill_hidden_side(str(root), str(root))
         with np.testing.assert_raises_regex(ValueError, "separate from"):
             fill_hidden_side(str(root), str(Path(td)))
+        nested = root / "filled"
+        with np.testing.assert_raises_regex(ValueError, "separate from"):
+            fill_hidden_side(str(root), str(nested))
+        assert not nested.exists(), "a nested output must not be created inside the source model"
