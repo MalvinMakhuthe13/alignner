@@ -88,6 +88,8 @@ class TwoViewGeometry:
     matches: np.ndarray                 # (M, 2) keypoint indices (in i, in j)
     inliers: int
     h_ratio: float = 1.0                # homography inliers / essential inliers
+    R: Optional[np.ndarray] = None      # rotation from photo i to photo j (x_j ~ R x_i), from E
+    R_alt: Optional[list] = None        # other rotations that fit, from a homography (flat scenes)
 
 
 @dataclass
@@ -218,6 +220,7 @@ class IncrementalSfM:
         affine="auto",
         guided: bool = True,
         complete: bool = True,
+        loop_check: bool = True,
         progress: Optional[Callable[[float, str], None]] = None,
         diagnostics_dir: Optional[str] = None,
         per_image_lens="auto",
@@ -235,6 +238,7 @@ class IncrementalSfM:
         self.affine_mode = affine            # True / False / "auto"
         self.guided = guided                 # epipolar-guided matching after verification
         self.complete = complete             # track completion before the final refinement
+        self.loop_check = loop_check         # leave out pairs whose rotation doesn't fit the way round
         self.affine = affine is True
         self._progress = progress
         self.log: List[str] = []
@@ -601,7 +605,7 @@ class IncrementalSfM:
         _, fj = np.unique(allm[:, 1], return_index=True); allm = allm[np.sort(fj)]
         if len(allm) <= len(g.matches):
             return g
-        return TwoViewGeometry(i, j, allm, len(allm), g.h_ratio)
+        return TwoViewGeometry(i, j, allm, len(allm), g.h_ratio, g.R, g.R_alt)
 
     def _verify_pair(self, cameras, views, i, j, m) -> Optional[TwoViewGeometry]:
         """Check one pair's matches against two-view geometry. A pair OpenCV can't solve
@@ -650,7 +654,18 @@ class IncrementalSfM:
             return None
         H, hmask = cv2.findHomography(p1[ekeep], p2[ekeep], cv2.RANSAC, 4.0)
         hr = float(hmask.sum()) / ne if hmask is not None else 1.0
-        return TwoViewGeometry(i, j, m[ekeep], ne, hr)
+        R, R_alt = None, None
+        try:
+            _, R, _, _ = cv2.recoverPose(E, n1[ekeep], n2[ekeep], np.eye(3))
+            if hr >= 0.8:
+                # mostly one flat surface: the rotation from E can be the wrong one of two,
+                # so the homography's solutions are kept as well
+                Hn, _ = cv2.findHomography(n1[ekeep], n2[ekeep], cv2.RANSAC, thr * 2)
+                if Hn is not None:
+                    R_alt = list(cv2.decomposeHomographyMat(Hn, np.eye(3))[1])
+        except cv2.error:
+            pass
+        return TwoViewGeometry(i, j, m[ekeep], ne, hr, R, R_alt)
 
     def _one_patch(self, p1: np.ndarray, p2: np.ndarray, ci: Camera, cj: Camera, grid: int = 12) -> bool:
         """Most matches on one small patch and only a handful elsewhere: typically one wheel
@@ -736,7 +751,135 @@ class IncrementalSfM:
                     if k % 8 == 0 or k == len(cand):
                         self._p(0.15 + 0.35 * k / len(cand), f"Matching {k}/{len(cand)} pairs")
         self._note(f"{len(out)} of {len(cand)} candidate pairs verified")
+        if self.loop_check:
+            out = self._loop_check(out, cameras, views)
         return out
+
+    def _loop_check(self, pairs: List[TwoViewGeometry], cams=None, views=None,
+                    max_deg: float = 25.0) -> List[TwoViewGeometry]:
+        """Leave out pairs that disagree with the way round through the strongest pairs.
+
+        Look-alike parts (the four wheels of a car, paving bricks, rows of windows, the
+        mirror-image left and right side of a car) can give two photos from opposite sides
+        hundreds of matches. Each such pair looks fine on its own, but its rotation doesn't
+        fit the chain of strong pairs between the same two photos (photo 1 → 2 → 3 … all the
+        way round). The strongest pairs (most matches) form a spanning tree; every other
+        pair has to agree with the rotation the tree gives between its two photos.
+
+        A pair whose matches all lie on one flat surface (a floor, a wall, the side of a box)
+        can fit more than one rotation. Such a pair takes the reading that the routes through
+        a third photo agree with, and outside the tree it passes when any of its readings fits.
+
+        The rotations depend on the lens guess, and a guess that is far off bends every turn
+        a little, which adds up all the way round. When many pairs disagree, the check is
+        tried again with other lens guesses, and one that makes clearly more pairs agree wins."""
+        rot = {(g.i, g.j): g for g in pairs if g.R is not None}
+        if len(rot) < 3:
+            return pairs
+        cands = {k: [g.R] + list(g.R_alt or []) for k, g in rot.items()}
+        bad, n_ok, n_all = self._loop_bad(rot, cands, max_deg)
+        if views is not None and n_all >= 8 and n_ok < 0.9 * n_all:
+            best = (n_ok, bad)
+            for scale in (0.5, 0.6, 0.7, 0.8, 0.9, 1.15, 1.3, 1.5, 1.8):
+                c2 = self._rotations_at(cams, views, rot, scale)
+                b2, ok2, _ = self._loop_bad(rot, c2, max_deg)
+                if ok2 > best[0]:
+                    best = (ok2, b2)
+            if best[0] >= n_ok + max(5, 0.2 * n_all):
+                bad = best[1]
+        keep = [g for g in pairs if (g.i, g.j) not in bad]
+        if bad:
+            self._note(f"left out {len(bad)} pair(s) that disagree with the way round "
+                       f"(look-alike parts such as wheels, bricks or windows)")
+        return keep
+
+    @staticmethod
+    def _rotations_at(cams, views, rot, scale):
+        """Each pair's rotation readings again, as if every focal length were scale× the guess."""
+        out = {}
+        for k, g in rot.items():
+            ci, cj = cams[views[g.i].camera_id], cams[views[g.j].camera_id]
+            n1 = undistort_points(ci, views[g.i].keypoints[g.matches[:, 0]]) / scale
+            n2 = undistort_points(cj, views[g.j].keypoints[g.matches[:, 1]]) / scale
+            thr = 2.0 / ((ci.f + cj.f) / 2 * scale)
+            try:
+                E, m = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.999, thr)
+                if E is None:
+                    continue
+                _, R, _, _ = cv2.recoverPose(E[:3], n1, n2, np.eye(3), mask=m)
+                out[k] = [R]
+                if g.R_alt is not None:
+                    Hn, _ = cv2.findHomography(n1, n2, cv2.RANSAC, thr * 2)
+                    if Hn is not None:
+                        out[k] += list(cv2.decomposeHomographyMat(Hn, np.eye(3))[1])
+            except cv2.error:
+                continue
+        return out
+
+    @staticmethod
+    def _loop_bad(rot, cands, max_deg):
+        """Pairs that disagree with the spanning tree, how many agree, and how many were checked."""
+        import heapq
+
+        def deg(R):
+            return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))))
+
+        def readings(a, b):                     # rotations from photo a to photo b
+            if (a, b) in cands:
+                return cands[(a, b)]
+            return [R.T for R in cands.get((b, a), [])]
+
+        nbr: Dict[int, set] = {}
+        for i, j in cands:
+            nbr.setdefault(i, set()).add(j)
+            nbr.setdefault(j, set()).add(i)
+        choice = {k: 0 for k in cands}
+        for (a, b), cs in cands.items():        # flat pairs: the reading the routes via a third photo agree with
+            if len(cs) < 2:
+                continue
+            votes = [0] * len(cs)
+            for c in nbr[a] & nbr[b]:
+                via = [R2 @ R1 for R1 in readings(a, c) for R2 in readings(c, b)]
+                for x, R in enumerate(cs):
+                    votes[x] += min(deg(R @ V.T) for V in via) <= max_deg
+            choice[(a, b)] = max(range(len(cs)), key=lambda x: (votes[x], x == 0))
+        adj: Dict[int, list] = {}
+        for (i, j) in cands:
+            w = rot[(i, j)].inliers
+            adj.setdefault(i, []).append((w, i, j))
+            adj.setdefault(j, []).append((w, j, i))
+        world: Dict[int, np.ndarray] = {}
+        comp: Dict[int, int] = {}
+        tree = set()
+        for root in sorted(adj, key=lambda k: -max(w for w, _, _ in adj[k])):
+            if root in comp:
+                continue
+            comp[root], world[root] = root, np.eye(3)
+            heap = [(-w, a, b) for w, a, b in adj[root]]
+            heapq.heapify(heap)
+            while heap:
+                _, a, b = heapq.heappop(heap)
+                if b in comp:
+                    continue
+                k = (a, b) if (a, b) in cands else (b, a)
+                R = cands[k][choice[k]]
+                world[b] = (R if k == (a, b) else R.T) @ world[a]
+                comp[b] = root
+                tree.add(k)
+                for w2, a2, b2 in adj[b]:
+                    if b2 not in comp:
+                        heapq.heappush(heap, (-w2, a2, b2))
+        bad, n_ok, n_all = set(), 0, 0
+        for k in cands:
+            if k in tree or comp[k[0]] != comp[k[1]]:
+                continue
+            want = world[k[1]] @ world[k[0]].T
+            n_all += 1
+            if min(deg(R @ want.T) for R in cands[k]) > max_deg:
+                bad.add(k)
+            else:
+                n_ok += 1
+        return bad, n_ok, n_all
 
     # -- 4 tracks ------------------------------------------------------------
     @staticmethod
