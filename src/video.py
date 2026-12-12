@@ -16,16 +16,23 @@ Two kinds of footage are handled:
   and frames are written as PNGs with the background transparent. The
   aligner only uses features inside the mask, dense stereo sees black there,
   and Brush trains on the object alone.
+
+Either kind can be limited to **subject sections**: stretches of the video you marked
+because they really show the subject (see ``src/sections.py``). Frames are then only
+taken from inside them; the rest of the video is only glanced at to tell whether it
+is edited footage (cuts between shots).
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+
+from .sections import Section, clean_sections
 
 
 @dataclass
@@ -37,26 +44,60 @@ class VideoFrames:
     picked: List[int]                       # source frame numbers
     skipped_blurry: int = 0
     info: dict = field(default_factory=dict)
+    # subject sections: {frame path: (x0, y0, x1, y1) in that frame's own pixels} for the
+    # frame each section's box was drawn on (feeds "Line up the object only")
+    boxes: Dict[str, Tuple[float, float, float, float]] = field(default_factory=dict)
+    sections: List[Section] = field(default_factory=list)
 
 
 def _sharpness(gray: np.ndarray) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_32F).var())
 
 
-def _analyse(path: str, max_frames: int, side: int, progress):
+def _analyse(path: str, max_frames: int, side: int, progress, sections: Optional[Sequence[Section]] = None,
+             glance_frames: int = 300):
+    """Small grey + colour copies of evenly spaced frames, with their sharpness.
+    With sections: the frames are spread over the sections only (sec_of says which one),
+    and a separate glance over the whole video (every part, sections or not) is returned
+    for telling whether the video is edited footage."""
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
         raise ValueError(f"Could not open video {Path(path).name}")
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-    stride = max(1, math.ceil(total / max_frames)) if total else 1
-    grays, colors, idx, sharp = [], [], [], []
+    ranges = None
+    if sections:
+        ranges = [(int(round(sc.start * fps)), int(round(sc.end * fps))) for sc in sections]
+        if total:
+            ranges = [(min(a, total - 1), min(b, total - 1)) for a, b in ranges]
+        ranges = [(a, b) for a, b in ranges if b > a]
+        if not ranges:
+            cap.release()
+            raise ValueError(f"{Path(path).name}: none of the marked sections are inside the video")
+        stride = max(1, math.ceil(sum(b - a + 1 for a, b in ranges) / max_frames))
+        gstride = max(1, math.ceil(total / glance_frames)) if total else stride
+        end = ranges[-1][1] if not total else total - 1
+    else:
+        stride = max(1, math.ceil(total / max_frames)) if total else 1
+        gstride, end = 0, None
+    grays, colors, idx, sharp, sec = [], [], [], [], []
+    glance = ([], [], []) if ranges else None                # grays, colours, frame numbers
+    r = 0
     i = 0
     while True:
+        if end is not None and i > end:
+            break
         ok = cap.grab()
         if not ok:
             break
-        if i % stride == 0:
+        if ranges:
+            while r < len(ranges) and i > ranges[r][1]:
+                r += 1
+            take = r < len(ranges) and ranges[r][0] <= i and (i - ranges[r][0]) % stride == 0
+            look = i % gstride == 0
+        else:
+            take, look = i % stride == 0, False
+        if take or look:
             ok, fr = cap.retrieve()
             if not ok:
                 break
@@ -64,14 +105,20 @@ def _analyse(path: str, max_frames: int, side: int, progress):
             s = min(1.0, side / max(h, w))
             sm = cv2.resize(fr, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else fr
             g = cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY)
-            grays.append(g); colors.append(sm); idx.append(i); sharp.append(_sharpness(g))
+            if take:
+                grays.append(g); colors.append(sm); idx.append(i); sharp.append(_sharpness(g))
+                sec.append(r if ranges else 0)
+            if look:
+                glance[0].append(g); glance[1].append(sm); glance[2].append(i)
             if progress and total:
-                progress(0.4 * i / total, f"Reading video {i}/{total}")
+                progress(0.4 * i / (end or total), f"Reading video {i}/{total}")
         i += 1
     cap.release()
     if len(grays) < 3:
-        raise ValueError(f"{Path(path).name}: too few readable frames")
-    return grays, colors, idx, np.array(sharp), max(total, i), fps
+        raise ValueError(f"{Path(path).name}: too few readable frames"
+                         + (" in the marked sections (make them longer)" if ranges else ""))
+    return (grays, colors, idx, np.array(sharp), max(total, i), fps, stride,
+            np.array(sec) if ranges else None, glance)
 
 
 def _motion(grays: List[np.ndarray]):
@@ -221,18 +268,53 @@ def _pick(motion: np.ndarray, sharp: np.ndarray, target: int, min_rel_sharp: flo
 
 def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str = "auto",
                  analysis_frames: int = 1200, analysis_side: int = 480, min_rel_sharp: float = 0.35,
+                 sections: Optional[Sequence[Section]] = None,
                  progress: Optional[Callable[[float, str], None]] = None) -> VideoFrames:
     """Pick about `target` sharp frames, evenly spread by camera/object motion.
-    mode: "auto" | "orbit" (camera moves) | "turntable" (object spins)."""
+    mode: "auto" | "orbit" (camera moves) | "turntable" (object spins) | "footage" (edited).
+    sections: only take frames from these stretches of the video (start/end in seconds),
+    as many as you like; a section's box marks the subject on one of its frames."""
     pr = progress or (lambda f, m: None)
-    grays, colors, idx, sharp, total, fps = _analyse(video_path, analysis_frames, analysis_side, pr)
+    secs: List[Section] = []
+    if sections:
+        cap = cv2.VideoCapture(video_path)
+        n_, fps_ = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0), float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        cap.release()
+        secs = clean_sections(sections, n_ / fps_ if n_ else None)
+        if not secs:
+            raise ValueError(f"{Path(video_path).name}: none of the marked sections are inside the video")
+    (grays, colors, idx, sharp, total, fps, stride, sec_of,
+     glance) = _analyse(video_path, analysis_frames, analysis_side, pr, secs or None)
     pr(0.45, "Measuring motion")
     allm, movm, static = _motion(grays)
-    shots = _shots(grays, colors, allm)
-    footage = mode == "footage" or (mode == "auto" and len(shots) >= 2)
+    if sec_of is not None:
+        # from one section to the next the picture jumps: that's not camera motion
+        jump = np.r_[False, sec_of[1:] != sec_of[:-1]]
+        allm[jump] = 0.0; movm[jump] = 0.0; static[jump] = 0.0
+        shots = []
+        for si in np.unique(sec_of):
+            a = int(np.argmax(sec_of == si)); b = a + int((sec_of == si).sum())
+            shots += [(a + x, a + y) for x, y in _shots(grays[a:b], colors[a:b], allm[a:b])]
+        cuts_inside = len(shots) - len(np.unique(sec_of))
+        g_shots = []
+        if glance and len(glance[0]) >= 3:
+            g_allm = _motion(glance[0])[0]
+            g_shots = _shots(glance[0], glance[1], g_allm)
+        edited = cuts_inside > 0 or len(g_shots) >= 2
+    else:
+        shots = _shots(grays, colors, allm)
+        edited = len(shots) >= 2
+    footage = mode == "footage" or (mode == "auto" and edited)
     tt = (not footage) and (_is_turntable(allm, movm, static) if mode == "auto" else (mode == "turntable"))
     masks = _foreground_masks(colors) if tt else None
-    overlay = _overlay_mask(grays, allm, shots) if footage else None
+    overlay = None
+    if footage:
+        if sec_of is not None and len(g_shots) >= 3:
+            # the whole video, not just your sections: overlays are what stays the same across
+            # *all* its shots; across only the subject's shots the subject itself can look alike
+            overlay = _overlay_mask(glance[0], g_allm, g_shots)
+        else:
+            overlay = _overlay_mask(grays, allm, shots)
     shot_of = np.zeros(len(grays), int)
     if footage:
         # frames go to the shots where the camera really moves; still shots (talking
@@ -243,7 +325,8 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
             shot_of[a:b] = si
             mot[a] = 0.0
         total_motion = float(sum(mot[a:b].sum() for a, b in shots)) or 1.0
-        min_len = max(2, int(0.6 * len(grays) * fps / max(1, total)))      # ~0.6 s
+        per_frame = (1.0 / stride) if sec_of is not None else len(grays) / max(1, total)
+        min_len = max(2, int(0.6 * per_frame * fps))                      # ~0.6 s
         for si, (a, b) in enumerate(shots):
             m = mot[a:b]
             if b - a < min_len:
@@ -260,11 +343,26 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
     else:
         motion = movm if tt else allm
         picked, skipped = _pick(motion, sharp, target, min_rel_sharp)
+    # the frame each section's box was drawn on is always kept (the box is for that frame)
+    box_k: Dict[int, int] = {}
+    if sec_of is not None:
+        for si, sc in enumerate(secs):
+            if sc.box is None:
+                continue
+            ks = np.nonzero(sec_of == si)[0]
+            if not len(ks):
+                continue
+            at = sc.box_at if sc.box_at is not None else 0.5 * (sc.start + sc.end)
+            k = int(ks[np.argmin(np.abs(np.array(idx)[ks] / fps - at))])
+            box_k[k] = si
+            if k not in picked:
+                picked.append(k)
     want = {idx[k]: k for k in picked}
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     stem = Path(video_path).stem
     cap = cv2.VideoCapture(video_path)
     paths, i = [], 0
+    boxes: Dict[str, Tuple[float, float, float, float]] = {}
     last = max(want) if want else -1
     while i <= last:
         ok = cap.grab()
@@ -274,8 +372,8 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
             ok, fr = cap.retrieve()
             if ok:
                 k = want[i]
+                h, w = fr.shape[:2]
                 if footage:
-                    h, w = fr.shape[:2]
                     tag = f"{stem}_s{shot_of[k]:02d}_{len(paths):04d}"
                     if overlay is not None:
                         # overlays hidden (transparent): no features there, nothing to train on
@@ -287,7 +385,6 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
                         p = out / f"{tag}.jpg"
                         cv2.imwrite(str(p), fr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
                 elif tt:
-                    h, w = fr.shape[:2]
                     m = cv2.resize(masks[k] * 255, (w, h), interpolation=cv2.INTER_LINEAR)
                     m = cv2.GaussianBlur(m, (5, 5), 0)
                     fr = fr.copy(); fr[m < 128] = 0
@@ -297,6 +394,9 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
                     p = out / f"{stem}_{len(paths):04d}.jpg"
                     cv2.imwrite(str(p), fr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
                 paths.append(str(p))
+                if k in box_k:
+                    x0, y0, x1, y1 = secs[box_k[k]].box
+                    boxes[str(p)] = (x0 * w, y0 * h, x1 * w, y1 * h)
                 pr(0.5 + 0.5 * len(paths) / max(1, len(want)), f"Saving frame {len(paths)}/{len(want)}")
         i += 1
     cap.release()
@@ -304,5 +404,9 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
             "shots": len(shots), "shots_used": len({int(shot_of[k]) for k in picked}) if footage else 1,
             "overlay_share": float(overlay.mean()) if overlay is not None else 0.0,
             "static_share": float(np.median(static[movm > 0.8])) if (movm > 0.8).any() else 0.0}
+    if secs:
+        used = [int(sec_of[k]) for k in picked]
+        info["sections"] = [{"start": sc.start, "end": sc.end, "frames": used.count(si), "box": sc.box is not None}
+                            for si, sc in enumerate(secs)]
     return VideoFrames(paths=paths, turntable=tt, frames_in_video=total, fps=fps,
-                       picked=sorted(want), skipped_blurry=skipped, info=info)
+                       picked=sorted(want), skipped_blurry=skipped, info=info, boxes=boxes, sections=secs)

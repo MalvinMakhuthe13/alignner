@@ -100,6 +100,24 @@ photos put the cameras out by 3.3 units (camera ring of radius 5 to 6.5); object
 the app: *Align → Line up the object only*. Add *Fill the side nobody filmed* for the side neither
 setup saw.
 
+### Only the parts of a video that show the subject
+
+A review video spends half its time on the presenter, the road, the dashboard and other cars;
+a walk-round on your phone points at the ground while you step round a pole. In
+*① Inputs*, open a video under **Subject sections** and mark as many stretches as you like
+(move to where the subject shows, **Start here**, move on, **End here**, **Add section**, or type
+`0:12-0:30, 1:05-1:20`). Frames are then only taken from inside them, still spread by how far
+the view moved and still the sharpest. A strip of the whole video shows your sections in green.
+Edited videos stay edited videos: each shot keeps its own lens and logos stay hidden.
+
+Optionally drag a box round the subject on the frame before adding a section: that frame is
+always kept, and *Line up the object only* cuts the subject out starting from your boxes
+instead of guessing where it is.
+
+```bash
+python -m src.sections review.mp4 frames --sections "0:12-0:30, 1:05-1:20, 3:40-4:02" --frames 120
+```
+
 ## Capture tips
 
 - 60–80 % overlap between neighbouring photos; walk around the object instead of rotating in place
@@ -114,6 +132,7 @@ python tests/test_scene_tools.py  # level, GPS, define distance, cleanup
 python tests/test_dense.py         # dense cloud lies on the true surfaces
 python -m pytest -q tests/test_image_selector.py
 python -m pytest -q tests/test_object_first.py   # two setups of a moved box join on the box
+python -m pytest -q tests/test_sections.py       # frames only from the video sections you marked
 ```
 
 ## Current limitations
