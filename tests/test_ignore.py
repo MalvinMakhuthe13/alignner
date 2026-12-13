@@ -133,3 +133,30 @@ def test_moved_frames_keep_their_masks():
         assert ignore.load_keep(str(src)) is None
         r = ignore.Removal((0.1, 0.2, 0.3, 0.4), 1.5, everywhere=True)
         assert ignore.Removal.from_dict(r.to_dict()) == r
+
+
+def test_thin_watermark_is_found_and_hidden():
+    """A small '@handle' in thin text that stays put over every shot (TikTok style)."""
+    with tempfile.TemporaryDirectory() as td:
+        make_edited_video(td + "/a.mp4")
+        cap = cv2.VideoCapture(td + "/a.mp4")
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        vw = None
+        while True:
+            ok, f = cap.read()
+            if not ok:
+                break
+            h, w = f.shape[:2]
+            if vw is None:
+                vw = cv2.VideoWriter(td + "/b.mp4", cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            cv2.putText(f, "@rhino.fan", (w - 190, h - 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
+            vw.write(f)
+        vw.release()
+        vf = smart_frames(td + "/b.mp4", td + "/frames", target=30, mode="footage")
+        hidden = 0
+        for p in vf.paths:
+            im = cv2.imread(p, cv2.IMREAD_UNCHANGED)
+            if im.ndim == 3 and im.shape[2] == 4:
+                hh, ww = im.shape[:2]
+                hidden += int(im[hh - 66, ww - 120, 3] < 128)
+        assert hidden >= 0.8 * len(vf.paths), (hidden, len(vf.paths))
