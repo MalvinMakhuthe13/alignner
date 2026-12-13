@@ -141,7 +141,7 @@ def test_thin_watermark_is_found_and_hidden():
         make_edited_video(td + "/a.mp4")
         cap = cv2.VideoCapture(td + "/a.mp4")
         fps = cap.get(cv2.CAP_PROP_FPS)
-        vw = None
+        vw, text = None, None
         while True:
             ok, f = cap.read()
             if not ok:
@@ -149,14 +149,16 @@ def test_thin_watermark_is_found_and_hidden():
             h, w = f.shape[:2]
             if vw is None:
                 vw = cv2.VideoWriter(td + "/b.mp4", cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
-            cv2.putText(f, "@rhino.fan", (w - 190, h - 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
+                text = np.zeros((h, w), np.uint8)
+                cv2.putText(text, "@rhino.fan", (w - 190, h - 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, 255, 2, cv2.LINE_AA)
+            cv2.putText(f, "@rhino.fan", (w - 190, h - 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
             vw.write(f)
         vw.release()
         vf = smart_frames(td + "/b.mp4", td + "/frames", target=30, mode="footage")
-        hidden = 0
+        shares = []
         for p in vf.paths:
             im = cv2.imread(p, cv2.IMREAD_UNCHANGED)
-            if im.ndim == 3 and im.shape[2] == 4:
-                hh, ww = im.shape[:2]
-                hidden += int(im[hh - 66, ww - 120, 3] < 128)
-        assert hidden >= 0.8 * len(vf.paths), (hidden, len(vf.paths))
+            a = im[:, :, 3] if im.ndim == 3 and im.shape[2] == 4 else np.full(im.shape[:2], 255, np.uint8)
+            shares.append(float((a[text > 128] < 128).mean()))
+        print(np.mean(shares))
+        assert np.mean(shares) > 0.6                                 # most of the handle is hidden

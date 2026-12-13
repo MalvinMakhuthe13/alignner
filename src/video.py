@@ -269,13 +269,20 @@ def _overlay_mask(grays: List[np.ndarray], allm: np.ndarray, shots, win: int = 6
     edge = cv2.magnitude(cv2.Sobel(ref, cv2.CV_32F, 1, 0), cv2.Sobel(ref, cv2.CV_32F, 0, 1)) > 40
     edge = cv2.dilate(edge.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
     m = ((still_share > 0.4) & (same > 0.35) & edge).astype(np.uint8)
-    # thin text (a small watermark, a handle) is only a pixel or two wide at this size: join it
-    # into blobs first, then drop lone specks (opening first would erase the text itself)
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-    n_, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
-    for j in range(1, n_):
-        if stats[j, cv2.CC_STAT_AREA] < 24:
-            m[lab == j] = 0
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # thin text (a small watermark, a handle) is only a pixel or two wide at this size, so the
+    # opening above erases it: keep what is still and identical in nearly every shot anyway
+    # text is sharp strokes with corners (high min-eigenvalue); the still outline of a slowly
+    # turning subject is a smooth curve with hardly any
+    sure = ((still_share > 0.8) & (same > 0.8) & edge).astype(np.uint8)
+    sure = cv2.morphologyEx(sure, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    n_, lab, stats, _ = cv2.connectedComponentsWithStats(sure, connectivity=8)
+    if n_ > 1:
+        mev = cv2.cornerMinEigenVal(np.clip(ref, 0, 255).astype(np.float32), 3)
+        for j in range(1, n_):
+            if stats[j, cv2.CC_STAT_AREA] > 0.02 * h * w or np.percentile(mev[lab == j], 90) < 50:
+                sure[lab == j] = 0
+    m = cv2.morphologyEx(m | sure, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
     m = cv2.dilate(m, np.ones((9, 9), np.uint8))
     if m.mean() > 0.4 or not m.any():                       # whole frame "still": not overlays
         return None
