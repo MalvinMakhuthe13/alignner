@@ -132,3 +132,46 @@ def test_overlay_check_leaves_a_slowly_turning_subject_alone():
     cv2.ellipse(body, (w // 2, h // 2), (95, 50), 0, 0, 360, 1, -1)
     body[h // 3 - 8:h // 3 + 8] = 0                               # the wall/floor line truly never moves
     assert m[body > 0].mean() < 0.05                             # the subject is not
+
+
+def test_cuts_between_look_alike_places_are_found():
+    """The same kind of busy floor in every place, filmed on the move: at a cut, colours and
+    pixel change are no bigger than within a shot, yet every cut has to be found. A blurred
+    frame (a jerk of the camera) inside a shot is not a cut."""
+    from src.video import _motion, _shots
+    h, w = 360, 480
+
+    def texture(seed):
+        rng = np.random.default_rng(seed)
+        t = np.zeros((h * 2, w * 4, 3), np.float32)
+        for _ in range(2500):                      # blobs of colour, same kind in every place
+            c = (int(rng.integers(0, w * 4)), int(rng.integers(0, h * 2)))
+            cv2.circle(t, c, int(rng.integers(3, 14)), [float(x) for x in rng.integers(40, 230, 3)], -1)
+        return cv2.GaussianBlur(t, (0, 0), 1.2).astype(np.uint8)
+
+    places = [texture(s) for s in (1, 2, 3)]
+    grays, colors, truth = [], [], [0]
+    for si, (pl, x0) in enumerate([(0, 0), (1, 300), (2, 100), (0, 900), (1, 40)]):
+        if si:
+            truth.append(len(grays))
+        for i in range(30):
+            fr = places[pl][100:100 + h, x0 + 14 * i:x0 + 14 * i + w].copy()
+            if si == 2 and i == 15:
+                fr = cv2.GaussianBlur(fr, (0, 0), 6)  # motion blur inside the shot
+            colors.append(fr); grays.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
+    allm, _, _ = _motion(grays)
+    shots = _shots(grays, colors, allm)
+    assert [a for a, _ in shots] == truth
+
+
+
+def test_subject_frames_thinning_keeps_every_shot():
+    """260 frames of the subject over 5 shots, 140 to keep: every shot keeps its share
+    (it used to keep the first 140, losing the last two shots)."""
+    from src.subject import _thin
+    names = [f"v_s{s:02d}_{k:04d}.jpg" for s, n in zip(range(5), (53, 41, 59, 57, 50)) for k in range(n)]
+    keep = _thin(names, 140)
+    assert len(keep) == 140
+    per = {s: sum(f"_s{s:02d}_" in p for p in keep) for s in range(5)}
+    assert all(abs(per[s] - n * 140 / 260) <= 1.5 for s, n in zip(range(5), (53, 41, 59, 57, 50))), per
+    assert _thin(names[:30], 140) == sorted(names[:30])

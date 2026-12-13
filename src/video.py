@@ -178,6 +178,20 @@ def _foreground_masks(colors: List[np.ndarray], thresh: float = 28.0) -> List[np
 # ─────────────────────────────────────────────── edited footage (reviews, ads)
 
 
+def _carried_over(g0: np.ndarray, g1: np.ndarray) -> float:
+    """Share of features tracked from g0 to g1 that come back to where they started when
+    tracked back. Within a shot this stays high even when the camera moves fast (0.7 or
+    more on real footage); across a cut almost nothing comes back (0.1 or less)."""
+    h, w = g0.shape
+    p0 = cv2.goodFeaturesToTrack(g0, 600, 0.01, max(4, w // 80))
+    if p0 is None or len(p0) < 30:
+        return 1.0
+    p1, s1, _ = cv2.calcOpticalFlowPyrLK(g0, g1, p0, None, winSize=(21, 21), maxLevel=3)
+    p2, s2, _ = cv2.calcOpticalFlowPyrLK(g1, g0, p1, None, winSize=(21, 21), maxLevel=3)
+    back = np.linalg.norm((p2 - p0).reshape(-1, 2), axis=1)
+    return float(np.mean((s1.ravel() == 1) & (s2.ravel() == 1) & (back < 1.0)))
+
+
 def _shots(grays: List[np.ndarray], colors: List[np.ndarray], allm: np.ndarray) -> List[tuple]:
     """Hard cuts: the picture changes all at once (colour histogram and pixels) and the
     tracked features don't carry over. Returns [(start, end)) ranges of analysis frames."""
@@ -192,16 +206,34 @@ def _shots(grays: List[np.ndarray], colors: List[np.ndarray], allm: np.ndarray) 
             corr[k] = cv2.compareHist(prev_h, hst, cv2.HISTCMP_CORREL)
             pix[k] = float(np.mean(cv2.absdiff(grays[k], grays[k - 1])))
         prev_h = hst
+    sharp_cache: dict = {}
+
+    def sharp_of(j: int) -> float:
+        if j not in sharp_cache:
+            sharp_cache[j] = _sharpness(grays[j])
+        return sharp_cache[j]
+
     cuts = [0]
     for k in range(1, n):
         near = np.r_[pix[max(1, k - 6):k], pix[k + 1:k + 7]]
         base = float(np.median(near)) if len(near) else 0.0
-        jump = allm[k] > max(15.0, 6 * float(np.median(np.r_[allm[max(1, k - 6):k], allm[k + 1:k + 7]] + 1e-6)))
+        m_near = float(np.median(np.r_[allm[max(1, k - 6):k], allm[k + 1:k + 7]] + 1e-6))
+        jump = allm[k] > max(15.0, 6 * m_near)
         # a cut: the picture jumps at once, far more than just before and after it
-        if (pix[k] > max(15.0, 2.5 * base) and (jump or corr[k] < 0.8 or pix[k] > 3.5 * base)) or \
-                (corr[k] < 0.55 and pix[k] > 18):
-            if k - cuts[-1] >= 2:
-                cuts.append(k)
+        cut = (pix[k] > max(15.0, 2.5 * base) and (jump or corr[k] < 0.8 or pix[k] > 3.5 * base)) or \
+            (corr[k] < 0.55 and pix[k] > 18)
+        # Two shots that look alike (the same object in two places with the same kind of
+        # floor, a busy texture filmed on the move): colours and pixel change hardly differ
+        # from the frames around the cut. What gives the cut away is that almost nothing
+        # tracked across it comes back to where it started when tracked back.
+        # A blurred frame (a fast jerk of the camera) loses the features too, so both frames
+        # must be about as sharp as the frames around them.
+        if not cut and pix[k] > 8 and (pix[k] > 1.15 * base or allm[k] > max(6.0, 3 * m_near)):
+            sh = [sharp_of(j) for j in range(max(0, k - 6), min(n, k + 7))]
+            if min(sharp_of(k - 1), sharp_of(k)) >= 0.5 * float(np.median(sh)):
+                cut = _carried_over(grays[k - 1], grays[k]) < 0.3
+        if cut and k - cuts[-1] >= 2:
+            cuts.append(k)
     cuts.append(len(grays))
     return [(a, b) for a, b in zip(cuts[:-1], cuts[1:]) if b > a]
 
