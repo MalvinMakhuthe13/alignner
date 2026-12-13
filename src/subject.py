@@ -14,6 +14,8 @@ import shutil
 from pathlib import Path
 from typing import Callable, List, Optional
 
+import numpy as np
+
 from .sfm import IncrementalSfM
 from .video import smart_frames, VideoFrames
 
@@ -45,6 +47,17 @@ def match_groups(paths: List[str], *, max_features: int = 3000, min_inliers: int
     return sorted(comp.values(), key=lambda c: (len({_shot(p) for p in c}), len(c)), reverse=True)
 
 
+def _thin(paths: List[str], keep_max: int) -> List[str]:
+    """At most keep_max frames, evenly spread over all of them, so every shot keeps its share.
+    (Taking every n-th frame for a whole n and then cutting the list off dropped the last
+    shots altogether whenever there were between keep_max and twice as many frames.)"""
+    paths = sorted(paths)
+    if len(paths) <= keep_max:
+        return paths
+    at = np.linspace(0, len(paths) - 1, keep_max)
+    return [paths[i] for i in sorted({int(round(x)) for x in at})]
+
+
 def subject_frames(video_path: str, out_dir: str, *, first: int = 120, dense: int = 320, keep_max: int = 140,
                    first_look: Optional[VideoFrames] = None,
                    progress: Optional[Callable[[float, str], None]] = None) -> dict:
@@ -67,8 +80,7 @@ def subject_frames(video_path: str, out_dir: str, *, first: int = 120, dense: in
     cand = [p for p in r2.paths if _shot(p) in shots]
     groups2 = match_groups(cand, progress=lambda f, m: pr(0.7 + 0.28 * min(1.0, f / 0.5), "Checking: " + m))
     keep = groups2[0] if groups2 else cand
-    if len(keep) > keep_max:                          # evenly thin, keeping every shot represented
-        keep = sorted(keep)[:: max(1, len(keep) // keep_max)][:keep_max]
+    keep = _thin(keep, keep_max)
     final = out / "frames"
     final.mkdir(parents=True, exist_ok=True)
     paths = []
