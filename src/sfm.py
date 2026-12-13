@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .track_diagnostics import TrackDiagnostics
+from . import ignore
 
 import cv2
 import numpy as np
@@ -356,6 +357,11 @@ class IncrementalSfM:
         if mask is not None:
             fm = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST) if s < 1 else mask
             fmask = cv2.erode((fm > 127).astype(np.uint8) * 255, np.ones((9, 9), np.uint8))
+        keep = ignore.load_keep(str(path), (gray.shape[1], gray.shape[0]))
+        if keep is not None:
+            # something you marked to leave out (a person walking past, a logo): no features there
+            km = keep.astype(np.uint8) * 255
+            fmask = km if fmask is None else cv2.bitwise_and(fmask, km)
         kps, desc = det.detectAndCompute(gray, fmask)
         if self.affine and self.detector_name != "orb":
             kps, desc = self._affine_features(det, gray, fmask, list(kps or []), desc)
@@ -1813,6 +1819,24 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
                 cv2.imwrite(str(dst), img, [cv2.IMWRITE_JPEG_QUALITY, 97])
             else:
                 shutil.copy2(v.path, dst)
+        # things you marked to leave out: a masks/ folder (white = use, black = ignore) that
+        # Brush reads, cut and undistorted exactly like its photo
+        for v in reg:
+            keep = ignore.load_keep(v.path)
+            if keep is None:
+                continue
+            cam = rec.cameras[v.camera_id]
+            m = keep.astype(np.uint8) * 255
+            if m.shape != (cam.height, cam.width):
+                m = cv2.resize(m, (cam.width, cam.height), interpolation=cv2.INTER_NEAREST)
+            if undistort[v.camera_id]:
+                K = cam.K()
+                m = cv2.undistort(m, K, np.array([cam.k, cam.k2, 0, 0], dtype=np.float64), None, K)
+                x0, y0, x1, y1 = crop[v.camera_id]
+                m = m[y0:y1, x0:x1]
+            md = out / "masks"
+            md.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(md / (Path(names[v.id]).stem + ".png")), np.where(m > 127, 255, 0).astype(np.uint8))
 
     # point ids and per-image 2D lists
     pts = rec.points

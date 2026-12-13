@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 from .splat_clean import read_splat_ply
-from .splat_make import SH_C0, Scene, split_views
+from .splat_make import SH_C0, Scene, export_keep, split_views
 
 _SH1 = 0.4886025119029199
 _SH2 = [1.0925484305920792, -1.0925484305920792, 0.31539156525252005, -1.0925484305920792, 0.5462742152960396]
@@ -170,10 +170,15 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
             K = scene.K[i].copy(); K[:2] *= s
             ren, alpha = render(sp, K, scene.R[i], scene.t[i], w, h, with_alpha=True)
             gt = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0
-            mse = float(np.mean((ren - gt) ** 2))
+            keep = export_keep(scene.paths[i], (w, h))
+            if keep is not None:                                    # left out: neither side is judged there
+                gt = np.where(keep[..., None], gt, ren)
+            mse = float(np.mean((ren - gt) ** 2)) if keep is None else float(np.mean((ren[keep] - gt[keep]) ** 2)) if keep.any() else 0.0
             ps.append(10 * np.log10(1.0 / max(mse, 1e-10)))
             ss.append(float(structural_similarity(gt, ren, channel_axis=2, data_range=1.0)))
             m = alpha > 0.5                                         # where the splats actually draw
+            if keep is not None:
+                m &= keep
             cov.append(float(m.mean()))
             pcv = 10 * np.log10(1.0 / max(float(np.mean((ren[m] - gt[m]) ** 2)), 1e-10)) if m.any() else 0.0
             if m.any():

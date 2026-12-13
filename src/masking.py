@@ -23,6 +23,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from . import ignore
+
 WORK_SIDE = 1024           # masks are computed at this size, then scaled up
 
 
@@ -50,7 +52,9 @@ def _load(path: str) -> Tuple[np.ndarray, float]:
 def _features(path: str, n: int = 6000) -> _Feat:
     img, s = _load(path)
     sift = cv2.SIFT_create(n)
-    kps, desc = sift.detectAndCompute(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), None)
+    keep = ignore.load_keep(path, (img.shape[1], img.shape[0]))        # what you marked to leave out
+    kps, desc = sift.detectAndCompute(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY),
+                                      None if keep is None else keep.astype(np.uint8) * 255)
     pts = np.array([k.pt for k in kps], np.float32) if kps else np.zeros((0, 2), np.float32)
     if desc is not None:
         desc = np.sqrt(desc / (np.abs(desc).sum(1, keepdims=True) + 1e-7)).astype(np.float32)
@@ -266,6 +270,9 @@ def write_cutouts(masks: Dict[str, np.ndarray], out_dir: str, *, feather: int = 
             a = cv2.GaussianBlur(a, (0, 0), feather)
         if img.shape[2] == 4:                       # already a cut-out: keep both
             a = np.minimum(a, img[:, :, 3])
+        keep = ignore.load_keep(p, (w, h))          # what you marked to leave out stays out
+        if keep is not None:
+            a[~keep] = 0
         rgb = img[:, :, :3].copy(); rgb[a < 8] = 0
         stem = Path(p).stem
         if stems.count(stem) > 1:                   # same name in two folders (one per setup)

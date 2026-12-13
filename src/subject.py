@@ -17,6 +17,7 @@ from typing import Callable, List, Optional
 import numpy as np
 
 from .sfm import IncrementalSfM
+from . import ignore
 from .video import smart_frames, VideoFrames
 
 
@@ -59,14 +60,14 @@ def _thin(paths: List[str], keep_max: int) -> List[str]:
 
 
 def subject_frames(video_path: str, out_dir: str, *, first: int = 120, dense: int = 320, keep_max: int = 140,
-                   first_look: Optional[VideoFrames] = None,
+                   first_look: Optional[VideoFrames] = None, removals=None,
                    progress: Optional[Callable[[float, str], None]] = None) -> dict:
     """Edited video → frames of its main subject only, many of them. first_look: a
     smart_frames result already made for this video (saves reading it again)."""
     pr = progress or (lambda f, m: None)
     out = Path(out_dir)
     look = out / "_look"
-    r1 = first_look or smart_frames(video_path, str(look), target=first, mode="footage",
+    r1 = first_look or smart_frames(video_path, str(look), target=first, mode="footage", removals=removals,
                                     progress=lambda f, m: pr(0.25 * f, "Quick look: " + m))
     if r1.info.get("mode") != "footage" or r1.info.get("shots", 1) < 2:
         return {"paths": r1.paths, "info": r1.info, "subject_shots": None}
@@ -75,7 +76,7 @@ def subject_frames(video_path: str, out_dir: str, *, first: int = 120, dense: in
     shots = {_shot(p) for p in main}
     if len(shots) < 2:
         return {"paths": r1.paths, "info": r1.info, "subject_shots": None}
-    r2 = smart_frames(video_path, str(out / "_more"), target=dense, mode="footage",
+    r2 = smart_frames(video_path, str(out / "_more"), target=dense, mode="footage", removals=removals,
                       progress=lambda f, m: pr(0.45 + 0.25 * f, "More frames of the subject: " + m))
     cand = [p for p in r2.paths if _shot(p) in shots]
     groups2 = match_groups(cand, progress=lambda f, m: pr(0.7 + 0.28 * min(1.0, f / 0.5), "Checking: " + m))
@@ -87,6 +88,8 @@ def subject_frames(video_path: str, out_dir: str, *, first: int = 120, dense: in
     for p in sorted(keep):
         dst = final / Path(p).name
         shutil.copy2(p, dst); paths.append(str(dst))
+        if not ignore.copy_mask(p, str(dst)):
+            ignore.mask_path(str(dst)).unlink(missing_ok=True)
     shutil.rmtree(look, ignore_errors=True); shutil.rmtree(out / "_more", ignore_errors=True)
     pr(1.0, f"{len(paths)} frames of the subject from {len(shots)} shots")
     return {"paths": paths, "info": r2.info, "subject_shots": sorted(shots),
