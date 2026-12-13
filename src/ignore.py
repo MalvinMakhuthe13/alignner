@@ -362,7 +362,8 @@ def shapes_mask(w: int, h: int, items: Sequence[Tuple[Removal, Poly]], *, pad: f
                 lasso_pad: float = 0.06) -> np.ndarray:
     """The keep mask (255 = use) of one frame from the outlines on it. With any "keep only this"
     outline, only the inside of those is used; "leave it out" outlines are then cut from that.
-    A box gets `pad` of its size added round it, a lasso `lasso_pad` (it already follows the edge)."""
+    A box gets `pad` of its size added round it. A lasso of what to leave out gets the same; a lasso
+    of what to keep only `lasso_pad` (it already follows the subject's edge)."""
     def fill(r: Removal, poly: Poly) -> np.ndarray:
         m = np.zeros((h, w), np.uint8)
         a = np.array(poly) * [w, h]
@@ -375,7 +376,9 @@ def shapes_mask(w: int, h: int, items: Sequence[Tuple[Removal, Poly]], *, pad: f
         pts = np.round(a).astype(np.int32)
         cv2.fillPoly(m, [pts], 255)
         if not r.everywhere:
-            g = int(round(lasso_pad * max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1]))))
+            # what's left out gets the same margin as a box: the edge of a moving person is what
+            # pulls cameras off, and photo features near the line still "see" across it
+            g = int(round((lasso_pad if r.keep else pad) * max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1]))))
             if g > 0:
                 m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
         return m
