@@ -1,8 +1,10 @@
 """
 Things to leave out: a presenter walking round the car, a passer-by, your own
-shadow, a tripod.
+shadow, a tripod. Or the other way round: the one thing to keep (the car), with
+everything else in those frames left out.
 
-You draw a box round the thing on one frame of a video. Alignner follows it
+You draw a box, or a lasso (a freehand outline), round the thing on one frame of
+a video. Alignner follows it
 through that shot (forwards and backwards, until the shot cuts or the thing
 leaves the frame) and marks it in every frame it keeps. Those areas are then
 ignored everywhere:
@@ -13,6 +15,13 @@ ignored everywhere:
   scoring, so no ghost of the person is baked into the scene.
 * Export: a ``masks/`` folder (white = use, black = ignore) that Brush reads
   for its training, so Brush ignores the person too.
+
+A lasso is moved and resized along with the followed box, so its shape goes with
+the thing. When the thing turns a lot within one shot, draw it again on a later
+frame: every outline you draw is followed on its own.
+
+"Keep only this" works the same way but turns the mask round: on the frames the
+outline is followed on, only the inside of the outline is used.
 
 Each frame's ignore mask is kept beside it as ``_ignore/<frame name>.png``
 (white = use, black = ignore), so every step that has the frame finds it.
@@ -27,6 +36,7 @@ import cv2
 import numpy as np
 
 Box = Tuple[float, float, float, float]          # x0, y0, x1, y1 as fractions of the frame (0..1)
+Poly = List[Tuple[float, float]]                 # outline points, fractions of the frame
 DIR = "_ignore"
 
 
@@ -34,17 +44,69 @@ DIR = "_ignore"
 class Removal:
     """Something to leave out: a box round it on the frame at `at` seconds. It is followed
     through that shot; with everywhere=True the box stays put on every frame of the video
-    instead (a logo, a watermark, a caption that never moves)."""
+    instead (a logo, a watermark, a caption that never moves).
+
+    poly: a lasso outline (fractions of the frame) instead of the plain box; `box` is then
+    the outline's bounds. keep=True turns it round: keep only the inside, leave out the rest."""
     box: Box
     at: float
     everywhere: bool = False
+    poly: Optional[Poly] = None
+    keep: bool = False
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        if self.poly is not None:
+            d["poly"] = [[float(x), float(y)] for x, y in self.poly]
+        return d
 
     @staticmethod
     def from_dict(d: dict) -> "Removal":
-        return Removal(tuple(float(v) for v in d["box"]), float(d["at"]), bool(d.get("everywhere", False)))
+        poly = d.get("poly")
+        return Removal(tuple(float(v) for v in d["box"]), float(d["at"]), bool(d.get("everywhere", False)),
+                       [(float(x), float(y)) for x, y in poly] if poly else None, bool(d.get("keep", False)))
+
+    @staticmethod
+    def from_lasso(xs: Sequence[float], ys: Sequence[float], at: float, **kw) -> Optional["Removal"]:
+        """From a lasso drawn on the frame (xs, ys as fractions). None when it is too small to use."""
+        poly = clean_poly(list(zip(xs, ys)))
+        if poly is None:
+            return None
+        a = np.array(poly)
+        box = (float(a[:, 0].min()), float(a[:, 1].min()), float(a[:, 0].max()), float(a[:, 1].max()))
+        return Removal(box, float(at), poly=poly, **kw)
+
+    def outline(self) -> Poly:
+        """The lasso, or the box's four corners."""
+        if self.poly:
+            return list(self.poly)
+        x0, y0, x1, y1 = self.box
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+
+def clean_poly(pts: Sequence[Tuple[float, float]], max_points: int = 200) -> Optional[Poly]:
+    """Inside the frame, no repeats, at most max_points points; None when it encloses (almost) nothing."""
+    a = np.clip(np.array([(float(x), float(y)) for x, y in pts if np.isfinite(x) and np.isfinite(y)],
+                         np.float64).reshape(-1, 2), 0.0, 1.0)
+    if len(a) >= 2:
+        keep = np.r_[True, np.any(np.abs(np.diff(a, axis=0)) > 1e-5, axis=1)]
+        a = a[keep]
+    if len(a) < 3:
+        return None
+    if len(a) > max_points:
+        a = a[np.linspace(0, len(a) - 1, max_points).round().astype(int)]
+    x, y = a[:, 0], a[:, 1]
+    area = 0.5 * abs(float(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1))))
+    if area < 1e-4:                                   # under 0.01% of the frame
+        return None
+    return [(float(u), float(v)) for u, v in a]
+
+
+def move_poly(poly: Poly, b0: Box, b1: Box) -> Poly:
+    """Carry an outline drawn inside box b0 over to where that box has moved (b1)."""
+    sx = (b1[2] - b1[0]) / max(1e-9, b0[2] - b0[0])
+    sy = (b1[3] - b1[1]) / max(1e-9, b0[3] - b0[1])
+    return [(b1[0] + (x - b0[0]) * sx, b1[1] + (y - b0[1]) * sy) for x, y in poly]
 
 
 # ─────────────────────────────────────────────── masks beside the frames
@@ -134,21 +196,36 @@ def _cut(g0: np.ndarray, g1: np.ndarray) -> bool:
     return float(np.mean(np.abs(a - b))) > 45 or hist < 0.5 or corr < 0.4
 
 
-def _seed(g: np.ndarray, box) -> Optional[np.ndarray]:
+def _seed(g: np.ndarray, box, shape=None, avoid=None) -> Optional[np.ndarray]:
+    """Points to follow inside the box, or inside the outline `shape` (pixels, drawn in that box),
+    leaving out the outlines in `avoid` (pixels: things passing in front, like a presenter)."""
     x0, y0, x1, y1 = [int(round(v)) for v in box]
     h, w = g.shape
     x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
     if x1 - x0 < 6 or y1 - y0 < 6:
         return None
-    m = np.zeros_like(g); m[y0:y1, x0:x1] = 255
+    m = np.zeros_like(g)
+    if shape is not None:
+        cv2.fillPoly(m, [np.round(np.array(shape)).astype(np.int32)], 255)
+        m = cv2.erode(m, np.ones((5, 5), np.uint8))             # off the outline's edge (the background)
+    if shape is None or cv2.countNonZero(m) < 64:
+        m[:] = 0; m[y0:y1, x0:x1] = 255
+    if avoid:
+        m0 = m.copy()
+        for a in avoid:
+            cv2.fillPoly(m, [np.round(np.array(a)).astype(np.int32)], 0)
+        m = cv2.erode(m, np.ones((7, 7), np.uint8))
+        if cv2.countNonZero(m) < 64:
+            m = m0
     p = cv2.goodFeaturesToTrack(g, 200, 0.01, 4, mask=m)
     return None if p is None else p.reshape(-1, 2).astype(np.float32)
 
 
-def _step(g0, g1, box, pts):
-    """Move the box from frame g0 to g1 with the points inside it. Returns (box, points) or None when lost."""
+def _step(g0, g1, box, pts, shape=None, avoid=None):
+    """Move the box from frame g0 to g1 with the points inside it (or inside `shape`, the outline
+    in pixels for this box). Returns (box, points) or None when lost."""
     if pts is None or len(pts) < 6:
-        pts = _seed(g0, box)
+        pts = _seed(g0, box, shape, avoid)
         if pts is None or len(pts) < 6:
             return None
     lk = dict(winSize=(21, 21), maxLevel=4, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
@@ -175,9 +252,13 @@ def _step(g0, g1, box, pts):
 
 
 def track_box(video_path: str, box: Box, at: float, *, side: int = 480, max_seconds: float = 120.0,
-              stride: Optional[int] = None) -> Dict[int, Box]:
+              stride: Optional[int] = None, poly: Optional[Poly] = None,
+              avoid: Optional[Dict[int, List[Poly]]] = None) -> Dict[int, Box]:
     """Follow the thing in `box` (fractions of the frame, drawn at `at` seconds) through its
-    shot. Returns {frame number: box (fractions)} for the frames it was followed on."""
+    shot. With a lasso `poly`, only points inside the outline are followed (not the background
+    showing inside its box). `avoid` {frame number: outlines (fractions)}: things passing in front
+    that aren't followed (a presenter walking past the car). Returns {frame number: box
+    (fractions)} for the frames it was followed on."""
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -206,7 +287,15 @@ def track_box(video_path: str, box: Box, at: float, *, side: int = 480, max_seco
                 break
             if _cut(fr[cur], fr[nxt]):
                 break
-            r = _step(fr[cur], fr[nxt], bx, pts)
+            shape = None
+            if poly:
+                shape = [(x * w, y * h) for x, y in move_poly(poly, box, (bx[0] / w, bx[1] / h, bx[2] / w, bx[3] / h))]
+            av = None
+            if avoid:
+                near = min(avoid, key=lambda q: abs(q - cur))
+                if abs(near - cur) <= stride:
+                    av = [[(x * w, y * h) for x, y in a] for a in avoid[near]]
+            r = _step(fr[cur], fr[nxt], bx, pts, shape, av)
             if r is None:
                 break
             bx, pts = r
@@ -217,27 +306,34 @@ def track_box(video_path: str, box: Box, at: float, *, side: int = 480, max_seco
     return {k: (x0 / w, y0 / h, x1 / w, y1 / h) for k, (x0, y0, x1, y1) in out.items()}
 
 
-def removal_boxes(video_path: str, removals: Sequence[Removal], frames: Dict[str, int], *, pad: float = 0.12,
-                  progress=None) -> Dict[str, List[Box]]:
-    """For each kept frame {path: frame number}: the boxes (fractions, padded) to leave out."""
-    out: Dict[str, List[Box]] = {}
+def _follow(video_path: str, removals: Sequence[Removal], frames: Dict[str, int], progress=None):
+    """{path: [(removal, outline on this frame as fractions)]} for the kept frames each outline reaches.
+    What to leave out is followed first, so that following what to keep can skip it (a presenter
+    walking in front of the car mustn't drag the car's outline along)."""
+    out: Dict[str, List[Tuple[Removal, Poly]]] = {}
     if not removals or not frames:
         return out
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     cap.release()
     stride = max(1, int(round(fps / 15)))
-    for n, r in enumerate(removals):
+    order = sorted(range(len(removals)), key=lambda i: removals[i].keep)
+    avoid: Dict[int, List[Poly]] = {}
+    for n, i in enumerate(order):
+        r = removals[i]
         if progress:
-            progress(n / len(removals), f"Following what to leave out {n + 1}/{len(removals)}")
+            progress(n / len(removals), f"Following what you marked {n + 1}/{len(removals)}")
+        shape = r.outline()
         if r.everywhere:
             for p in frames:
-                x0, y0, x1, y1 = r.box
-                out.setdefault(p, []).append((x0, y0, x1, y1))
+                out.setdefault(p, []).append((r, shape))
             continue
-        tr = track_box(video_path, r.box, r.at, stride=stride)
+        tr = track_box(video_path, r.box, r.at, stride=stride, poly=r.poly, avoid=avoid if r.keep else None)
         if not tr:
             continue
+        if not r.keep:
+            for k, bk in tr.items():
+                avoid.setdefault(k, []).append(move_poly(shape, r.box, bk))
         ks = np.array(sorted(tr))
         for p, k in frames.items():
             if k < ks[0] or k > ks[-1]:
@@ -245,22 +341,64 @@ def removal_boxes(video_path: str, removals: Sequence[Removal], frames: Dict[str
             j = int(np.argmin(np.abs(ks - k)))
             if abs(int(ks[j]) - k) > stride:
                 continue
-            x0, y0, x1, y1 = tr[int(ks[j])]
-            dx, dy = (x1 - x0) * pad, (y1 - y0) * pad
+            out.setdefault(p, []).append((r, move_poly(shape, r.box, tr[int(ks[j])])))
+    return out
+
+
+def removal_boxes(video_path: str, removals: Sequence[Removal], frames: Dict[str, int], *, pad: float = 0.12,
+                  progress=None) -> Dict[str, List[Box]]:
+    """For each kept frame {path: frame number}: the boxes (fractions, padded) round what is left out."""
+    out: Dict[str, List[Box]] = {}
+    for p, items in _follow(video_path, [r for r in removals if not r.keep], frames, progress).items():
+        for r, poly in items:
+            a = np.array(poly)
+            x0, y0, x1, y1 = a[:, 0].min(), a[:, 1].min(), a[:, 0].max(), a[:, 1].max()
+            dx, dy = ((x1 - x0) * pad, (y1 - y0) * pad) if not r.everywhere else (0.0, 0.0)
             out.setdefault(p, []).append((max(0.0, x0 - dx), max(0.0, y0 - dy), min(1.0, x1 + dx), min(1.0, y1 + dy)))
     return out
 
 
+def shapes_mask(w: int, h: int, items: Sequence[Tuple[Removal, Poly]], *, pad: float = 0.12,
+                lasso_pad: float = 0.06) -> np.ndarray:
+    """The keep mask (255 = use) of one frame from the outlines on it. With any "keep only this"
+    outline, only the inside of those is used; "leave it out" outlines are then cut from that.
+    A box gets `pad` of its size added round it, a lasso `lasso_pad` (it already follows the edge)."""
+    def fill(r: Removal, poly: Poly) -> np.ndarray:
+        m = np.zeros((h, w), np.uint8)
+        a = np.array(poly) * [w, h]
+        if not r.poly:                                 # a box: padded along each side, as before
+            x0, y0 = a.min(axis=0); x1, y1 = a.max(axis=0)
+            dx, dy = ((x1 - x0) * pad, (y1 - y0) * pad) if not r.everywhere else (0.0, 0.0)
+            cv2.rectangle(m, (int(max(0, x0 - dx)), int(max(0, y0 - dy))),
+                          (int(min(w - 1, x1 + dx)), int(min(h - 1, y1 + dy))), 255, -1)
+            return m
+        pts = np.round(a).astype(np.int32)
+        cv2.fillPoly(m, [pts], 255)
+        if not r.everywhere:
+            g = int(round(lasso_pad * max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1]))))
+            if g > 0:
+                m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
+        return m
+    keeps = [fill(r, p) for r, p in items if r.keep]
+    if keeps:
+        keep = np.max(np.stack(keeps), axis=0)
+    else:
+        keep = np.full((h, w), 255, np.uint8)
+    for r, p in items:
+        if not r.keep:
+            keep[fill(r, p) > 0] = 0
+    return keep
+
+
 def apply_removals(video_path: str, removals: Sequence[Removal], frames: Dict[str, int], progress=None) -> int:
     """Write the ignore masks of the kept frames. Returns how many frames got one."""
-    bx = removal_boxes(video_path, removals, frames, progress=progress)
     n = 0
-    for p, boxes in bx.items():
+    for p, items in _follow(video_path, removals, frames, progress).items():
         img = cv2.imread(p, cv2.IMREAD_UNCHANGED)
         if img is None:
             continue
         h, w = img.shape[:2]
-        save_mask(p, boxes_mask(w, h, [(x0 * w, y0 * h, x1 * w, y1 * h) for x0, y0, x1, y1 in boxes]))
+        save_mask(p, shapes_mask(w, h, items))
         n += 1
     return n
 
