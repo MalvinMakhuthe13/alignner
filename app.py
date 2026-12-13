@@ -78,7 +78,7 @@ with st.sidebar:
         window = st.slider("Sequential neighbours", 4, 30, 12)
         p["detector"] = st.selectbox("Features", ["sift", "orb"], index=0)
         wide = st.radio("Wide-angle matching", ["Auto", "On", "Off"], horizontal=True,
-                        help="For photos taken far apart (few photos round an object). Auto: on for 16 photos or "
+                        help="For photos taken far apart (few photos round an object). Auto: on for 10 photos or "
                              "fewer, and as a retry when photos weren't placed. Slower matching.")
         mixed = st.radio("Mixed sources (different cameras / videos / web photos)", ["Auto", "On", "Off"],
                          horizontal=True,

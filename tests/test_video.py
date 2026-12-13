@@ -97,3 +97,38 @@ def test_subject_frames_keep_the_subject_across_shots():
         shots = collections.Counter(Path(p).stem.split("_s")[-1][:2] for p in r["paths"])
         assert "01" not in shots
         assert len(r["paths"]) > 24
+
+
+
+def test_overlay_check_leaves_a_slowly_turning_subject_alone():
+    """Jump cuts of one walk-round (like dealer clips): the subject is kept centred and
+    turns only a little from frame to frame, and the shots come from nearby angles, so
+    they look alike. Only the burned-in logo is an overlay; the subject must not be
+    hidden. (The old few-frames check hid about 40 % of it.)"""
+    import cv2
+    from src.video import _overlay_mask
+    h, w = 240, 320
+    rng = np.random.default_rng(0)
+    wall = cv2.GaussianBlur((rng.random((h, w * 4)) * 255).astype(np.float32), (0, 0), 3)
+    grays, shots, k = [], [], 0
+    for a0 in [0, 6, 3, 9, 1]:                                   # nearby angles, out of order
+        a = len(grays)
+        for i in range(60):
+            x = (k * 3) % (w * 3); k += 1                        # the wall slides past
+            g = wall[:, x:x + w].copy()
+            g[h // 3:] = 200                                     # smooth, bright floor
+            g = g.astype(np.uint8)
+            ang = a0 + 0.5 * i                                   # the subject turns slowly
+            cv2.ellipse(g, (w // 2, h // 2), (90, 45), ang, 0, 360, 40, -1, lineType=cv2.LINE_AA)
+            cv2.ellipse(g, (w // 2, h // 2), (90, 45), ang, 0, 360, 120, 2, lineType=cv2.LINE_AA)
+            g[10:30, w - 70:w - 10] = 255
+            cv2.putText(g, "TV", (w - 60, 27), 0, 0.6, 0, 2)    # burned-in logo
+            grays.append(g)
+        shots.append((a, len(grays)))
+    m = _overlay_mask(grays, np.full(len(grays), 3.0), shots)
+    assert m is not None
+    assert m[10:30, w - 70:w - 10].mean() > 0.9                 # the logo is hidden
+    body = np.zeros((h, w), np.uint8)
+    cv2.ellipse(body, (w // 2, h // 2), (95, 50), 0, 0, 360, 1, -1)
+    body[h // 3 - 8:h // 3 + 8] = 0                               # the wall/floor line truly never moves
+    assert m[body > 0].mean() < 0.05                             # the subject is not

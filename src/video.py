@@ -206,23 +206,25 @@ def _shots(grays: List[np.ndarray], colors: List[np.ndarray], allm: np.ndarray) 
     return [(a, b) for a, b in zip(cuts[:-1], cuts[1:]) if b > a]
 
 
-def _overlay_mask(grays: List[np.ndarray], allm: np.ndarray, shots, win: int = 6, static_px: float = 4.0):
+def _overlay_mask(grays: List[np.ndarray], allm: np.ndarray, shots, win: int = 6, static_px: float = 6.0):
     """Burned-in overlays (channel logo, watermark, frames, black bars) stay put on screen
-    *and look the same in shot after shot* while the picture moves under them. A car in a
-    tracking shot also stays put on screen, but only within that shot and looking
-    different from shot to shot, so it is never taken for an overlay.
+    for *the whole shot* and look the same in shot after shot while the picture moves under
+    them. A subject the camera follows (a car in a tracking shot, an orbit that keeps the car
+    centred) also stays put on screen for a few frames, but it turns as the camera goes round,
+    so over the whole shot it changes, and it is never taken for an overlay. (Checking only a
+    few frames at a time hid parts of the subject itself in walk-round clips.)
     Returns a 0/1 mask (1 = overlay) at analysis size, or None."""
     h, w = grays[0].shape
     per_shot = []                                      # (still map, look) of each moving shot
     for a, b in shots:
-        still = np.zeros((h, w), np.float32); n = 0
-        for k in range(a, b - win + 1, win // 2):
-            if np.median(allm[k + 1:k + win]) < 1.0:      # camera not moving: says nothing
-                continue
-            st = np.stack(grays[k:k + win]).astype(np.float32).std(axis=0)
-            still += st < static_px; n += 1
-        if n >= 1:
-            per_shot.append((still / n > 0.6, np.median(np.stack(grays[a:b]), axis=0).astype(np.float32)))
+        if b - a < win or sum(1 for k in range(a + 1, b) if allm[k] >= 1.0) < win // 2:
+            continue                                   # camera not moving: says nothing
+        s1 = np.zeros((h, w), np.float64); s2 = np.zeros((h, w), np.float64)
+        for k in range(a, b):
+            g = grays[k].astype(np.float64); s1 += g; s2 += g * g
+        n = b - a
+        std = np.sqrt(np.maximum(s2 / n - (s1 / n) ** 2, 0))
+        per_shot.append((std < static_px, np.median(np.stack(grays[a:b]), axis=0).astype(np.float32)))
     if len(per_shot) < 3:
         return None
     still_share = np.mean([m for m, _ in per_shot], axis=0)
