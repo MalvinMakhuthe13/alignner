@@ -22,6 +22,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from . import ignore
 from .sfm import Reconstruction, View, camera_center
 
 
@@ -205,6 +206,30 @@ def _pinhole_gray(rec: Reconstruction, vid: int, s: float):
     return cv2.cvtColor(und, cv2.COLOR_BGR2GRAY).astype(np.float32), und, K
 
 
+_KEEP_CACHE: dict = {}
+
+
+def _keep_und(rec: Reconstruction, vid: int, s: float):
+    """What you marked to leave out of this photo (a person walking past, a logo), undistorted
+    like _pinhole_gray: float32 1 = use, 0 = ignore; None when nothing is left out."""
+    v = rec.views[vid]; c = rec.cameras[v.camera_id]
+    key = (v.path, c.width, c.height, round(c.f, 3), round(c.k, 6), round(c.k2, 6), round(s, 5))
+    if key in _KEEP_CACHE:
+        return _KEEP_CACHE[key]
+    keep = ignore.load_keep(v.path, (c.width, c.height))
+    out = None
+    if keep is not None:
+        w, h = int(round(c.width * s)), int(round(c.height * s))
+        K0 = np.array([[c.f, 0, c.cx], [0, c.f, c.cy], [0, 0, 1.0]])
+        K = np.array([[c.f * s, 0, c.cx * s], [0, c.f * s, c.cy * s], [0, 0, 1.0]])
+        mx, my = cv2.initUndistortRectifyMap(K0, np.array([c.k, c.k2, 0, 0, 0.0]), None, K, (w, h), cv2.CV_32FC1)
+        out = (cv2.remap(keep.astype(np.float32), mx, my, cv2.INTER_NEAREST) > 0.5).astype(np.float32)
+    if len(_KEEP_CACHE) > 2000:
+        _KEEP_CACHE.clear()
+    _KEEP_CACHE[key] = out
+    return out
+
+
 def _plane_sweep(rec: Reconstruction, ref: int, srcs: List[int], max_side: int, step: int,
                  planes: int = 96, win: int = 7, min_ncc: float = 0.45, cache=None, fill: bool = True):
     """Depth for the reference photo by sweeping fronto-parallel planes and
@@ -241,7 +266,7 @@ def _plane_sweep(rec: Reconstruction, ref: int, srcs: List[int], max_side: int, 
             continue
         Rs, ts = _pose(rec.views[sid])
         R = Rs @ Rr.T; t = ts - R @ tr                                  # ref cam -> src cam
-        S.append((rs[0], rs[2], R, t))
+        S.append((rs[0], rs[2], R, t, _keep_und(rec, sid, rs[0].shape[1] / rec.cameras[rec.views[sid].camera_id].width)))
     if not S:
         return None
     cost = np.full((planes, h, w), -1.0, np.float32)
@@ -250,11 +275,12 @@ def _plane_sweep(rec: Reconstruction, ref: int, srcs: List[int], max_side: int, 
     for k, d_inv in enumerate(inv):
         d = 1.0 / d_inv
         nccs = []
-        for Gs, Ks, R, t in S:
+        for Gs, Ks, R, t, Ms in S:
             H = Ks @ (R + np.outer(t, n_rx) / d) @ Kinv               # ref pixel -> src pixel (plane z = d)
             ws = cv2.warpPerspective(Gs, H, (w, h), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR,
                                      borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-            valid = cv2.warpPerspective(ones, H, (w, h), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_NEAREST,
+            valid = cv2.warpPerspective(ones if Ms is None or Ms.shape != Gs.shape else Ms, H, (w, h),
+                                        flags=cv2.WARP_INVERSE_MAP | cv2.INTER_NEAREST,
                                         borderMode=cv2.BORDER_CONSTANT, borderValue=0)
             ms = box(ws); vs = box(ws * ws) - ms * ms
             cov = box(G * ws) - mr * ms
@@ -282,6 +308,9 @@ def _plane_sweep(rec: Reconstruction, ref: int, srcs: List[int], max_side: int, 
     if fill:
         dinv, filled = _fill_plain(dinv, ok, G, texture, S, K, Kinv, inv[0], inv[-1])
         ok = ok | filled
+    keep_ref = _keep_und(rec, ref, w / c.width)
+    if keep_ref is not None and keep_ref.shape == ok.shape:
+        ok &= keep_ref > 0.5                                           # left out: no depth there
     sel = np.zeros_like(ok); sel[::step, ::step] = True
     ok &= sel
     if ok.sum() < 50:
@@ -356,7 +385,7 @@ def _fill_plain(dinv: np.ndarray, ok: np.ndarray, G: np.ndarray, texture: np.nda
     box = lambda a: cv2.boxFilter(a, -1, (7, 7), normalize=True, borderType=cv2.BORDER_REFLECT)
     mref = box(G)[ys, xs]
     agree = np.zeros(len(ys), np.int32); seen = np.zeros(len(ys), np.int32)
-    for Gs_, Ks, R, t in S:
+    for Gs_, Ks, R, t, _ms in S:
         Xs = Xr @ R.T + t
         zs = Xs[:, 2]
         u = Ks[0, 0] * Xs[:, 0] / np.maximum(zs, 1e-6) + Ks[0, 2]

@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 
 from .splat_eval import _rotmats
-from .splat_make import SH_C0, Scene
+from .splat_make import SH_C0, Scene, export_keep
 
 
 class Splats:
@@ -303,7 +303,8 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         w0, h0 = scene.size[i]
         sc = width / w0
         img = cv2.imread(scene.paths[i], cv2.IMREAD_COLOR)
-        photos[i] = (cv2.resize(img, (width, round(h0 * sc)), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0, sc)
+        photos[i] = (cv2.resize(img, (width, round(h0 * sc)), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0, sc,
+                     export_keep(scene.paths[i], (width, round(h0 * sc))))
     order = []
     loss_hist = []
     for k in range(steps):
@@ -314,7 +315,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
             fr_ = k / max(1, steps - 1)
             for o, b, e in zip(opts, base_lr, end_frac):
                 o.lr = b * e ** fr_
-        gt, sc = photos[i]
+        gt, sc, keep = photos[i]
         h, w = gt.shape[:2]
         K = scene.K[i].copy(); K[:2] *= sc
         if crop and crop < min(h, w):
@@ -322,6 +323,8 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
             x0 = int(rng.integers(0, w - crop + 1)); y0 = int(rng.integers(0, h - crop + 1))
             K[0, 2] -= x0; K[1, 2] -= y0
             gt = gt[y0:y0 + crop, x0:x0 + crop]
+            if keep is not None:
+                keep = keep[y0:y0 + crop, x0:x0 + crop]
             h = w = crop
         fr = _fragments(s, K, scene.R[i], scene.t[i], w, h)
         if fr is None:
@@ -338,6 +341,9 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         if structure > 0:                                              # + D-SSIM: crisp edges and texture
             _, gS = ssim_and_grad(img.reshape(h, w, 3), gt)
             dC -= structure * gS.reshape(-1, 3) / (h * w)
+        if keep is not None:                                           # left out: doesn't train the splats
+            dC *= keep.reshape(-1, 1)
+            res = res * keep.reshape(-1, 1)
         loss_hist.append(float(np.abs(res).mean()))
         g_pix = dC[pix]                                                # (F,3)
         # colour

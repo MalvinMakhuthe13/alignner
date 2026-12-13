@@ -28,6 +28,7 @@ from src.sfm import IncrementalSfM, camera_center, export_colmap
 from src import scene_tools as T
 from src.dense import densify, write_ply, brush_cloud, DenseCloud
 from src.video import smart_frames
+from src import ignore
 from src.sections import fmt_time
 from src.splat_clean import read_splat_ply, write_splat_ply, clean_splats
 
@@ -149,34 +150,36 @@ FULL = {"width": "stretch"} if _ver >= (1, 50) else {"use_container_width": True
 
 
 # ─────────────────────────────────────────── helpers
-def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=None, subject=True, sections=None):
+def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=None, subject=True, sections=None,
+                   removals=None):
     vp = tmpdir.parent / Path(filename).name
     vp.write_bytes(video_bytes)
     try:
         if sections:
             # you marked where the subject is: frames from those parts only (no guessing)
-            return smart_frames(str(vp), str(tmpdir), target=target, mode=mode, sections=sections, progress=progress)
+            return smart_frames(str(vp), str(tmpdir), target=target, mode=mode, sections=sections, removals=removals,
+                                progress=progress)
         if mode in ("auto", "footage") and subject:
             look = tmpdir.parent / f"_look_{Path(filename).stem}"
-            vf = smart_frames(str(vp), str(look), target=target, mode=mode,
+            vf = smart_frames(str(vp), str(look), target=target, mode=mode, removals=removals,
                               progress=(lambda f, m: progress(0.25 * f, m)) if progress else None)
             if vf.info.get("mode") == "footage":
                 # edited video: keep only the main subject (what matches across shots), with many frames
                 from src.subject import subject_frames
                 r = subject_frames(str(vp), str(tmpdir.parent / f"_subject_{Path(filename).stem}"), first_look=vf,
-                                   progress=(lambda f, m: progress(0.25 + 0.75 * f, m)) if progress else None)
+                                   removals=removals, progress=(lambda f, m: progress(0.25 + 0.75 * f, m)) if progress else None)
                 if r.get("subject_shots"):
                     for p_ in r["paths"]:
-                        shutil.move(p_, tmpdir / Path(p_).name)
+                        ignore.move_with_mask(p_, str(tmpdir / Path(p_).name))
                     vf.paths = [str(tmpdir / Path(p_).name) for p_ in r["paths"]]
                     vf.info.update(subject_shots=len(r["subject_shots"]), dropped=r.get("dropped", 0))
                     return vf
             # not edited footage (or no clear subject): keep the first pass's frames
             for p_ in vf.paths:
-                shutil.move(p_, tmpdir / Path(p_).name)
+                ignore.move_with_mask(p_, str(tmpdir / Path(p_).name))
             vf.paths = [str(tmpdir / Path(p_).name) for p_ in vf.paths]
             return vf
-        vf = smart_frames(str(vp), str(tmpdir), target=target, mode=mode, progress=progress)
+        vf = smart_frames(str(vp), str(tmpdir), target=target, mode=mode, removals=removals, progress=progress)
     finally:
         vp.unlink(missing_ok=True)
     return vf
@@ -229,6 +232,41 @@ def video_sections(vf) -> list:
     return clean_sections([Section.from_dict(d) for d in ss.get("sections", {}).get(_video_key(vf), [])])
 
 
+def video_removals(vf) -> list:
+    """What you marked to leave out of this video (ignore.Removal objects)."""
+    return [ignore.Removal.from_dict(d) for d in ss.get("removals", {}).get(_video_key(vf), [])]
+
+
+def removal_picker(vf, box, t: float) -> None:
+    """Mark things to leave out: a presenter walking round the car, a passer-by, a logo."""
+    from src.sections import fmt_time
+    key = _video_key(vf)
+    store = ss.setdefault("removals", {})
+    rems = video_removals(vf)
+    st.markdown("**Leave something out** · a presenter walking round the car, a passer-by, a logo")
+    st.caption("Drag a box round it on the frame above, then press a button. *Follow it* tracks it through "
+               "that shot (until the shot cuts or it walks out of view): mark it once in each shot it shows up "
+               "in. *Same spot all video* is for a logo or watermark that never moves. Those areas are ignored "
+               "when lining up, in the dense cloud and the splats, and the export tells Brush to ignore them too.")
+    c1_, c2_ = st.columns(2)
+    if c1_.button("🚫 Follow it and leave it out", disabled=box is None, key=f"rm_add_{key}"):
+        rems.append(ignore.Removal(box, float(t)))
+        store[key] = [r_.to_dict() for r_ in rems]
+        st.rerun()
+    if c2_.button("🚫 Same spot all video (logo)", disabled=box is None, key=f"rm_all_{key}"):
+        rems.append(ignore.Removal(box, float(t), everywhere=True))
+        store[key] = [r_.to_dict() for r_ in rems]
+        st.rerun()
+    for i_, r_ in enumerate(rems):
+        r1_, r2_ = st.columns([6, 1])
+        r1_.markdown(f"🚫 **{i_ + 1}.** " + ("the same spot on every frame" if r_.everywhere
+                                             else f"followed from {fmt_time(r_.at)}"))
+        if r2_.button("✕", key=f"rm_rm_{key}_{i_}", help="Stop leaving this out"):
+            rems.pop(i_)
+            store[key] = [x.to_dict() for x in rems]
+            st.rerun()
+
+
 def section_picker(vf) -> None:
     """Mark as many stretches of one video as you like where the subject really shows,
     each with an optional box round it."""
@@ -247,6 +285,9 @@ def section_picker(vf) -> None:
     head = (f"🎬 {vf.name} · {len(secs)} subject section{'s' if len(secs) != 1 else ''} "
             f"({fmt_time(covered(secs))} of {fmt_time(dur)})" if secs
             else f"🎬 {vf.name} · whole video ({fmt_time(dur)}) · mark the parts that show the subject")
+    n_rm = len(video_removals(vf))
+    if n_rm:
+        head += f" · {n_rm} thing{'s' if n_rm != 1 else ''} left out"
     with st.expander(head, expanded=False):
         if dur <= 0:
             st.warning("Couldn't read how long this video is.")
@@ -294,6 +335,11 @@ def section_picker(vf) -> None:
                     x0, y0, x1, y1 = s_.box
                     fig.add_shape(type="rect", x0=x0 * w_, y0=y0 * h_, x1=x1 * w_, y1=y1 * h_,
                                   line=dict(color="#ffa500", width=3))
+            for r_ in video_removals(vf):                 # things you're leaving out, drawn on this frame
+                if r_.everywhere or abs(r_.at - t) < 0.06:
+                    x0, y0, x1, y1 = r_.box
+                    fig.add_shape(type="rect", x0=x0 * w_, y0=y0 * h_, x1=x1 * w_, y1=y1 * h_,
+                                  line=dict(color="#e5484d", width=3, dash="dash" if r_.everywhere else "solid"))
             fig.update_layout(dragmode="select", margin=dict(l=0, r=0, t=0, b=0), height=int(h_ * 0.62),
                               xaxis=dict(visible=False), yaxis=dict(visible=False))
             ev = st.plotly_chart(fig, key=f"sec_box_{key}_{t:.1f}", on_select="rerun", selection_mode="box", **FULL)
@@ -347,6 +393,7 @@ def section_picker(vf) -> None:
                             n_.box, n_.box_at = o_.box, o_.box_at
                 store[key] = [s_.to_dict() for s_ in clean_sections(new, dur)]
                 st.rerun()
+        removal_picker(vf, box, t)
         if secs:
             clip_key, sig_ = f"sec_clips_{key}", sections_text(secs)
             made = ss.get(clip_key)
@@ -685,7 +732,7 @@ with t_in:
                 try:
                     res = extract_frames(vf.getvalue(), vf.name, max_frames, mode, src,
                                          progress=lambda f, m: bar.progress(min(1.0, f), m), subject=keep_subject,
-                                         sections=secs_ or None)
+                                         sections=secs_ or None, removals=video_removals(vf) or None)
                 except ValueError as e:
                     st.error(str(e)); continue
                 paths += res.paths
@@ -698,6 +745,8 @@ with t_in:
                                  f"{res.info.get('dropped', 0)} other frames" if res.info.get("subject_shots") else "")
                               if res.info.get("mode") == "footage" else "")
                            + (f" · {res.skipped_blurry} blurry stretch(es) skipped" if res.skipped_blurry else "")
+                           + (f" · left out what you marked in {res.info['left_out']['frames']} frames"
+                              if res.info.get("left_out") else "")
                            + (" · only your sections: " + ", ".join(
                                f"{x['frames']} from {fmt_time(x['start'])}–{fmt_time(x['end'])}" for x in res.info["sections"])
                               if res.info.get("sections") else ""))

@@ -32,6 +32,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from . import ignore
 from .sections import Section, clean_sections
 
 
@@ -268,8 +269,13 @@ def _overlay_mask(grays: List[np.ndarray], allm: np.ndarray, shots, win: int = 6
     edge = cv2.magnitude(cv2.Sobel(ref, cv2.CV_32F, 1, 0), cv2.Sobel(ref, cv2.CV_32F, 0, 1)) > 40
     edge = cv2.dilate(edge.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
     m = ((still_share > 0.4) & (same > 0.35) & edge).astype(np.uint8)
-    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # thin text (a small watermark, a handle) is only a pixel or two wide at this size: join it
+    # into blobs first, then drop lone specks (opening first would erase the text itself)
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    n_, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    for j in range(1, n_):
+        if stats[j, cv2.CC_STAT_AREA] < 24:
+            m[lab == j] = 0
     m = cv2.dilate(m, np.ones((9, 9), np.uint8))
     if m.mean() > 0.4 or not m.any():                       # whole frame "still": not overlays
         return None
@@ -303,11 +309,14 @@ def _pick(motion: np.ndarray, sharp: np.ndarray, target: int, min_rel_sharp: flo
 def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str = "auto",
                  analysis_frames: int = 1200, analysis_side: int = 480, min_rel_sharp: float = 0.35,
                  sections: Optional[Sequence[Section]] = None,
+                 removals: Optional[Sequence["ignore.Removal"]] = None,
                  progress: Optional[Callable[[float, str], None]] = None) -> VideoFrames:
     """Pick about `target` sharp frames, evenly spread by camera/object motion.
     mode: "auto" | "orbit" (camera moves) | "turntable" (object spins) | "footage" (edited).
     sections: only take frames from these stretches of the video (start/end in seconds),
-    as many as you like; a section's box marks the subject on one of its frames."""
+    as many as you like; a section's box marks the subject on one of its frames.
+    removals: things to leave out (a presenter walking round the car, a logo), each a box on
+    one frame; followed through its shot and marked in the kept frames (see ignore.py)."""
     pr = progress or (lambda f, m: None)
     secs: List[Section] = []
     if sections:
@@ -394,8 +403,11 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
     want = {idx[k]: k for k in picked}
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     stem = Path(video_path).stem
+    for old in (out / ignore.DIR).glob(f"{stem}_*.png"):
+        old.unlink()                                  # what an earlier run left out
     cap = cv2.VideoCapture(video_path)
     paths, i = [], 0
+    frame_of: Dict[str, int] = {}
     boxes: Dict[str, Tuple[float, float, float, float]] = {}
     last = max(want) if want else -1
     while i <= last:
@@ -428,16 +440,23 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
                     p = out / f"{stem}_{len(paths):04d}.jpg"
                     cv2.imwrite(str(p), fr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
                 paths.append(str(p))
+                frame_of[str(p)] = i
                 if k in box_k:
                     x0, y0, x1, y1 = secs[box_k[k]].box
                     boxes[str(p)] = (x0 * w, y0 * h, x1 * w, y1 * h)
                 pr(0.5 + 0.5 * len(paths) / max(1, len(want)), f"Saving frame {len(paths)}/{len(want)}")
         i += 1
     cap.release()
+    left_out = 0
+    if removals:
+        left_out = ignore.apply_removals(video_path, removals, frame_of,
+                                         progress=lambda f, m: pr(0.97 + 0.03 * f, m))
     info = {"mode": "footage" if footage else "turntable" if tt else "orbit",
             "shots": len(shots), "shots_used": len({int(shot_of[k]) for k in picked}) if footage else 1,
             "overlay_share": float(overlay.mean()) if overlay is not None else 0.0,
             "static_share": float(np.median(static[movm > 0.8])) if (movm > 0.8).any() else 0.0}
+    if removals:
+        info["left_out"] = {"marked": len(removals), "frames": left_out}
     if secs:
         used = [int(sec_of[k]) for k in picked]
         info["sections"] = [{"start": sc.start, "end": sc.end, "frames": used.count(si), "box": sc.box is not None}

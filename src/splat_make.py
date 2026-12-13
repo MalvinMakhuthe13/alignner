@@ -70,6 +70,21 @@ def read_points3d_fast(path: Path) -> Tuple[np.ndarray, np.ndarray]:
     return xyz, rgb
 
 
+def export_keep(image_path: str, size=None):
+    """The export's mask for this photo (masks/<name>.png next to images/, white = use, black =
+    something you marked to leave out), resized to size=(w, h); None when there is none."""
+    p = Path(image_path)
+    m = p.parent.parent / "masks" / (p.stem + ".png")
+    if not m.exists():
+        return None
+    k = cv2.imread(str(m), cv2.IMREAD_GRAYSCALE)
+    if k is None:
+        return None
+    if size is not None and (k.shape[1], k.shape[0]) != tuple(size):
+        k = cv2.resize(k, tuple(size), interpolation=cv2.INTER_NEAREST)
+    return k > 127
+
+
 def load_colmap(folder: str) -> Scene:
     from .sfm import read_colmap_bin
     root = Path(folder)
@@ -246,6 +261,12 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
         Xc = P[idx] @ scene.R[i].T + scene.t[i]
         u = K[0, 0] * Xc[:, 0] / Xc[:, 2] + K[0, 2]
         v = K[1, 1] * Xc[:, 1] / Xc[:, 2] + K[1, 2]
+        keep = export_keep(scene.paths[i], (w, h))
+        if keep is not None:                                            # left out (a person walking past)
+            ok_k = keep[np.clip(np.round(v).astype(int), 0, h - 1), np.clip(np.round(u).astype(int), 0, w - 1)]
+            idx, u, v = idx[ok_k], u[ok_k], v[ok_k]
+            if not len(idx):
+                continue
         col = _bilinear(img.astype(np.float32), u, v)[:, ::-1]          # → RGB
         ray = scene.centre(i)[None, :] - P[idx]
         ray /= np.linalg.norm(ray, axis=1, keepdims=True)
@@ -470,6 +491,9 @@ def add_background(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *,
         ys, xs = np.mgrid[grid // 2:h:grid, grid // 2:w:grid]
         ys, xs = ys.ravel(), xs.ravel()
         hole = alpha[ys, xs] < cover
+        keep = export_keep(scene.paths[i], (w, h))
+        if keep is not None:
+            hole &= keep[ys, xs]                                           # not from what you left out
         ys, xs = ys[hole], xs[hole]
         if not len(ys):
             continue
