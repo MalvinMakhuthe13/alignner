@@ -1569,22 +1569,29 @@ class IncrementalSfM:
     def run(self, paths: List[str]) -> Reconstruction:
         """Align the photos. With affine="auto", small sets (≤ 10 photos, usually
         far apart) use wide-angle (affine-simulated) features from the start;
-        larger sets retry with them only if more than 5 % of photos weren't placed."""
+        larger sets, edited-video frames included, retry with them only if more
+        than 5 % of photos weren't placed."""
         if self.affine_mode != "auto" or self.detector_name == "orb":
             return self._run(paths)
-        if len(paths) <= 10 or len({self._shot_of(p_) for p_ in paths} - {None}) >= 2:
-            # few photos, or shots of an edited video (big jumps between shots): wide-angle at once
+        if len(paths) <= 10:
+            # few photos, usually far apart: wide-angle at once
             self.affine = True
             return self._run(paths)
+        # Shots of an edited video start with normal features too: each shot is a run of
+        # close frames, and the cuts are bridged by the retrieval pairs. Wide-angle features
+        # from the start (as before) were 4x slower and, on cut-up walk-round clips, put
+        # most cameras in the wrong spot; they stay as the retry when too few get placed.
+        footage = len({self._shot_of(p_) for p_ in paths} - {None}) >= 2
+        retry_max = 160 if footage else 120
         self.affine = False
         first, err = None, None
         try:
             first = self._run(paths)
-            if len(first.registered_views) >= 0.95 * len(first.views) or len(paths) > 120:
+            if len(first.registered_views) >= 0.95 * len(first.views) or len(paths) > retry_max:
                 return first
         except ValueError as e:
             err = e
-        if len(paths) > 120:
+        if len(paths) > retry_max:
             raise err
         self.affine = True
         note = (f"only {len(first.registered_views)}/{len(first.views)} photos placed" if first else "no start pair")
