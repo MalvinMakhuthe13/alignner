@@ -213,10 +213,62 @@ def snap_to_surface(P: np.ndarray, N: np.ndarray, spacing: np.ndarray, k: int = 
     return out
 
 
+def _sh2_basis(d: np.ndarray, degree: int = 2) -> np.ndarray:
+    """Real SH basis without the constant, 3DGS sign convention: degree 1/2/3 → 3/8/15 terms."""
+    from .splat_eval import _SH1, _SH2, _SH3
+    x, y, z = d[:, 0], d[:, 1], d[:, 2]
+    out = [-_SH1 * y, _SH1 * z, -_SH1 * x]
+    if degree >= 2:
+        xx, yy, zz = x * x, y * y, z * z
+        out += [_SH2[0] * x * y, _SH2[1] * y * z, _SH2[2] * (2 * zz - xx - yy), _SH2[3] * x * z, _SH2[4] * (xx - yy)]
+    if degree >= 3:
+        out += [_SH3[0] * y * (3 * xx - yy), _SH3[1] * x * y * z, _SH3[2] * y * (4 * zz - xx - yy),
+                _SH3[3] * z * (2 * zz - 3 * xx - 3 * yy), _SH3[4] * x * (4 * zz - xx - yy), _SH3[5] * z * (xx - yy),
+                _SH3[6] * x * (xx - 3 * yy)]
+    return np.stack(out, 1)
+
+
+def _fit_view_colour(P, samples, colour, reg1: float = 0.001, reg2: float = 0.004, power: float = 1.0,
+                     degree: int = 2, reg3: float = 0.01):
+    """Per point: colour as seen from each photo's direction → DC + degree-2 SH (ridge fit, so
+    directions no photo saw stay close to the average). Returns (colour 0-255, f_rest (n, 24))."""
+    n = len(P)
+    nb = {1: 4, 2: 9, 3: 16}[degree]
+    ATA = np.zeros((n, nb, nb), np.float32); ATb = np.zeros((n, nb, 3), np.float32); wt = np.zeros(n, np.float32)
+    for idx, col, _, C, cosv in samples:
+        wgt = np.maximum(cosv, 0.1) ** power      # every photo that sees the point gets its say from its side
+        d = P[idx] - C[None, :]
+        d /= np.linalg.norm(d, axis=1, keepdims=True) + 1e-12
+        A = np.concatenate([np.full((len(idx), 1), SH_C0), _sh2_basis(d, degree)], 1).astype(np.float32)
+        b = (col / 255.0 - 0.5).astype(np.float32)
+        w = wgt.astype(np.float32)[:, None]
+        np.add.at(ATA, idx, (A[:, :, None] * A[:, None, :]) * w[:, :, None])
+        np.add.at(ATb, idx, (A[:, :, None] * b[:, None, :]) * w[:, :, None])
+        np.add.at(wt, idx, w[:, 0])
+    seen = wt > 0
+    reg = np.array(([1e-4] + [reg1] * 3 + [reg2] * 5 + [reg3] * 7)[:nb], np.float32)
+    M = ATA[seen] + reg[None, :, None] * np.eye(nb, dtype=np.float32)[None] * wt[seen, None, None]
+    # the constant term leans to the plain colour (directions nobody saw)
+    base = ((colour[seen] / 255.0 - 0.5) / SH_C0).astype(np.float32)
+    rhs = ATb[seen].copy(); rhs[:, 0] += 1e-4 * wt[seen, None] * base
+    X = np.linalg.solve(M, rhs)                                   # (m, nb, 3)
+    dc = np.where(seen[:, None], 0.0, (colour / 255.0 - 0.5) / SH_C0)
+    dc[seen] = X[:, 0]
+    rest = np.zeros((n, 3, nb - 1), np.float32)                    # INRIA layout: channel-major
+    rest[seen] = np.transpose(X[:, 1:], (0, 2, 1))
+    return (dc * SH_C0 + 0.5) * 255.0, rest.reshape(n, 3 * (nb - 1))
+
+
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.35,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
-                sharpness: float = 2.0, progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
-    """Points → surface discs with colours solved from the training photos."""
+                sharpness: float = 2.0, view_colour: bool = False,
+                progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
+    """Points → surface discs with colours solved from the training photos.
+
+    view_colour: each disc keeps how it looks from each photo's direction (degree-2 spherical
+    harmonics fitted to the photos that see it), instead of one colour for all directions. For a
+    few photos far apart on an approximate shape: seen from a photo's own direction, the splat
+    then looks like that photo, and in between it blends."""
     from scipy.spatial import cKDTree
     from .dense import estimate_normals
     pr = progress or (lambda f, m: None)
@@ -236,7 +288,7 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
 
     # colours from the training photos
     acc = np.zeros((len(P), 3)); wsum = np.zeros(len(P))
-    samples: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    samples: List[tuple] = []
     cams = np.array([scene.centre(i) for i in train])
     for n, i in enumerate(train):
         w0, h0 = scene.size[i]
@@ -283,19 +335,23 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
         ray /= np.linalg.norm(ray, axis=1, keepdims=True)
         cosv = np.abs(np.einsum("ni,ni->n", ray, N[idx]))
         wgt = np.maximum(cosv, 0.05) ** sharpness       # higher: the most face-on photo wins (crisper, fewer ghosts)
-        samples.append((idx, col, wgt))
+        samples.append((idx, col, wgt, scene.centre(i), cosv))
         acc[idx] += col * wgt[:, None]; wsum[idx] += wgt
         pr(0.05 + 0.75 * (n + 1) / len(train), f"Colours from photo {n + 1}/{len(train)}")
     seen = wsum > 0
     mean = np.where(seen[:, None], acc / np.where(seen, wsum, 1.0)[:, None], 0)   # no floor: high sharpness gives tiny weights
     # second pass: drop samples far from the first estimate (highlights, occluders)
     acc[:] = 0; wsum2 = np.zeros(len(P))
-    for idx, col, wgt in samples:
+    for idx, col, wgt, *_ in samples:
         d = np.abs(col - mean[idx]).sum(1)
         keep = d < 60
         acc[idx[keep]] += col[keep] * wgt[keep, None]; wsum2[idx[keep]] += wgt[keep]
     good = wsum2 > 0
     colour = np.where(good[:, None], acc / np.where(good, wsum2, 1.0)[:, None], mean)
+    rest = None
+    if view_colour:
+        pr(0.85, "How each point looks from each photo")
+        colour, rest = _fit_view_colour(P, samples, colour)
 
     # orient normals towards the cameras that see them, build disc frames
     near = cams[cKDTree(cams).query(P)[1]]
@@ -311,7 +367,8 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     pr(0.95, "Writing splats")
     f_dc = (np.clip(colour, 0, 255) / 255.0 - 0.5) / SH_C0
     a_ = np.clip(opacity, 1e-4, 1 - 1e-4)
-    return {"xyz": P[keep].astype(np.float32), "normal": N[keep].astype(np.float32),
+    out_rest = {} if rest is None else {"f_rest": rest[keep].astype(np.float32)}
+    return {**out_rest, "xyz": P[keep].astype(np.float32), "normal": N[keep].astype(np.float32),
             "f_dc": f_dc[keep].astype(np.float32),
             "opacity": np.full(int(keep.sum()), math.log(a_ / (1 - a_)), np.float32),
             "scale": np.log(scale[keep]).astype(np.float32), "rot": rot[keep].astype(np.float32)}
@@ -367,7 +424,8 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
         info["shot_angles"] = True
     train, test = split_views(len(scene.names), 8 if hold_out else 0)
     info["train"], info["test"] = len(train), len(test)
-    sp = make_splats(scene, train, sharpness=sharpness, progress=lambda f, m: pr(0.25 * f, m))
+    sp = make_splats(scene, train, sharpness=sharpness, view_colour=bool(info.get("shot_angles")),
+                     progress=lambda f, m: pr(0.25 * f, m))
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
         info["surroundings"] = binfo["added"]

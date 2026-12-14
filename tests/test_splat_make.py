@@ -191,3 +191,21 @@ def test_text_colmap_export_loads_like_binary():
         b = load_colmap(td + "/text")
         assert a.names == b.names and len(a.xyz) == len(b.xyz)
         assert np.allclose(a.K, b.K) and np.allclose(a.R, b.R, atol=1e-9) and np.allclose(a.t, b.t, atol=1e-9)
+
+
+def test_view_colour_keeps_each_photos_look():
+    """A point seen red from one side and green from the other keeps both (shot-angle splats)."""
+    from src.splat_make import _fit_view_colour, _sh2_basis, SH_C0
+    P = np.zeros((3, 3)); P[:, 0] = [0.0, 0.1, -0.1]
+    idx = np.arange(3)
+    left, right = np.array([-5.0, 0, 5.0]), np.array([5.0, 0, 5.0])
+    red = np.tile([220.0, 30, 30], (3, 1)); green = np.tile([30.0, 220, 30], (3, 1))
+    cosv = np.full(3, 0.7)
+    samples = [(idx, red, cosv, left, cosv), (idx, green, cosv, right, cosv)]
+    colour, rest = _fit_view_colour(P, samples, (red + green) / 2)
+    assert rest.shape == (3, 24)
+    sh = np.transpose(rest.reshape(3, 3, 8), (0, 2, 1))
+    for C, want in ((left, red), (right, green)):
+        d = P - C; d /= np.linalg.norm(d, axis=1, keepdims=True)
+        got = (colour / 255.0 - 0.5) + np.einsum("nk,nkc->nc", _sh2_basis(d), sh)
+        assert np.abs((got + 0.5) * 255 - want).max() < 15
