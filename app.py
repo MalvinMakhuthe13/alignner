@@ -773,6 +773,165 @@ def zip_folder(folder: Path) -> bytes:
     return buf.getvalue()
 
 
+# ─────────────────────────────────────────── Brush, run from inside Alignner
+BRUSH_LENGTHS = {"Quick look · 5,000 steps": 5_000, "Standard · 30,000 steps (Brush's own default)": 30_000,
+                 "Long · 50,000 steps": 50_000}
+
+
+def brush_settings() -> dict:
+    """Which Brush to use and how long to train. Brush is found on its own where it can be."""
+    from src import brush_run
+    if "brush_exe" not in ss:
+        ss["brush_exe"] = brush_run.find_brush()
+    exe = ss.get("brush_exe")
+    info = ss.get("brush_info")
+    if exe and (not info or info.exe != exe):
+        try:
+            info = ss["brush_info"] = brush_run.inspect(exe)
+        except brush_run.BrushError as e:
+            st.warning(str(e))
+            exe = ss["brush_exe"] = None
+    with st.expander(f"🖌️ Brush · {info.version} found" if exe and info else "🖌️ Brush · not found yet",
+                     expanded=not exe):
+        if exe and info:
+            st.caption(f"Using `{exe}`. Brush trains on this computer's graphics, the same as when you open "
+                       "the folder in Brush yourself.")
+        else:
+            st.markdown("Brush is free and open source. Alignner can get the official release for you, "
+                        f"or you can point to the `brush_app` you already have. [Brush's page]({brush_run.RELEASES})")
+            if st.button("⬇️ Get Brush", key="brush_get"):
+                bar = st.progress(0.0, "Downloading Brush…")
+                try:
+                    ss["brush_exe"] = brush_run.download_brush(progress=lambda f, m: bar.progress(min(1.0, f), m))
+                    ss.pop("brush_info", None)
+                    st.rerun()
+                except brush_run.BrushError as e:
+                    st.error(str(e))
+        typed = st.text_input("Where brush_app is (optional)", "", key="brush_path_in",
+                              placeholder=r"C:\Users\you\Downloads\brush-app-x86_64-pc-windows-msvc\brush_app.exe")
+        if typed.strip() and typed.strip().strip('"') != exe:
+            p_ = typed.strip().strip('"')
+            try:
+                ss["brush_info"] = brush_run.inspect(p_)
+                ss["brush_exe"] = exe = p_
+                brush_run.remember(p_)
+                st.success("Brush found. Alignner will remember it.")
+            except brush_run.BrushError as e:
+                st.error(str(e))
+        c1, c2 = st.columns(2)
+        length = c1.radio("How long to train", list(BRUSH_LENGTHS), index=1, key="brush_len",
+                          help="More steps give sharper splats and take longer. Brush shows the time left while it runs.")
+        res = c1.select_slider("Photo size Brush trains on", [960, 1280, 1600, 1920, 2560, 3840], 1920, key="brush_res",
+                               format_func=lambda v: f"up to {v}px",
+                               help="Brush shrinks larger photos to this width. Larger keeps more detail and "
+                                    "needs more graphics memory.")
+        hold = c2.toggle("Score on unseen photos", False, key="brush_hold",
+                         help="Keeps every 8th photo out of training and checks the splat against it at the end "
+                              "(the same photos ⑥ uses). With few photos, leave this off so Brush sees every side.")
+        clean = c2.toggle("Clean the splat afterwards", True, key="brush_clean",
+                          help="Runs ⑦ on the result: needles trimmed, halos shrunk, haze and floaters removed. "
+                               "The untouched splat is kept too.")
+    return {"exe": ss.get("brush_exe"), "steps": BRUSH_LENGTHS[length], "max_resolution": res,
+            "hold_out": hold, "clean": clean}
+
+
+def build_in_brush(out_dir: Path, opts: dict) -> None:
+    """Train the prepared export in Brush and bring the splat back."""
+    from src import brush_run
+    from src.splat_make import load_colmap, split_views
+    from src.splat_eval import load_splats, render
+    run_dir = out_dir.parent / "brush_run"
+    bar = st.progress(0.0, "Starting Brush…")
+    note = st.caption("Brush is training on this computer's graphics. Pressing anything on this page stops it.")
+    try:
+        r = brush_run.train(str(out_dir), str(run_dir), exe=opts["exe"], steps=opts["steps"],
+                            max_resolution=opts["max_resolution"], hold_out=opts["hold_out"],
+                            progress=lambda f, m: bar.progress(min(1.0, f), m))
+    except brush_run.BrushError as e:
+        bar.empty(); note.empty()
+        st.error(str(e))
+        return
+    out = {"raw": r.ply, "ply": r.ply, "steps": r.steps, "seconds": r.seconds, "splats": r.splats,
+           "psnr": r.psnr, "ssim": r.ssim, "version": r.version, "clean": None, "pictures": []}
+    if opts["clean"]:
+        from src import splat_clean as SC
+        bar.progress(1.0, "Cleaning the splat…")
+        data, head = SC.read_splat_ply(r.ply)
+        cleaned, rep_ = SC.clean_splats(data, strength=70, remove_floaters=True)
+        cp = run_dir / "brush_splat_clean.ply"
+        SC.write_splat_ply(str(cp), cleaned, head)
+        out.update(ply=str(cp), clean=rep_.as_text(), splats_clean=len(cleaned))
+    bar.progress(1.0, "Comparing the splat with your photos…")
+    try:
+        scene = load_colmap(str(out_dir))
+        n = len(scene.names)
+        views = split_views(n, 8)[1] if opts["hold_out"] else sorted({round(k * (n - 1) / 2) for k in range(3)})
+        sp = load_splats(out["ply"])
+        for i in views[:3]:
+            w0, h0 = scene.size[i]
+            w, h = 480, round(h0 * 480 / w0)
+            K = scene.K[i].copy(); K[:2] *= 480 / w0
+            ren = (np.clip(render(sp, K, scene.R[i], scene.t[i], w, h), 0, 1) * 255).astype(np.uint8)[:, :, ::-1]
+            gt = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)
+            pic = run_dir / f"compare_{i:03d}.jpg"
+            cv2.imwrite(str(pic), np.hstack([gt, ren]))
+            out["pictures"].append((str(pic), scene.names[i]))
+    except Exception as e:  # noqa: BLE001 — pictures are a bonus; the splat is already made
+        out["pictures_error"] = str(e)
+    bar.empty(); note.empty()
+    ss["brush_out"] = out
+    ss.pop("brush_spin", None)
+
+
+def show_brush_result() -> None:
+    res = ss.get("brush_out")
+    if not res or not Path(res["ply"]).exists():
+        return
+    mins = res["seconds"] / 60
+    st.success(f"Brush made {res['splats']:,} splats in {res['steps']:,} steps ({mins:.0f} min)"
+               + (f" · unseen photos PSNR {res['psnr']:.2f}, SSIM {res['ssim']:.3f}" if res.get("psnr") else ""))
+    if res.get("clean"):
+        st.caption(f"Cleaned: {res['clean']}")
+    if res["pictures"]:
+        st.caption("Your photo │ the splat Brush made, seen from the same camera"
+                   + (" (photos Brush never trained on)" if res.get("psnr") else ""))
+        for pic, name in res["pictures"]:
+            st.image(pic, caption=name, **FULL)
+    rec_ = ss.get("rec")
+    if rec_ is not None:
+        if st.button("🔄 Spin it round", key="brush_spin_btn"):
+            from src.quick_preview import turntable, object_splats, viewer_html
+            from src.splat_eval import load_splats
+            import base64
+            bar = st.progress(0.0, "Turning the splat…")
+            jpgs = turntable(object_splats(load_splats(res["ply"]), rec_), rec_, frames=36, width=480,
+                             progress=lambda f, m: bar.progress(min(1.0, max(0.0, (f - 0.7) / 0.3)), m))
+            bar.empty()
+            ss["brush_spin"] = viewer_html([base64.b64encode(j).decode() for j in jpgs], embedded=True)
+        if ss.get("brush_spin"):
+            import streamlit.components.v1 as components
+            components.html(ss["brush_spin"], height=420)
+    data = Path(res["ply"]).read_bytes()
+    cc = st.columns(3)
+    cc[0].download_button("⬇️ Brush splat (.ply)", data, "brush_splat.ply", type="primary")
+    if res.get("clean") and Path(res["raw"]).exists():
+        cc[1].download_button("⬇️ Untouched splat (.ply)", Path(res["raw"]).read_bytes(), "brush_splat_raw.ply")
+    if DESKTOP:
+        if cc[2].button("📂 Save to folder & open it", key="save_brush"):
+            dst = save_folder("brush_splat")
+            (dst / "brush_splat.ply").write_bytes(data)
+            ss["saved_brush"] = str(dst)
+            open_folder(dst)
+        if ss.get("brush_exe") and st.button("👀 Look at it in Brush", key="brush_view"):
+            try:
+                subprocess.Popen([ss["brush_exe"], res["ply"], "--with-viewer"],
+                                 **({"creationflags": 0x00000008} if os.name == "nt" else {"start_new_session": True}))
+            except OSError as e:
+                st.error(f"Brush didn't open ({e}).")
+        if ss.get("saved_brush"):
+            st.info(f"Saved to {ss['saved_brush']} — opens in Fumoca, SuperSplat or Brush.")
+
+
 def err_color(e):
     if e is None:
         return "#ff5a5a"
@@ -1460,7 +1619,17 @@ with t_export:
                                    "from its own 3D shape and adds mirrored cameras looking at the side that was never "
                                    "filmed (each real photo flipped). Real photos always win where they exist. Exports the "
                                    "object only (cut out — found automatically if you didn't mask it).")
-        if st.button("Prepare export", type="primary"):
+        brush_opts = brush_settings()
+        export_sig = json.dumps([start, target, add_dense, even_colour, fill_side,
+                                 bool(ss.get("object_masks") and ss.get("object_use")),
+                                 len(ss.get("scene_log", [])), id(rec), id(dense)])
+        b_ = st.columns([1, 1, 2])
+        prep = b_[0].button("Prepare export", help="Writes the COLMAP folder to download or open in Brush yourself.")
+        build = b_[1].button("🖌️ Build the splat", type="primary", disabled=not brush_opts["exe"],
+                             help="Prepares the export if anything changed, trains it in Brush on this computer's "
+                                  "graphics and brings the splat back here. No exporting or importing in between.")
+        stale = ss.get("export_sig") != export_sig or "export_zip" not in ss or not out_dir.exists()
+        if prep or (build and stale):
             if out_dir.exists():
                 shutil.rmtree(out_dir)
             with st.spinner("Writing COLMAP model and images…"):
@@ -1535,6 +1704,7 @@ with t_export:
                 ss["export_ply"] = (out_dir / "sparse_points.ply").read_bytes()
                 ss["export_info"] = info
                 ss["export_log_len"] = len(ss.get("scene_log", []))
+                ss["export_sig"] = export_sig
         if "export_zip" in ss:
             info = ss["export_info"]
             b = info.get("brush")
@@ -1570,13 +1740,16 @@ with t_export:
                     open_folder(dst)
                 if ss.get("saved_export"):
                     st.info(f"Saved to {ss['saved_export']} — open this folder in Brush (it has `images/` and `sparse/0/`).")
+        if build and "export_zip" in ss:
+            build_in_brush(out_dir, brush_opts)
+        show_brush_result()
 
 st.markdown("---")
 st.caption("Alignner · incremental SfM + bundle adjustment · RootSIFT · MAGSAC · Schur-complement LM · COLMAP export")
 
 
 with t_splat:
-    st.markdown('<div class="an-step">CPU-first splat creation and refinement. Alignner builds oriented surface discs from the dense cloud, then improves colour, opacity, scale, position and view-dependent colour against the training photos — without requiring a GPU.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="an-step">CPU-first splat creation and refinement (with a graphics card, the Build button in ⑤ trains in Brush instead). Alignner builds oriented surface discs from the dense cloud, then improves colour, opacity, scale, position and view-dependent colour against the training photos — without requiring a GPU.</div>', unsafe_allow_html=True)
     exp_dir = Path(ss["out_dir"]) if ss.get("out_dir") else None
     if not ss.get("export_zip") or exp_dir is None or not exp_dir.exists():
         st.info("Prepare the export in ⑤ first (with the dense cloud built in ④ for solid splats).")
@@ -1709,19 +1882,24 @@ with t_splat:
                 st.info(f"Saved to {ss['saved_splats']} — opens in Fumoca, SuperSplat or Brush.")
 
 with t_clean:
-    st.markdown('<div class="an-step">After Brush has trained, drop its splat .ply here. Spikes and needles are trimmed, '
+    st.markdown('<div class="an-step">After Brush has trained (in ⑤ or on its own), clean its splat here. Spikes and needles are trimmed, '
                 'blown-up halos shrunk, invisible haze and floaters removed — every other property (colour, '
                 'spherical harmonics, rotation) is kept exactly.</div>', unsafe_allow_html=True)
-    up = st.file_uploader("Trained splat (.ply)", type=["ply"], key="splat_in")
+    made = (ss.get("brush_out") or {}).get("raw")
+    use_made = bool(made and Path(made).exists()) and st.toggle(
+        "Clean the splat Brush made in ⑤", True, key="clean_use_brush",
+        help="Turn off to drop in another splat file instead.")
+    up = None if use_made else st.file_uploader("Trained splat (.ply)", type=["ply"], key="splat_in")
     c1, c2 = st.columns(2)
     strength = c1.slider("Clean strength", 0, 100, 70,
                          help="Higher = stricter: shorter allowed needles, smaller allowed halos, more haze removed.")
     floaters = c2.toggle("Remove floaters", True, help="Splats hanging in the air away from the object.")
-    if up is not None and st.button("Clean splats", type="primary"):
+    if (up is not None or use_made) and st.button("Clean splats", type="primary"):
         with st.spinner("Cleaning…"):
             tmpd = Path(tempfile.mkdtemp(prefix="alignner_clean_"))
-            src_p, dst_p = tmpd / "in.ply", tmpd / f"{Path(up.name).stem}_clean.ply"
-            src_p.write_bytes(up.getvalue())
+            stem = "brush_splat" if use_made else Path(up.name).stem
+            src_p, dst_p = tmpd / "in.ply", tmpd / f"{stem}_clean.ply"
+            src_p.write_bytes(Path(made).read_bytes() if use_made else up.getvalue())
             try:
                 data, head = read_splat_ply(str(src_p))
                 out, rep_ = clean_splats(data, strength=strength, remove_floaters=floaters)
