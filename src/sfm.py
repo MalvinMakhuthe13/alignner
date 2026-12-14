@@ -757,6 +757,7 @@ class IncrementalSfM:
                     if k % 8 == 0 or k == len(cand):
                         self._p(0.15 + 0.35 * k / len(cand), f"Matching {k}/{len(cand)} pairs")
         self._note(f"{len(out)} of {len(cand)} candidate pairs verified")
+        self._verified = list(out)               # before the loop check: read again if the lens moves
         if self.loop_check:
             out = self._loop_check(out, cameras, views)
         return out
@@ -1121,6 +1122,35 @@ class IncrementalSfM:
             cam.f, cam.k, cam.k2 = best[3][c], 0.0, 0.0
         self._note("focal search: " + ", ".join(f"{r[2]:.2f}→{r[1]:.2f}px/{r[0]}" for r in results)
                    + f"; using {next(iter(best[3].values())):.0f}px")
+
+    @staticmethod
+    def _lens_moved(guess, cams, far: float = 0.2) -> bool:
+        """Did the focal search land far (more than 20 %) from the first guess?"""
+        r = [cams[c].f / f for c, f in guess.items() if c in cams and f > 0]
+        return bool(r) and abs(math.log(float(np.median(r)))) > math.log(1 + far)
+
+    def _recheck_pairs(self, cams, views) -> List[TwoViewGeometry]:
+        """The way-round check again, with the lens the focal search found.
+
+        Without lens data the first guess is 1.2× the long side, a longish lens. Phone
+        photos and screenshots of them are often far wider (about 0.7×). Every pair's
+        rotation read with the wrong lens comes out bent, so true pairs between far-apart
+        photos (left side ↔ rear quarter, front ↔ front quarter) disagree with the way
+        round and are left out, while the left side of a car can be stacked onto the rear.
+        So each verified pair's rotation is read again with the found lens and the check
+        is redone on all of them."""
+        pairs = list(getattr(self, "_verified", []))
+        rot = {(g.i, g.j): g for g in pairs if g.R is not None}
+        old = sum(1 for g in pairs if g.R is not None)
+        for k, rs in self._rotations_at(cams, views, rot, 1.0).items():
+            g = rot[k]
+            g.R = rs[0]
+            if g.R_alt is not None:
+                g.R_alt = rs[1:]
+        fs = sorted(c.f for c in cams.values())
+        self._note(f"lens guess was off (now about {fs[len(fs) // 2]:.0f}px): checked the {old} pairs "
+                   "again with it")
+        return self._loop_check(pairs, cams, views)
 
     @staticmethod
     def _median_angle(views, tracks) -> float:
@@ -1633,7 +1663,11 @@ class IncrementalSfM:
             self._diagnostics.stage_snapshot('after_track_build', tracks, views, cams)
         self._note(f"{len(tracks)} feature tracks across {len(views)} images")
         if pairs and not self.focal_override and not any(c.f_prior for c in cams.values()):
+            guess = {c: cam.f for c, cam in cams.items()}
             self._sweep_focal(cams, views, pairs, tracks)
+            if self.loop_check and self._lens_moved(guess, cams):
+                pairs = self._recheck_pairs(cams, views)
+                tracks = self.build_tracks(views, pairs, diagnostics=self._diagnostics)
         if not pairs or not self.initialize(cams, views, pairs, tracks):
             raise ValueError("Could not find a pair of photos with enough overlap and parallax to start. "
                              "Capture with more overlap (60–80 %) and move between shots instead of rotating in place.")

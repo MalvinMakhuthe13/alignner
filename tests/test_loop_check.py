@@ -116,3 +116,46 @@ def test_a_far_off_lens_guess_does_not_throw_out_good_pairs_all_round():
     assert len(pairs) >= 3 * n - 2
     kept = s._loop_check(pairs, cams, views)
     assert len(kept) == len(pairs)
+
+
+def _deg(R):
+    return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))))
+
+
+def test_once_the_lens_is_found_every_pair_is_read_again_with_it():
+    """Phone photos (and screenshots of them) carry no lens data and are far wider than the
+    first guess of 1.2x the long side. Read with that guess, every turn between photos
+    comes out bent, so true pairs between far-apart photos were thrown out and the left side
+    of a car could be stacked on the rear. After the focal search finds the lens, each pair's
+    turn is read again with it and the way-round check is redone."""
+    rng = np.random.default_rng(8)
+    n, f_true = 12, 0.7 * W
+    X = rng.uniform([-1.5, -1, -1.5], [1.5, 1, 1.5], (400, 3))
+    world, pts = [], []
+    for k in range(n):
+        R = _rot_y(-2 * np.pi * k / n)
+        x = (R @ X.T).T + np.array([0, 0, 6.0])
+        world.append(R)
+        pts.append(np.c_[f_true * x[:, 0] / x[:, 2] + W / 2, f_true * x[:, 1] / x[:, 2] + H / 2])
+    cams = {0: Camera(0, W, H, 1.2 * W, W / 2, H / 2)}           # the first guess: 1.7x too long
+    z = np.zeros((len(X), 128), np.float32)
+    c = np.zeros((len(X), 3), np.uint8)
+    views = [View(k, f"{k}.jpg", 0, pts[k], z.copy(), c.copy()) for k in range(n)]
+    s = IncrementalSfM()
+    s.log = []
+    m = np.c_[np.arange(len(X)), np.arange(len(X))]
+    pairs = [g for k in range(n) for step in (1, 2, 3)
+             if (g := s._verify_pair(cams, views, k, (k + step) % n, m)) is not None]
+    s._verified = list(pairs)
+
+    def worst():
+        return max(_deg(g.R @ (world[g.j] @ world[g.i].T).T) for g in pairs)
+
+    assert worst() > 8                                         # bent by the wrong lens
+    assert not IncrementalSfM._lens_moved({0: 1.2 * W}, {0: Camera(0, W, H, 1.1 * W, W / 2, H / 2)})
+    cams[0].f = f_true                                          # what the focal search finds
+    assert IncrementalSfM._lens_moved({0: 1.2 * W}, cams)
+    kept = s._recheck_pairs(cams, views)
+    assert worst() < 2                                          # read again: true turns
+    assert len(kept) == len(pairs)
+    assert any("lens guess was off" in line for line in s.log)
