@@ -422,6 +422,8 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
         # photo should win each point (blending them smears), and there's no room around the object
         sharpness, surroundings = max(sharpness, 10.0), False
         info["shot_angles"] = True
+        # every photo is a whole side here: holding one out for scoring would leave that side unpainted
+        hold_out = False
     train, test = split_views(len(scene.names), 8 if hold_out else 0)
     info["train"], info["test"] = len(train), len(test)
     sp = make_splats(scene, train, sharpness=sharpness, view_colour=bool(info.get("shot_angles")),

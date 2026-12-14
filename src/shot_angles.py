@@ -403,9 +403,13 @@ def refine_depth(V, N, cams, imgs, masks, *, depth=0.2, steps=17, lam=0.3, margi
 
 def build_from_angles(cutouts: Sequence[str], angles: Sequence[float], out_dir: str, *,
                       symmetric: bool = True, detail: int = 320, refine: bool = True,
-                      fixed_camera: bool = False,
+                      fixed_camera: bool = False, leave_out: Optional[Sequence[Optional[np.ndarray]]] = None,
                       progress: Optional[Callable[[float, str], None]] = None) -> AngleBuild:
     """Cut-out photos (PNG with transparency, object kept) + their shot angles → COLMAP folder.
+
+    leave_out: per photo, None or a mask (True = leave out) of something in front of the object,
+    such as a reviewer. It still counts as the object's outline, but its colour is never used:
+    the export gets masks/ (white = use) for it and for its mirrored copy.
 
     Raises ValueError when there are too few photos or a cut-out is empty."""
     from .complete import View, write_model, fill_hidden_side
@@ -450,7 +454,11 @@ def build_from_angles(cutouts: Sequence[str], angles: Sequence[float], out_dir: 
         V, _ = refine_depth(V, N, cams + mc, imgs + [imgs[i][:, ::-1] for i in mi], masks + mm,
                             progress=lambda m: pr(0.65, m))
     score = outline_match(cams, masks, V, st)
-    col, best = colour(V, N, cams, imgs, masks)
+    lo_ = [None] * len(imgs) if leave_out is None else list(leave_out) + [None] * (len(imgs) - len(leave_out))
+    lo_ = [None if L is None or not np.any(L) else
+           cv2.resize(np.asarray(L).astype(np.uint8), (im.shape[1], im.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+           for L, im in zip(lo_, imgs)]
+    col, best = colour(V, N, cams, imgs, [m & ~L if L is not None else m for m, L in zip(masks, lo_)])
     out = Path(out_dir)
     raw = out.parent / (out.name + "_angles")
     shutil.rmtree(raw, ignore_errors=True); (raw / "images").mkdir(parents=True)
@@ -470,11 +478,22 @@ def build_from_angles(cutouts: Sequence[str], angles: Sequence[float], out_dir: 
     else:
         shutil.copytree(raw, out); n_m = 0
     shutil.rmtree(raw, ignore_errors=True)
+    n_left = 0
+    for i, (p, L) in enumerate(zip(cutouts, lo_)):
+        if L is None:
+            continue
+        name = f"{i:02d}_{Path(p).stem}.png"
+        keep = np.where(L, 0, 255).astype(np.uint8)
+        (out / "masks").mkdir(exist_ok=True)
+        cv2.imwrite(str(out / "masks" / name), keep)
+        if (out / "images" / ("mirror_" + name)).exists():
+            cv2.imwrite(str(out / "masks" / ("mirror_" + name)), keep[:, ::-1])
+        n_left += 1
     (out / "shot_angles.json").write_text(json.dumps({
         "photos": [Path(p).name for p in cutouts], "angles_given": [float(a) for a in angles],
         "angles": [round(c.th, 1) for c in cams], "heights": [round(c.el, 1) for c in cams],
         "outline_match": [round(s, 3) for s in score], "points": int(len(V)), "mirrored": n_m,
-        "turned_the_other_way": bool(flipped)}, indent=2))
+        "turned_the_other_way": bool(flipped), "photos_with_parts_left_out": n_left}, indent=2))
     pr(1.0, "Done")
     return AngleBuild(str(out), [c.th for c in cams], [c.el for c in cams], score, int(len(V)), n_m)
 

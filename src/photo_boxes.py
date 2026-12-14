@@ -71,6 +71,21 @@ def bbox_of(shape: Shape) -> Box:
     return tuple(float(v) for v in shape)
 
 
+def shapes_mask(shapes: Sequence[Shape], size: Tuple[int, int]) -> Optional[np.ndarray]:
+    """What you drew to leave out (boxes and lassos in the photo's own pixels) as one mask,
+    True inside; None when nothing was drawn. size = (width, height)."""
+    from .masking import is_lasso
+    w, h = size
+    m = np.zeros((h, w), np.uint8)
+    for sh in shapes or []:
+        if is_lasso(sh):
+            cv2.fillPoly(m, [np.round(np.asarray(sh, float)).astype(np.int32)], 1)
+        else:
+            x0, y0, x1, y1 = (int(round(v)) for v in sh)
+            m[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = 1
+    return m.astype(bool) if m.any() else None
+
+
 def cutout(path: str, shape: Shape, side: int = 900) -> Optional[np.ndarray]:
     """The object cut out of the photo from your box or lasso, as it will be used for lining
     up: RGBA at shown size (transparent where it is left out). None if nothing could be cut."""

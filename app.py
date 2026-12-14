@@ -629,6 +629,51 @@ def shot_angle_panel(paths) -> None:
                 st.rerun()
         if cboxes:
             st.caption("Placed: " + ", ".join(f"{Path(k_).name} → {Path(v_[0]).name}" for k_, v_ in cboxes.items()))
+    leave = ss.setdefault("angle_leave", {})
+    from src.masking import is_lasso
+    if full:
+        st.markdown("**Leave someone out of a full shot** (optional)")
+        st.caption("A reviewer or a passer-by standing in front of the object: draw round them on that photo "
+                   "(box or lasso) and press *Leave this out*. Their outline still counts as the object's shape, "
+                   "but their colour is never used: that part is painted from the other photos and the mirror.")
+        lp = st.selectbox("Full shot", full, format_func=lambda x: ("✓ " if leave.get(x) else "") + Path(x).name,
+                          key="lo_pick")
+        img, s = pb.shown(lp)
+        if img is not None:
+            h_, w_ = img.shape[:2]
+            fw, fh = round(w_ / s), round(h_ / s)
+            lo_lasso = st.radio("Draw with", ["Box", "Lasso"], horizontal=True, key="lo_draw") == "Lasso"
+            fig = go.Figure(go.Image(z=img))
+            for sh_ in leave.get(lp, []):
+                if is_lasso(sh_):
+                    fig.add_shape(type="path", path="M " + " L ".join(f"{x * s:.1f} {y * s:.1f}" for x, y in sh_) + " Z",
+                                  line=dict(color="#ff4b4b", width=3), fillcolor="rgba(255,75,75,0.35)")
+                else:
+                    x0, y0, x1, y1 = (v * s for v in sh_)
+                    fig.add_shape(type="rect", x0=x0, y0=y0, x1=x1, y1=y1, line=dict(color="#ff4b4b", width=3),
+                                  fillcolor="rgba(255,75,75,0.35)")
+            fig.update_layout(dragmode="lasso" if lo_lasso else "select", margin=dict(l=0, r=0, t=0, b=0),
+                              height=int(min(520, h_ * 0.9)), xaxis=dict(visible=False), yaxis=dict(visible=False))
+            ev = st.plotly_chart(fig, key=f"lo_box_{zlib.crc32(lp.encode())}_{int(lo_lasso)}_{len(leave.get(lp, []))}",
+                                 on_select="rerun", selection_mode=("box", "lasso"), **FULL)
+            shp = None
+            try:
+                sel_ = ev.selection if ev else None
+                la = sel_.lasso[-1] if sel_ and sel_.lasso else None
+                bx = sel_.box[-1] if sel_ and sel_.box else None
+                if la:
+                    shp = pb.lasso_from_selection(la.get("x", []), la.get("y", []), s, (fw, fh))
+                elif bx:
+                    shp = pb.from_selection(bx["x"], bx["y"], s, (fw, fh), min_side=0.01)
+            except (AttributeError, KeyError, IndexError, TypeError):
+                shp = None
+            e1_, e2_ = st.columns(2)
+            if e1_.button("🚫 Leave this out", type="primary", disabled=shp is None, key="lo_add"):
+                leave.setdefault(lp, []).append(shp)
+                st.rerun()
+            if e2_.button("Use all of this photo again", disabled=not leave.get(lp), key="lo_clear"):
+                leave.pop(lp, None)
+                st.rerun()
     missing_cut = [Path(x).name for x in full if x not in drawn]
     missing_ang = [Path(x).name for x in full if x not in angs]
     if missing_cut:
@@ -655,8 +700,10 @@ def shot_angle_panel(paths) -> None:
                 cv2.imwrite(str(cp_), np.dstack([rgba[..., :3][..., ::-1], rgba[..., 3]]))
                 cut_paths.append(str(cp_))
             out = work / "colmap"
+            sizes = [cv2.imread(c_, cv2.IMREAD_UNCHANGED).shape[:2] for c_ in cut_paths]
+            left = [pb.shapes_mask(leave.get(x, []), (hw[1], hw[0])) for x, hw in zip(full, sizes)]
             b = build_from_angles(cut_paths, [angs[x] for x in full], str(out), symmetric=mirror,
-                                  progress=lambda f, m: bar.progress(min(1.0, f), m))
+                                  leave_out=left, progress=lambda f, m: bar.progress(min(1.0, f), m))
             spec = []
             if cboxes:
                 (out / "closeups").mkdir(exist_ok=True)
@@ -1559,9 +1606,10 @@ with t_splat:
             max_growth = st.select_slider("Maximum splat growth", [1.0, 1.2, 1.4, 1.6, 1.8],
                                           value=max_growth,
                                           help="Caps CPU densification relative to the initial splat count. Higher values use more RAM.")
-        hold = c2.toggle("Score on unseen photos", True,
+        by_angle_exp = (exp_dir / "shot_angles.json").exists()
+        hold = c2.toggle("Score on unseen photos", not by_angle_exp, disabled=by_angle_exp,
                          help="Every 8th photo is kept out of splat making and used to score the result "
-                              "(the standard test for splat trainers). Turn off to use every photo.")
+                              "(the standard test for splat trainers). Turn off to use every photo. Off for shot-angle builds, where every photo is a whole side.")
         surround = c2.toggle("Whole scene (floor and room)", True,
                              help="Also makes splats for what's around the object: the floor is continued as a "
                                   "plane and the room as a distant backdrop, coloured from the photos. Without it "

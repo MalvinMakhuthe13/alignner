@@ -81,3 +81,29 @@ def test_build_needs_cutouts(tmp_path):
         assert "cut" in str(e)
     else:
         raise AssertionError("expected a ValueError")
+
+
+def test_leave_out_writes_masks_for_photo_and_its_mirror(tmp_path):
+    angles = [0, 45, 90, 135, 180]
+    paths = _write(tmp_path, angles)
+    m = _silhouette(90) > 0
+    ys, xs = np.nonzero(m)
+    person = np.zeros_like(m)
+    person[ys.min():ys.max(), xs.min():xs.min() + (xs.max() - xs.min()) // 4] = True   # left quarter of the side
+    b = build_from_angles(paths, angles, str(tmp_path / "out"), detail=100, refine=False,
+                          leave_out=[None, None, person, None, None])
+    out = Path(b.out)
+    keep = cv2.imread(str(out / "masks" / "02_shot_2.png"), cv2.IMREAD_GRAYSCALE)
+    assert keep is not None and keep.shape == m.shape
+    assert (keep[person] == 0).all() and (keep[~person] == 255).all()
+    mir = cv2.imread(str(out / "masks" / "mirror_02_shot_2.png"), cv2.IMREAD_GRAYSCALE)
+    assert mir is not None and (mir == keep[:, ::-1]).all()            # the mirrored photo is flipped
+    assert not (out / "masks" / "00_shot_0.png").exists()
+    assert json.loads((out / "shot_angles.json").read_text())["photos_with_parts_left_out"] == 1
+
+
+def test_shapes_mask_box_and_lasso():
+    from src.photo_boxes import shapes_mask
+    assert shapes_mask([], (50, 40)) is None
+    m = shapes_mask([(5, 5, 15, 25), [(30, 5), (45, 5), (45, 30)]], (50, 40))
+    assert m.shape == (40, 50) and m[10, 10] and m[8, 42] and not m[35, 2]
