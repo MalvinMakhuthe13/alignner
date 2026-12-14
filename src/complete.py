@@ -247,6 +247,13 @@ def find_mirror_plane(P: np.ndarray, up: np.ndarray, *, progress=None) -> Option
     xy = np.c_[Q @ a, Q @ b].astype(np.float32)
     (_, _), (rw, rh), ang = cv2.minAreaRect(xy)
     th = np.radians(ang) + (0.0 if rw >= rh else np.pi / 2)        # along the long side
+    if max(rw, rh) < 1.25 * max(min(rw, rh), 1e-9):
+        # the tightest rectangle came out square: a few stray points (ground round the
+        # wheels, a corner of the background in a cut-out) set its corners. The spread of
+        # the points themselves still runs along the object's length.
+        c_ = xy - xy.mean(0)
+        _, V_ = np.linalg.eigh(c_.T @ c_)
+        th = float(np.arctan2(V_[1, 1], V_[0, 1]))
     major = a * np.cos(th) + b * np.sin(th)
     n0 = np.cross(up, major); n0 /= np.linalg.norm(n0)
     wall = _wall_points(Q, up)
@@ -323,6 +330,10 @@ def _alpha_masks(root: Path, views: List[View]) -> Optional[Dict[str, np.ndarray
         if img is None or img.ndim < 3 or img.shape[2] != 4:
             return None
         out[v.name] = (img[:, :, 3] > 127).astype(np.uint8)
+    # PNG screenshots often carry an alpha channel that is solid everywhere: that is a
+    # photo, not a cut-out, and taking it as one makes the whole scene "the object"
+    if not any(m.mean() < 0.99 for m in out.values()):
+        return None
     return out
 
 
@@ -421,6 +432,17 @@ class FillResult:
     info: dict = field(default_factory=dict)
 
 
+def _clear(mir: Mirror, min_score: float, min_contrast: float) -> bool:
+    """Is this a real mirror line? Filmed all round, most points land on their mirror image
+    (score). Filmed from one side (the usual case for filling), the side's points mirror into
+    the unseen half and find nothing, so the share stays small even on the right line; there
+    the line must instead stand far above every other one tried (contrast), on enough points
+    from the front and back, which are seen on both halves."""
+    if mir.contrast < min_contrast:
+        return False
+    return mir.score >= min_score or (mir.matched >= 15 and mir.contrast >= 8.0)
+
+
 def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0, min_score: float = 0.12,
                      min_contrast: float = 1.6, max_coverage: float = 0.85,
                      progress: Optional[Callable[[float, str], None]] = None) -> FillResult:
@@ -461,7 +483,7 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
     if cov0 >= max_coverage:
         skipped = (f"Every side was already filmed ({cov0 * 100:.0f}% of the way round) — nothing to fill, "
                    "and mirroring would only blur real detail.")
-    elif mir is None or mir.score < min_score or mir.contrast < min_contrast:
+    elif mir is None or not _clear(mir, min_score, min_contrast):
         skipped = ("No clear mirror line on this object (it may not be symmetric) — left as it was."
                    if mir is not None else "Too few object points to look for a mirror line.")
     else:

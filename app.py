@@ -471,10 +471,11 @@ def photo_box_picker(paths) -> None:
     names = [Path(x).name for x in paths]
     if not names:
         return
-    st.markdown("**Box round the object** on your photos")
-    st.caption("Drag a box (or draw a lasso) round the object, then press *Use this box*. One photo per "
-               "setup is often enough. If a photo comes back *not found*, box that one too; when the photos "
-               "are far apart (a turntable, a few angles), box every one.")
+    st.markdown("**Cut out the object** on your photos")
+    st.caption("Drag a box or draw a lasso round the object, or round the part on a close-up (a headlight, "
+               "a wheel), then press *Cut it out* to see what will be lined up. One photo per setup is often "
+               "enough. If a photo comes back *not found*, cut that one out too; when the photos are far "
+               "apart (a turntable, a few angles, close-ups), cut out every one.")
     pick = st.selectbox("Photo", names, key="pbox_pick",
                         format_func=lambda n: ("✓ " if paths[names.index(n)] in drawn else "") + n)
     path = paths[names.index(pick)]
@@ -486,36 +487,58 @@ def photo_box_picker(paths) -> None:
     full_w, full_h = round(w_ / s), round(h_ / s)
     fig = go.Figure(go.Image(z=img))
     if path in drawn:
-        x0, y0, x1, y1 = (v * s for v in drawn[path])
-        fig.add_shape(type="rect", x0=x0, y0=y0, x1=x1, y1=y1, line=dict(color="#ffa500", width=3))
-    lasso_on = st.radio("Draw with", ["Box", "Lasso"], horizontal=True, key="pbox_draw") == "Lasso"
+        from src.masking import is_lasso
+        sh_ = drawn[path]
+        if is_lasso(sh_):
+            fig.add_shape(type="path", line=dict(color="#ffa500", width=3),
+                          path="M " + " L ".join(f"{x * s:.1f},{y * s:.1f}" for x, y in sh_) + " Z")
+        else:
+            x0, y0, x1, y1 = (v * s for v in sh_)
+            fig.add_shape(type="rect", x0=x0, y0=y0, x1=x1, y1=y1, line=dict(color="#ffa500", width=3))
+    lasso_on = st.radio("Draw with", ["Box", "Lasso"], horizontal=True, key="pbox_draw",
+                        help="Lasso: draw freehand close round the object or the part (a headlight, a "
+                             "wheel); only what is inside your line is kept.") == "Lasso"
     fig.update_layout(dragmode="lasso" if lasso_on else "select", margin=dict(l=0, r=0, t=0, b=0),
                       height=int(min(620, h_ * 0.9)), xaxis=dict(visible=False), yaxis=dict(visible=False))
     ev = st.plotly_chart(fig, key=f"pbox_{zlib.crc32(path.encode())}_{int(lasso_on)}", on_select="rerun",
                          selection_mode=("box", "lasso"), **FULL)
-    box = None
+    shape = None
     try:
         sel_ = ev.selection if ev else None
         la = sel_.lasso[-1] if sel_ and sel_.lasso else None
         bx = sel_.box[-1] if sel_ and sel_.box else None
         if la:
-            box = pb.from_selection(la.get("x", []), la.get("y", []), s, (full_w, full_h))
+            shape = pb.lasso_from_selection(la.get("x", []), la.get("y", []), s, (full_w, full_h))
         elif bx:
-            box = pb.from_selection(bx["x"], bx["y"], s, (full_w, full_h))
+            shape = pb.from_selection(bx["x"], bx["y"], s, (full_w, full_h))
     except (AttributeError, KeyError, IndexError, TypeError):
-        box = None
+        shape = None
     b1_, b2_, b3_ = st.columns(3)
-    if b1_.button("✅ Use this box", type="primary", disabled=box is None, key="pbox_use"):
-        drawn[path] = box
+    if b1_.button("✂️ Cut it out", type="primary", disabled=shape is None, key="pbox_use",
+                  help="Keeps what you drew for this photo and shows the cut-out below"):
+        drawn[path] = shape
         st.rerun()
-    if b2_.button("Remove the box", disabled=path not in drawn, key="pbox_del"):
+    if b2_.button("Remove", disabled=path not in drawn, key="pbox_del"):
         drawn.pop(path, None)
         st.rerun()
-    if b3_.button("Clear all boxes", disabled=not drawn, key="pbox_clear"):
+    if b3_.button("Clear all", disabled=not drawn, key="pbox_clear"):
         drawn.clear()
         st.rerun()
+    if path in drawn:
+        cache = ss.setdefault("pbox_cuts", {})
+        ck = (path, repr(drawn[path]))
+        if ck not in cache:
+            with st.spinner("Cutting it out…"):
+                cache[ck] = pb.cutout(path, drawn[path])
+        rgba = cache[ck]
+        if rgba is None:
+            st.warning("Nothing could be cut out from that. Draw a little wider round it and try again.")
+        else:
+            st.image(pb.on_checks(rgba), caption="The cut-out that will be lined up (checks = left out)", **FULL)
+            st.download_button("⬇️ Download this cut-out (.png)", pb.png_bytes(rgba),
+                               f"{Path(path).stem}_cutout.png", "image/png", key=f"pbox_dl_{zlib.crc32(path.encode())}")
     if drawn:
-        st.caption(f"Boxes on {len(drawn)} photo{'s' if len(drawn) != 1 else ''}: "
+        st.caption(f"Cut out on {len(drawn)} photo{'s' if len(drawn) != 1 else ''}: "
                    + ", ".join(Path(k_).name for k_ in drawn))
 
 
@@ -852,7 +875,7 @@ with t_in:
             ss["section_boxes"] = {p_: b_ for p_, b_ in section_boxes.items() if p_ in set(paths)}
             ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
             ss["workdir"] = str(tmp)
-            ss.pop("photo_boxes", None)
+            ss.pop("photo_boxes", None); ss.pop("pbox_cuts", None)
             for k in ("rec", "rec_aligned", "out_dir"):
                 ss.pop(k, None)
         st.success(f"{len(paths)} images ready — go to ② Align.")
