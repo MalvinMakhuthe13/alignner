@@ -41,8 +41,15 @@ class Splats:
         self.pos_u = np.zeros((len(self.xyz), 3))                          # offset in units of the splat's own size
         self.unit = np.exp(np.sort(self.log_scale, axis=1)[:, 1:].mean(1))  # its disc radius
         self._R = _rotmats(self.rot / np.linalg.norm(self.rot, axis=1, keepdims=True))
-        # view-dependent colour, degree 1: colour += Σ_k B_k(view dir) · sh1[k]
-        self.sh1 = np.zeros((len(self.xyz), 3, 3))
+        # view-dependent colour: colour += Σ_k B_k(view dir) · sh1[k]. Degree 1 (3 terms), or degree 2
+        # (8 terms) when the splats come with one (shot angles: how each photo sees the point is kept)
+        rest = sp.get("f_rest")
+        nr = 0 if rest is None else rest.shape[1] // 3
+        self.nsh = 8 if nr >= 8 else 3
+        self.sh1 = np.zeros((len(self.xyz), self.nsh, 3))
+        if nr:
+            k = min(nr, self.nsh)
+            self.sh1[:, :k] = np.transpose(rest.reshape(len(self.xyz), 3, nr), (0, 2, 1))[:, :k]
         # shape: stretch each surface axis (log) and turn the disc about its normal,
         # so splats can line up with edges instead of staying round
         self.stretch = np.zeros((len(self.xyz), 2))
@@ -91,7 +98,7 @@ class Splats:
                 "opacity": self.opa_logit.astype(np.float32), "scale": sc.astype(np.float32),
                 "rot": _quat(self._R).astype(np.float32),
                 # INRIA layout: channel-major, coefficients 1..3 per channel
-                "f_rest": np.transpose(self.sh1, (0, 2, 1)).reshape(len(self.xyz), 9).astype(np.float32)}
+                "f_rest": np.transpose(self.sh1, (0, 2, 1)).reshape(len(self.xyz), 3 * self.nsh).astype(np.float32)}
 
 
 def _quat(M: np.ndarray) -> np.ndarray:
@@ -133,8 +140,11 @@ def shape_grads(s, sid, qx, qy, Jw):
     return S2[:, 0] * a0 * a0, S2[:, 1] * a1 * a1, (S2[:, 0] - S2[:, 1]) * a0 * a1
 
 
-def _sh1_basis(d: np.ndarray) -> np.ndarray:
-    """Degree-1 real SH basis (same sign convention as splat_eval / 3DGS)."""
+def _sh1_basis(d: np.ndarray, n: int = 3) -> np.ndarray:
+    """Real SH basis without the constant: degree 1 (n=3) or degree 2 (n=8), 3DGS sign convention."""
+    if n == 8:
+        from .splat_make import _sh2_basis
+        return _sh2_basis(d)
     from .splat_eval import _SH1
     return np.stack([-_SH1 * d[:, 1], _SH1 * d[:, 2], -_SH1 * d[:, 0]], 1)
 
@@ -289,7 +299,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
     n = len(s.xyz)
     opt_c, opt_o, opt_s = _Adam((n, 3), lr_colour), _Adam((n,), lr_opacity), _Adam((n,), lr_size)
     opt_p = _Adam((n, 3), lr_position)
-    opt_h = _Adam((n, 3, 3), lr_sh)
+    opt_h = _Adam((n, s.nsh, 3), lr_sh)
     opt_st, opt_sp = _Adam((n, 2), lr_size), _Adam((n,), lr_spin)
     opts = (opt_c, opt_o, opt_s, opt_p, opt_h, opt_st, opt_sp)
     base_lr = [o.lr for o in opts]
@@ -302,7 +312,12 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
     for i in train:
         w0, h0 = scene.size[i]
         sc = width / w0
-        img = cv2.imread(scene.paths[i], cv2.IMREAD_COLOR)
+        img = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        if img.shape[2] == 4:            # a cut-out: off the subject is empty, like the black background we render on
+            a = img[:, :, 3:].astype(np.float32) / 255.0
+            img = (img[:, :, :3].astype(np.float32) * a).astype(np.uint8)
         photos[i] = (cv2.resize(img, (width, round(h0 * sc)), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0, sc,
                      export_keep(scene.paths[i], (width, round(h0 * sc))))
     order = []
@@ -333,7 +348,7 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         centre = -scene.R[i].T @ scene.t[i]
         dirs = s.xyz[sid] - centre
         dirs /= np.linalg.norm(dirs, axis=1, keepdims=True) + 1e-12
-        B = _sh1_basis(dirs)                                          # (F,3)
+        B = _sh1_basis(dirs, s.nsh)                                   # (F,nsh)
         col = np.clip(s.colour[sid] + np.einsum("fk,fkc->fc", B, s.sh1[sid]), 0, 1)
         img, T, wgt, after = _composite(pix, al, col, h * w, 0.0)
         res = img - gt.reshape(-1, 3)
@@ -361,8 +376,8 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
         Gc = np.stack([np.bincount(inv, weights=gc[:, ch]) for ch in range(3)], 1)
         Go = np.bincount(inv, weights=g_logit); Gm = np.bincount(inv, weights=g_m)
         Gp = np.stack([np.bincount(inv, weights=gX[:, ch]) for ch in range(3)], 1) * s.unit[rows][:, None]
-        Gh = np.zeros((len(rows), 3, 3))
-        for kk in range(3):
+        Gh = np.zeros((len(rows), s.nsh, 3))
+        for kk in range(s.nsh):
             for ch in range(3):
                 Gh[:, kk, ch] = np.bincount(inv, weights=gc[:, ch] * B[:, kk])
         opt_h.step(s.sh1, Gh, rows)

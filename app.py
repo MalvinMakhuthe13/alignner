@@ -542,6 +542,218 @@ def photo_box_picker(paths) -> None:
                    + ", ".join(Path(k_).name for k_ in drawn))
 
 
+ANGLE_HELP = ("0 = front, 90 = side, 180 = rear, 270 = the other side, in between as shot (45 = front "
+              "three-quarter). Only one side is needed: the mirror makes the other. For a turntable or a car "
+              "that turns in front of a fixed camera, give the angle the car had turned to.")
+
+
+def shot_angle_panel(paths) -> None:
+    """Place photos by their shot angle: for turntable / studio sets that features can't line up.
+    The person cuts the object out of each photo, gives each full shot its angle, and may put
+    close-ups on a full shot with a box. Builds an export folder straight away (for ⑥ / Brush)."""
+    from src import photo_boxes as pb
+    st.caption("For a few photos far apart (a turntable, a car turning in front of a fixed camera, studio "
+               "shots): cut the object out of each photo below, then say where each one was shot from. "
+               "Alignner fits each camera to the object's outline, builds the shape from the outlines and "
+               "fills the side nobody shot with the mirror.")
+    photo_box_picker(paths)
+    drawn = ss.get("photo_boxes") or {}
+    names = [Path(x).name for x in paths]
+    kinds = ss.setdefault("angle_kind", {})
+    angs = ss.setdefault("angle_deg", {})
+    st.markdown("**Where was each photo shot from?**")
+    st.caption(ANGLE_HELP)
+    rows = []
+    for x, n in zip(paths, names):
+        rows.append({"Photo": n, "Cut out": "✓" if x in drawn else "—",
+                     "Kind": kinds.get(x, "Full shot"), "Angle (°)": angs.get(x)})
+    ed = st.data_editor(
+        rows, key="angle_table", hide_index=True, **FULL,
+        disabled=["Photo", "Cut out"],
+        column_config={
+            "Kind": st.column_config.SelectboxColumn(options=["Full shot", "Close-up", "Leave out"], required=True,
+                                                     help="Full shot: the whole object. Close-up: a part (a "
+                                                          "badge, a wheel), put on a full shot below."),
+            "Angle (°)": st.column_config.NumberColumn(min_value=-360, max_value=360, step=5, help=ANGLE_HELP)})
+    for x, r in zip(paths, ed):
+        kinds[x] = r["Kind"]
+        if r["Angle (°)"] is not None and r["Angle (°)"] == r["Angle (°)"]:
+            angs[x] = float(r["Angle (°)"])
+        else:
+            angs.pop(x, None)
+    full = [x for x in paths if kinds.get(x) == "Full shot"]
+    close = [x for x in paths if kinds.get(x) == "Close-up"]
+    cboxes = ss.setdefault("closeup_boxes", {})
+    for k_ in [k_ for k_ in cboxes if k_ not in close or cboxes[k_][0] not in full]:
+        cboxes.pop(k_)
+    if close and full:
+        st.markdown("**Put each close-up on a full shot**")
+        st.caption("Pick the full shot that shows the same part, then drag a box round that part on it. Alignner "
+                   "matches the close-up into the box and adds its detail to the splat, for when you zoom in. A "
+                   "close-up shot from a very different angle or light may not match; it is then left out rather "
+                   "than smeared on.")
+        c1_, c2_ = st.columns(2)
+        cp = c1_.selectbox("Close-up", close, format_func=lambda x: ("✓ " if x in cboxes else "") + Path(x).name,
+                           key="cu_pick")
+        prev = cboxes.get(cp, (full[0], None))[0]
+        on = c2_.selectbox("Shows the same part as", full, index=full.index(prev) if prev in full else 0,
+                           format_func=lambda x: Path(x).name, key=f"cu_on_{zlib.crc32(cp.encode())}")
+        ci, _ = pb.shown(cp, 420)
+        if ci is not None:
+            c1_.image(ci, caption="Close-up", **FULL)
+        img, s = pb.shown(on)
+        if img is not None:
+            h_, w_ = img.shape[:2]
+            fig = go.Figure(go.Image(z=img))
+            if cp in cboxes and cboxes[cp][0] == on and cboxes[cp][1]:
+                x0, y0, x1, y1 = (v * s for v in cboxes[cp][1])
+                fig.add_shape(type="rect", x0=x0, y0=y0, x1=x1, y1=y1, line=dict(color="#00d0ff", width=3))
+            fig.update_layout(dragmode="select", margin=dict(l=0, r=0, t=0, b=0), height=int(min(520, h_ * 0.9)),
+                              xaxis=dict(visible=False), yaxis=dict(visible=False))
+            ev = st.plotly_chart(fig, key=f"cu_box_{zlib.crc32((cp + on).encode())}", on_select="rerun",
+                                 selection_mode=("box",), **FULL)
+            bx = None
+            try:
+                sel_ = ev.selection if ev else None
+                b_ = sel_.box[-1] if sel_ and sel_.box else None
+                if b_:
+                    bx = pb.from_selection(b_["x"], b_["y"], s, (round(w_ / s), round(h_ / s)), min_side=0.01)
+            except (AttributeError, KeyError, IndexError, TypeError):
+                bx = None
+            d1_, d2_ = st.columns(2)
+            if d1_.button("📌 Put it here", type="primary", disabled=bx is None, key="cu_set"):
+                cboxes[cp] = (on, bx)
+                st.rerun()
+            if d2_.button("Take it off", disabled=cp not in cboxes, key="cu_del"):
+                cboxes.pop(cp, None)
+                st.rerun()
+        if cboxes:
+            st.caption("Placed: " + ", ".join(f"{Path(k_).name} → {Path(v_[0]).name}" for k_, v_ in cboxes.items()))
+    leave = ss.setdefault("angle_leave", {})
+    from src.masking import is_lasso
+    if full:
+        st.markdown("**Leave someone out of a full shot** (optional)")
+        st.caption("A reviewer or a passer-by standing in front of the object: draw round them on that photo "
+                   "(box or lasso) and press *Leave this out*. Their outline still counts as the object's shape, "
+                   "but their colour is never used: that part is painted from the other photos and the mirror.")
+        lp = st.selectbox("Full shot", full, format_func=lambda x: ("✓ " if leave.get(x) else "") + Path(x).name,
+                          key="lo_pick")
+        img, s = pb.shown(lp)
+        if img is not None:
+            h_, w_ = img.shape[:2]
+            fw, fh = round(w_ / s), round(h_ / s)
+            lo_lasso = st.radio("Draw with", ["Box", "Lasso"], horizontal=True, key="lo_draw") == "Lasso"
+            fig = go.Figure(go.Image(z=img))
+            for sh_ in leave.get(lp, []):
+                if is_lasso(sh_):
+                    fig.add_shape(type="path", path="M " + " L ".join(f"{x * s:.1f} {y * s:.1f}" for x, y in sh_) + " Z",
+                                  line=dict(color="#ff4b4b", width=3), fillcolor="rgba(255,75,75,0.35)")
+                else:
+                    x0, y0, x1, y1 = (v * s for v in sh_)
+                    fig.add_shape(type="rect", x0=x0, y0=y0, x1=x1, y1=y1, line=dict(color="#ff4b4b", width=3),
+                                  fillcolor="rgba(255,75,75,0.35)")
+            fig.update_layout(dragmode="lasso" if lo_lasso else "select", margin=dict(l=0, r=0, t=0, b=0),
+                              height=int(min(520, h_ * 0.9)), xaxis=dict(visible=False), yaxis=dict(visible=False))
+            ev = st.plotly_chart(fig, key=f"lo_box_{zlib.crc32(lp.encode())}_{int(lo_lasso)}_{len(leave.get(lp, []))}",
+                                 on_select="rerun", selection_mode=("box", "lasso"), **FULL)
+            shp = None
+            try:
+                sel_ = ev.selection if ev else None
+                la = sel_.lasso[-1] if sel_ and sel_.lasso else None
+                bx = sel_.box[-1] if sel_ and sel_.box else None
+                if la:
+                    shp = pb.lasso_from_selection(la.get("x", []), la.get("y", []), s, (fw, fh))
+                elif bx:
+                    shp = pb.from_selection(bx["x"], bx["y"], s, (fw, fh), min_side=0.01)
+            except (AttributeError, KeyError, IndexError, TypeError):
+                shp = None
+            e1_, e2_ = st.columns(2)
+            if e1_.button("🚫 Leave this out", type="primary", disabled=shp is None, key="lo_add"):
+                leave.setdefault(lp, []).append(shp)
+                st.rerun()
+            if e2_.button("Use all of this photo again", disabled=not leave.get(lp), key="lo_clear"):
+                leave.pop(lp, None)
+                st.rerun()
+    missing_cut = [Path(x).name for x in full if x not in drawn]
+    missing_ang = [Path(x).name for x in full if x not in angs]
+    if missing_cut:
+        st.caption("Cut out every full shot first: " + ", ".join(missing_cut))
+    if missing_ang:
+        st.caption("Give every full shot its angle: " + ", ".join(missing_ang))
+    mirror = st.toggle("Fill the side nobody shot (mirror)", True, key="angle_mirror",
+                       help="For symmetric things (cars, bottles, most products).")
+    ready = len(full) >= 2 and not missing_cut and not missing_ang
+    if st.button(f"🧭 Build from {len(full)} shot angle{'s' if len(full) != 1 else ''}", type="primary",
+                 disabled=not ready, key="angle_go"):
+        from src.shot_angles import build_from_angles, preview as angle_preview
+        work = Path(ss["workdir"]) / "shot_angles"
+        shutil.rmtree(work, ignore_errors=True); (work / "cuts").mkdir(parents=True)
+        bar = st.progress(0.0)
+        try:
+            cut_paths = []
+            for x in full:
+                im = cv2.imread(x)
+                rgba = pb.cutout(x, drawn[x], side=max(im.shape[:2]) if im is not None else 900)
+                if rgba is None:
+                    raise ValueError(f"Nothing could be cut out of {Path(x).name}. Draw round it again.")
+                cp_ = work / "cuts" / (Path(x).stem + ".png")
+                cv2.imwrite(str(cp_), np.dstack([rgba[..., :3][..., ::-1], rgba[..., 3]]))
+                cut_paths.append(str(cp_))
+            out = work / "colmap"
+            sizes = [cv2.imread(c_, cv2.IMREAD_UNCHANGED).shape[:2] for c_ in cut_paths]
+            left = [pb.shapes_mask(leave.get(x, []), (hw[1], hw[0])) for x, hw in zip(full, sizes)]
+            b = build_from_angles(cut_paths, [angs[x] for x in full], str(out), symmetric=mirror,
+                                  leave_out=left, progress=lambda f, m: bar.progress(min(1.0, f), m))
+            spec = []
+            if cboxes:
+                (out / "closeups").mkdir(exist_ok=True)
+                for k_, (on_, box_) in cboxes.items():
+                    shape_ = drawn.get(k_)
+                    im = cv2.imread(k_)
+                    if im is None:
+                        continue
+                    if shape_ is not None:                     # its own cut-out keeps only the part
+                        rgba = pb.cutout(k_, shape_, side=max(im.shape[:2]))
+                        if rgba is not None:
+                            im = np.dstack([rgba[..., :3][..., ::-1], rgba[..., 3]])
+                    f_ = f"closeups/{Path(k_).stem}.png"
+                    cv2.imwrite(str(out / f_), im)
+                    spec.append({"file": f_, "on": f"{full.index(on_):02d}_{Path(on_).stem}.png",
+                                 "box": [float(v) for v in box_]})
+                (out / "closeups.json").write_text(json.dumps(spec, indent=2))
+            report = {"images": len(full) + b.mirrored, "points": b.points, "undistorted": False,
+                      "shot_angles": json.loads((out / "shot_angles.json").read_text())}
+            (out / "alignner_report.json").write_text(json.dumps(report, indent=2))
+            ss["out_dir"] = str(out)
+            ss["export_zip"] = zip_folder(out)
+            ss["export_ply"] = (out / "sparse_points.ply").read_bytes()
+            ss["export_info"] = report
+            ss.pop("export_brush", None); ss.pop("export_dense", None)
+            ss["angle_result"] = {"angles": b.angles, "heights": b.heights, "match": b.match,
+                                  "names": [Path(x).name for x in full], "mirrored": b.mirrored,
+                                  "closeups": len(spec), "top": angle_preview(str(out), str(work / "top.jpg"))}
+        except ValueError as e:
+            st.error(str(e))
+    res = ss.get("angle_result")
+    if res:
+        st.success(f"Placed {len(res['names'])} photos"
+                   + (f" + {res['mirrored']} mirrored for the side nobody shot" if res["mirrored"] else "")
+                   + (f" · {res['closeups']} close-up{'s' if res['closeups'] != 1 else ''} to add" if res["closeups"] else "")
+                   + ". Make the splat in ⑥, or open the folder in Brush.")
+        if ss.get("export_zip"):
+            st.download_button("⬇️ COLMAP folder for Brush (.zip)", ss["export_zip"], "alignner_shot_angles.zip",
+                               "application/zip", key="angle_dl")
+        st.dataframe([{"Photo": n, "Your angle": angs.get(next((x for x in paths if Path(x).name == n), ""), None),
+                       "Fitted angle": round(a_ % 360), "Camera height (°)": round(e_),
+                       "Outline match": f"{m_ * 100:.0f}%"}
+                      for n, a_, e_, m_ in zip(res["names"], res["angles"], res["heights"], res["match"])],
+                     hide_index=True, **FULL)
+        if any(m_ < 0.7 for m_ in res["match"]):
+            st.warning("A photo's outline matches poorly: check its angle and its cut-out.")
+        if res.get("top") and Path(res["top"]).exists():
+            st.image(res["top"], caption="From above: the shape, your cameras (green), mirrored ones (magenta)", width=420)
+
+
 def thumb_b64(path, w=240):
     import base64
     img = cv2.imread(path)
@@ -934,7 +1146,14 @@ with t_align:
                        + ("" if len(counts) > 1 else ". Only one, so the object is found from what the cameras look at."))
         from src.photo_boxes import for_alignment
         use_paths = [x for x in inputs if Path(x).name not in set(exclude)]
-        if obj_first:
+        by_angle = st.toggle(
+            "Place photos by their shot angle (turntable, studio shots)", ss.get("by_angle", False), key="by_angle",
+            help="For a few photos far apart that don't line up from their features: a turntable, a car turning "
+                 "in front of a camera that stays put, glossy studio shots. You cut the object out and say where "
+                 "each photo was shot from; Alignner fits the cameras to the outlines and builds the shape.")
+        if by_angle:
+            shot_angle_panel(use_paths)
+        elif obj_first:
             photo_box_picker(use_paths)
         vid_boxes = {k_: v_ for k_, v_ in (ss.get("section_boxes") or {}).items() if k_ in set(use_paths)}
         sec_boxes = for_alignment(ss.get("photo_boxes") or {}, vid_boxes, use_paths)
@@ -942,7 +1161,7 @@ with t_align:
             st.caption(f"{len(vid_boxes)} box{'es' if len(vid_boxes) != 1 else ''} round the subject from your video "
                        "sections: " + ("the object is cut out starting from them." if obj_first else
                                        "turn on *Line up the object only* to cut it out starting from them."))
-        go_btn = st.button(f"🚀 Align {len(inputs) - len(exclude)} images", type="primary")
+        go_btn = (not by_angle) and st.button(f"🚀 Align {len(inputs) - len(exclude)} images", type="primary")
         if ss.pop("auto_align", False):
             go_btn = True                    # capture finished on the phone: align straight away
             st.info("Started automatically: the phone finished the capture.")
@@ -1362,7 +1581,7 @@ with t_splat:
     if not ss.get("export_zip") or exp_dir is None or not exp_dir.exists():
         st.info("Prepare the export in ⑤ first (with the dense cloud built in ④ for solid splats).")
     else:
-        if not (exp_dir / "dense_points.ply").exists():
+        if not (exp_dir / "dense_points.ply").exists() and not (exp_dir / "shot_angles.json").exists():
             st.warning("This export has no dense cloud — splats will be thin. Build the dense cloud in ④ Scene and "
                        "prepare the export again.")
         c1, c2 = st.columns(2)
@@ -1387,9 +1606,10 @@ with t_splat:
             max_growth = st.select_slider("Maximum splat growth", [1.0, 1.2, 1.4, 1.6, 1.8],
                                           value=max_growth,
                                           help="Caps CPU densification relative to the initial splat count. Higher values use more RAM.")
-        hold = c2.toggle("Score on unseen photos", True,
+        by_angle_exp = (exp_dir / "shot_angles.json").exists()
+        hold = c2.toggle("Score on unseen photos", not by_angle_exp, disabled=by_angle_exp,
                          help="Every 8th photo is kept out of splat making and used to score the result "
-                              "(the standard test for splat trainers). Turn off to use every photo.")
+                              "(the standard test for splat trainers). Turn off to use every photo. Off for shot-angle builds, where every photo is a whole side.")
         surround = c2.toggle("Whole scene (floor and room)", True,
                              help="Also makes splats for what's around the object: the floor is continued as a "
                                   "plane and the room as a distant backdrop, coloured from the photos. Without it "
@@ -1446,6 +1666,12 @@ with t_splat:
             st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
+            for c_ in info.get("closeups") or []:
+                if c_.get("placed"):
+                    st.caption(f"Close-up {Path(c_['file']).name}: added ({'matched' if c_['placed'] == 'matched' else 'from your box'}, "
+                               f"{c_['features']} matching features, {c_['splats']:,} detail splats)")
+                else:
+                    st.caption(f"Close-up {Path(c_['file']).name}: left out, {c_['note']}")
             if res.get("score"):
                 rows = [{"Splat": n, "PSNR avg": round(r["psnr"], 2), "PSNR worst": round(r.get("psnr_min", r["psnr"]), 2),
                          "SSIM avg": round(r["ssim"], 3), "SSIM worst": round(r.get("ssim_min", r["ssim"]), 3),

@@ -91,6 +91,11 @@ def grabcut_poly(img: np.ndarray, poly, iters: int = 5) -> np.ndarray:
     if inside.sum() < 64:
         raise ValueError("lasso too small")
     m = np.where(inside > 0, cv2.GC_PR_FGD, cv2.GC_BGD).astype(np.uint8)
+    # a lasso is drawn close round the object: only a band along it is in doubt. Deep inside is
+    # the object even where it looks like the background (a black roof against a dark wall)
+    band = max(6.0, 0.08 * np.sqrt(float(inside.sum())))
+    deep = cv2.distanceTransform(inside, cv2.DIST_L2, 5) > band
+    m[deep] = cv2.GC_FGD
     if not (m == cv2.GC_BGD).any():                 # lasso round the whole photo: a thin frame is background
         m[[0, -1], :] = cv2.GC_BGD; m[:, [0, -1]] = cv2.GC_BGD
     bg, fg = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
