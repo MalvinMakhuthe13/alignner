@@ -46,3 +46,15 @@ def test_grabcut_box_cuts_inside_the_box():
     cv2.circle(img, (100, 100), 45, (40, 200, 230), -1)
     m = grabcut_box(img, (40, 40, 160, 160))
     assert m[100, 100] == 1 and m[10, 10] == 0 and 0.12 < m.mean() < 0.25
+
+
+def test_grabcut_poly_keeps_only_what_is_inside_the_lasso():
+    from src.masking import grabcut_poly, grabcut_shape, is_lasso
+    img = np.full((200, 200, 3), 40, np.uint8)
+    cv2.circle(img, (100, 100), 45, (40, 200, 230), -1)
+    poly = [(50, 50), (120, 50), (120, 150), (50, 150)]      # cuts the circle in half
+    m = grabcut_poly(img, poly)
+    assert m[100, 80] == 1 and m[100, 140] == 0 and m[10, 10] == 0
+    assert is_lasso(poly) and not is_lasso((1, 2, 3, 4))
+    m2 = grabcut_shape(img, [(x * 2, y * 2) for x, y in poly], 0.5)
+    assert (m2 == m).mean() > 0.98

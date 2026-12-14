@@ -165,3 +165,51 @@ def test_look_at_centre_and_coverage():
     assert np.linalg.norm(c - np.array([1.0, 0, 2.0])) < 1e-6
     cov = azimuth_coverage(vs, c, np.array([0, -1.0, 0]))
     assert 0.35 < cov < 0.5            # 160° of 360°, in 10° steps
+
+
+def test_a_one_sided_scan_with_a_standout_line_counts_as_clear():
+    from src.complete import Mirror, _clear
+    n = np.array([1.0, 0, 0])
+    # filmed all round: most points find their mirror image
+    assert _clear(Mirror(n, 0.0, score=0.4, matched=900, contrast=3.0), 0.12, 1.6)
+    # one side only: few points can, but the line stands far above all others
+    assert _clear(Mirror(n, 0.0, score=0.01, matched=20, contrast=17.0), 0.12, 1.6)
+    # one side only and nothing stands out, or too few points: not a mirror line
+    assert not _clear(Mirror(n, 0.0, score=0.01, matched=20, contrast=3.0), 0.12, 1.6)
+    assert not _clear(Mirror(n, 0.0, score=0.01, matched=5, contrast=30.0), 0.12, 1.6)
+    assert not _clear(Mirror(n, 0.0, score=0.5, matched=900, contrast=1.1), 0.12, 1.6)
+
+
+def test_screenshots_with_a_solid_alpha_channel_are_not_taken_as_cut_outs(tmp_path):
+    import cv2
+    from src.complete import View, _alpha_masks
+    (tmp_path / "images").mkdir()
+    solid = np.dstack([np.full((40, 60, 3), 90, np.uint8), np.full((40, 60), 255, np.uint8)])
+    cv2.imwrite(str(tmp_path / "images" / "a.png"), solid)
+    v = View("a.png", np.eye(3), np.eye(3), np.zeros(3), 60, 40, 1)
+    assert _alpha_masks(tmp_path, [v]) is None
+    cut = solid.copy(); cut[:, :20, 3] = 0
+    cv2.imwrite(str(tmp_path / "images" / "a.png"), cut)
+    m = _alpha_masks(tmp_path, [v])
+    assert m is not None and m["a.png"][:, :20].sum() == 0 and m["a.png"][:, 20:].all()
+
+
+def test_mirror_line_runs_along_the_car_even_with_stray_points_round_it():
+    # a cut-out that keeps a little ground round the wheels and a corner of the background
+    # makes the tightest rectangle round the points square; the line must still run along the car
+    rng = np.random.default_rng(5)
+    P = _car(rng)
+    seen = P[(P[:, 2] > -0.3) | (np.abs(P[:, 0]) > 2.2) | (P[:, 1] < -0.69)]
+    stray = np.c_[rng.uniform(-3.2, 3.2, 40), rng.uniform(0.6, 0.75, 40), rng.uniform(-3.2, 3.2, 40)]
+    corners = np.array([[-3.2, 0.7, -3.2], [3.2, 0.7, 3.2], [-3.2, 0.7, 3.2], [3.2, 0.7, -3.2]])
+    a = np.radians(-40); Ry = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    off = np.array([1.0, 0.0, 2.0])
+    Q = np.vstack([seen @ Ry.T, stray, np.repeat(corners, 3, 0)]) + off     # the strays don't turn with the car
+    up = np.array([0, -1.0, 0])
+    xy = np.c_[Q[:, 0], Q[:, 2]].astype(np.float32)
+    (_, _), (rw, rh), _ = cv2.minAreaRect(xy)
+    assert max(rw, rh) < 1.25 * min(rw, rh)                    # the footprint alone can't tell
+    m = find_mirror_plane(Q, up)
+    n_true = Ry @ np.array([0, 0, 1.0])
+    ang = np.degrees(np.arccos(min(1.0, abs(m.n @ n_true))))
+    assert ang < 5.0, f"plane angle off by {ang:.1f}°"

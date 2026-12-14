@@ -30,7 +30,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from .masking import _Feat, _features, grabcut_box, grabcut_seeds, write_cutouts
+from .masking import _Feat, _features, grabcut_seeds, grabcut_shape, write_cutouts
 
 Progress = Optional[Callable[[float, str], None]]
 
@@ -250,11 +250,16 @@ def auto_seeds(paths: List[str], setups: Dict[str, str], feats: Dict[str, _Feat]
 
 
 def box_seeds(boxes: Dict[str, Tuple[float, float, float, float]], feats: Dict[str, _Feat]) -> Dict[str, np.ndarray]:
-    """Your boxes (x0, y0, x1, y1 in the photo's own pixels)."""
+    """Your boxes (x0, y0, x1, y1 in the photo's own pixels) or lassos ([(x, y), …], same pixels)."""
     out = {}
     for p, b in boxes.items():
         f = feats[p]
-        out[p] = grabcut_box(f.img, tuple(v * f.scale for v in b))
+        try:
+            m = grabcut_shape(f.img, b, f.scale)
+        except (ValueError, cv2.error):
+            continue
+        if m.any():
+            out[p] = m
     return out
 
 

@@ -77,6 +77,44 @@ def grabcut_box(img: np.ndarray, box: Tuple[int, int, int, int], iters: int = 5)
     return _clean(np.isin(m, (cv2.GC_FGD, cv2.GC_PR_FGD)).astype(np.uint8))
 
 
+def grabcut_poly(img: np.ndarray, poly, iters: int = 5) -> np.ndarray:
+    """Object mask (uint8 0/1) inside a lasso drawn round it (points in work-size pixels):
+    outside the lasso is background, inside is probably the object, so the cut follows the
+    object's own edge and never spills out of what you drew."""
+    h, w = img.shape[:2]
+    pts = np.round(np.asarray(poly, np.float64)).astype(np.int32).reshape(-1, 2)
+    if len(pts) < 3:
+        raise ValueError("lasso needs at least three points")
+    pts[:, 0] = np.clip(pts[:, 0], 0, w - 1); pts[:, 1] = np.clip(pts[:, 1], 0, h - 1)
+    inside = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(inside, [pts], 1)
+    if inside.sum() < 64:
+        raise ValueError("lasso too small")
+    m = np.where(inside > 0, cv2.GC_PR_FGD, cv2.GC_BGD).astype(np.uint8)
+    if not (m == cv2.GC_BGD).any():                 # lasso round the whole photo: a thin frame is background
+        m[[0, -1], :] = cv2.GC_BGD; m[:, [0, -1]] = cv2.GC_BGD
+    bg, fg = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+    cv2.grabCut(img, m, None, bg, fg, iters, cv2.GC_INIT_WITH_MASK)
+    out = np.isin(m, (cv2.GC_FGD, cv2.GC_PR_FGD)).astype(np.uint8) & inside
+    return _clean(out)
+
+
+def grabcut_shape(img: np.ndarray, shape, scale: float = 1.0) -> np.ndarray:
+    """A box (x0, y0, x1, y1) or a lasso [(x, y), …] in the photo's own pixels, cut out of the
+    work-size image (`scale` work pixels per photo pixel)."""
+    if is_lasso(shape):
+        return grabcut_poly(img, [(x * scale, y * scale) for x, y in shape])
+    return grabcut_box(img, tuple(v * scale for v in shape))
+
+
+def is_lasso(shape) -> bool:
+    """A lasso is a list of points; a box is four numbers."""
+    try:
+        return len(shape) >= 3 and all(len(q) == 2 for q in shape)
+    except TypeError:
+        return False
+
+
 def grabcut_seeds(img: np.ndarray, fg_pts: np.ndarray, bg_pts: Optional[np.ndarray] = None,
                   iters: int = 4) -> Optional[np.ndarray]:
     """Object mask from object points found by matching: inside their outline is
