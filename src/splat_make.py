@@ -215,7 +215,7 @@ def snap_to_surface(P: np.ndarray, N: np.ndarray, spacing: np.ndarray, k: int = 
 
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.35,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
-                progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
+                sharpness: float = 2.0, progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Points → surface discs with colours solved from the training photos."""
     from scipy.spatial import cKDTree
     from .dense import estimate_normals
@@ -241,11 +241,17 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     for n, i in enumerate(train):
         w0, h0 = scene.size[i]
         s = min(1.0, max_side / max(w0, h0))
-        img = cv2.imread(scene.paths[i], cv2.IMREAD_COLOR)
+        img = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
         if img is None:
             continue
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
         if s < 1:
             img = cv2.resize(img, (round(w0 * s), round(h0 * s)), interpolation=cv2.INTER_AREA)
+        cut = None
+        if img.shape[2] == 4:                       # a cut-out: only its kept pixels give colour
+            cut = cv2.erode((img[:, :, 3] > 127).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            img = img[:, :, :3]
         h, w = img.shape[:2]
         K = scene.K[i].copy(); K[:2] *= s
         # visibility at a coarser z-buffer (holes between points would leak)
@@ -267,16 +273,21 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
             idx, u, v = idx[ok_k], u[ok_k], v[ok_k]
             if not len(idx):
                 continue
+        if cut is not None:
+            ok_c = cut[np.clip(np.round(v).astype(int), 0, h - 1), np.clip(np.round(u).astype(int), 0, w - 1)]
+            idx, u, v = idx[ok_c], u[ok_c], v[ok_c]
+            if not len(idx):
+                continue
         col = _bilinear(img.astype(np.float32), u, v)[:, ::-1]          # → RGB
         ray = scene.centre(i)[None, :] - P[idx]
         ray /= np.linalg.norm(ray, axis=1, keepdims=True)
         cosv = np.abs(np.einsum("ni,ni->n", ray, N[idx]))
-        wgt = np.maximum(cosv, 0.05) ** 2
+        wgt = np.maximum(cosv, 0.05) ** sharpness       # higher: the most face-on photo wins (crisper, fewer ghosts)
         samples.append((idx, col, wgt))
         acc[idx] += col * wgt[:, None]; wsum[idx] += wgt
         pr(0.05 + 0.75 * (n + 1) / len(train), f"Colours from photo {n + 1}/{len(train)}")
     seen = wsum > 0
-    mean = np.where(seen[:, None], acc / np.maximum(wsum, 1e-9)[:, None], 0)
+    mean = np.where(seen[:, None], acc / np.where(seen, wsum, 1.0)[:, None], 0)   # no floor: high sharpness gives tiny weights
     # second pass: drop samples far from the first estimate (highlights, occluders)
     acc[:] = 0; wsum2 = np.zeros(len(P))
     for idx, col, wgt in samples:
@@ -284,7 +295,7 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
         keep = d < 60
         acc[idx[keep]] += col[keep] * wgt[keep, None]; wsum2[idx[keep]] += wgt[keep]
     good = wsum2 > 0
-    colour = np.where(good[:, None], acc / np.maximum(wsum2, 1e-9)[:, None], mean)
+    colour = np.where(good[:, None], acc / np.where(good, wsum2, 1.0)[:, None], mean)
 
     # orient normals towards the cameras that see them, build disc frames
     near = cams[cKDTree(cams).query(P)[1]]
@@ -330,7 +341,7 @@ MIN_POINTS = 50_000
 
 def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = True, clean: bool = True,
                        surroundings: bool = True, polish_width: int = 480, polish_crop: int = 200,
-                       max_growth: float = 1.6, structure: float = 0.2,
+                       max_growth: float = 1.6, structure: float = 0.2, sharpness: float = 2.0,
                        progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
@@ -349,9 +360,14 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     if len(scene.xyz) < MIN_POINTS:
         info["warning"] = (f"Only {len(scene.xyz):,} points: splats will have gaps. Build the dense cloud in "
                            "④ Scene and export again for solid splats.")
+    if (Path(folder) / "shot_angles.json").exists():
+        # placed by shot angle: few photos far apart on an outline-carved shape, so the most face-on
+        # photo should win each point (blending them smears), and there's no room around the object
+        sharpness, surroundings = max(sharpness, 10.0), False
+        info["shot_angles"] = True
     train, test = split_views(len(scene.names), 8 if hold_out else 0)
     info["train"], info["test"] = len(train), len(test)
-    sp = make_splats(scene, train, progress=lambda f, m: pr(0.25 * f, m))
+    sp = make_splats(scene, train, sharpness=sharpness, progress=lambda f, m: pr(0.25 * f, m))
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
         info["surroundings"] = binfo["added"]
@@ -368,6 +384,10 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
         cl, rep = clean_splats(arr, strength=60, remove_floaters=False)
         sp = _from_struct(cl)
         info["clean"] = rep.as_text()
+    if (Path(folder) / "closeups.json").exists():
+        from .closeup_place import add_closeups
+        sp, parts = add_closeups(folder, scene, sp, progress=lambda f, m: pr(0.96 + 0.03 * f, m))
+        info["closeups"] = [p.__dict__ for p in parts]
     info["splats"] = len(sp["xyz"])
     pr(1.0, f"{len(sp['xyz']):,} splats")
     return sp, info

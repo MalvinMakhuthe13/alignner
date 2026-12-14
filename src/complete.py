@@ -445,9 +445,14 @@ def _clear(mir: Mirror, min_score: float, min_contrast: float) -> bool:
 
 def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0, min_score: float = 0.12,
                      min_contrast: float = 1.6, max_coverage: float = 0.85,
+                     plane: Optional[Tuple[np.ndarray, float]] = None, add_points: bool = True,
                      progress: Optional[Callable[[float, str], None]] = None) -> FillResult:
     """Read a COLMAP folder, write a new one with the object cut out and the unseen side
-    filled by mirrored cameras (+ mirrored points). The input is left untouched."""
+    filled by mirrored cameras (+ mirrored points). The input is left untouched.
+
+    plane=(n, d) uses that mirror plane (n·X = d) instead of looking for one, e.g. when
+    the photos were placed from their shot angles and the object's middle is known;
+    add_points=False keeps the points as they are (the model already covers both sides)."""
     pr = progress or (lambda f, m: None)
     root, views, P, col = load_model(colmap_dir)
     if len(views) < 2 or len(P) < 60:
@@ -470,7 +475,11 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
     obj = obj[object_core(P[obj])]
     O, Ocol = P[obj], col[obj]
     centre = np.median(O, axis=0)
-    mir = find_mirror_plane(O, up, progress=lambda f, m: pr(0.6 + 0.2 * f, m))
+    if plane is not None:
+        n_ = np.asarray(plane[0], float); n_ = n_ / np.linalg.norm(n_)
+        mir = Mirror(n=n_, d=float(plane[1]), score=1.0, matched=len(O), contrast=99.0)
+    else:
+        mir = find_mirror_plane(O, up, progress=lambda f, m: pr(0.6 + 0.2 * f, m))
     cov0 = azimuth_coverage(views, centre, up)
     new_views: List[View] = []
     for v in views:
@@ -497,7 +506,7 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
             _write_rgba(_image_path(root, v.name), masks[v.name], out / "images" / mv.name, flip=True)
             added.append(mv)
             pr(0.8 + 0.18 * (k + 1) / len(views), f"Mirrored view {len(added)}")
-        if added:
+        if added and add_points:
             M = reflect_points(O, mir.n, mir.d)
             Pout = np.vstack([O, M]); Cout = np.vstack([Ocol, Ocol])
     if not added:

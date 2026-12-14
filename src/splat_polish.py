@@ -302,7 +302,12 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
     for i in train:
         w0, h0 = scene.size[i]
         sc = width / w0
-        img = cv2.imread(scene.paths[i], cv2.IMREAD_COLOR)
+        img = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        if img.shape[2] == 4:            # a cut-out: off the subject is empty, like the black background we render on
+            a = img[:, :, 3:].astype(np.float32) / 255.0
+            img = (img[:, :, :3].astype(np.float32) * a).astype(np.uint8)
         photos[i] = (cv2.resize(img, (width, round(h0 * sc)), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0, sc,
                      export_keep(scene.paths[i], (width, round(h0 * sc))))
     order = []
