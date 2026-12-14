@@ -461,6 +461,64 @@ def section_picker(vf) -> None:
                     st.caption(f"Saved in {dst_}")
 
 
+def photo_box_picker(paths) -> None:
+    """Draw a box (or a lasso) round the object on plain photos, for *Line up the object only*.
+    Kept in ss["photo_boxes"] as {photo: (x0, y0, x1, y1) in its own pixels}."""
+    from src import photo_boxes as pb
+    drawn = ss.setdefault("photo_boxes", {})
+    for k_ in [k_ for k_ in drawn if k_ not in set(paths)]:
+        drawn.pop(k_)
+    names = [Path(x).name for x in paths]
+    if not names:
+        return
+    st.markdown("**Box round the object** on your photos")
+    st.caption("Drag a box (or draw a lasso) round the object, then press *Use this box*. One photo per "
+               "setup is often enough. If a photo comes back *not found*, box that one too; when the photos "
+               "are far apart (a turntable, a few angles), box every one.")
+    pick = st.selectbox("Photo", names, key="pbox_pick",
+                        format_func=lambda n: ("✓ " if paths[names.index(n)] in drawn else "") + n)
+    path = paths[names.index(pick)]
+    img, s = pb.shown(path)
+    if img is None:
+        st.warning(f"Couldn't open {pick}.")
+        return
+    h_, w_ = img.shape[:2]
+    full_w, full_h = round(w_ / s), round(h_ / s)
+    fig = go.Figure(go.Image(z=img))
+    if path in drawn:
+        x0, y0, x1, y1 = (v * s for v in drawn[path])
+        fig.add_shape(type="rect", x0=x0, y0=y0, x1=x1, y1=y1, line=dict(color="#ffa500", width=3))
+    lasso_on = st.radio("Draw with", ["Box", "Lasso"], horizontal=True, key="pbox_draw") == "Lasso"
+    fig.update_layout(dragmode="lasso" if lasso_on else "select", margin=dict(l=0, r=0, t=0, b=0),
+                      height=int(min(620, h_ * 0.9)), xaxis=dict(visible=False), yaxis=dict(visible=False))
+    ev = st.plotly_chart(fig, key=f"pbox_{zlib.crc32(path.encode())}_{int(lasso_on)}", on_select="rerun",
+                         selection_mode=("box", "lasso"), **FULL)
+    box = None
+    try:
+        sel_ = ev.selection if ev else None
+        la = sel_.lasso[-1] if sel_ and sel_.lasso else None
+        bx = sel_.box[-1] if sel_ and sel_.box else None
+        if la:
+            box = pb.from_selection(la.get("x", []), la.get("y", []), s, (full_w, full_h))
+        elif bx:
+            box = pb.from_selection(bx["x"], bx["y"], s, (full_w, full_h))
+    except (AttributeError, KeyError, IndexError, TypeError):
+        box = None
+    b1_, b2_, b3_ = st.columns(3)
+    if b1_.button("✅ Use this box", type="primary", disabled=box is None, key="pbox_use"):
+        drawn[path] = box
+        st.rerun()
+    if b2_.button("Remove the box", disabled=path not in drawn, key="pbox_del"):
+        drawn.pop(path, None)
+        st.rerun()
+    if b3_.button("Clear all boxes", disabled=not drawn, key="pbox_clear"):
+        drawn.clear()
+        st.rerun()
+    if drawn:
+        st.caption(f"Boxes on {len(drawn)} photo{'s' if len(drawn) != 1 else ''}: "
+                   + ", ".join(Path(k_).name for k_ in drawn))
+
+
 def thumb_b64(path, w=240):
     import base64
     img = cv2.imread(path)
@@ -794,6 +852,7 @@ with t_in:
             ss["section_boxes"] = {p_: b_ for p_, b_ in section_boxes.items() if p_ in set(paths)}
             ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
             ss["workdir"] = str(tmp)
+            ss.pop("photo_boxes", None)
             for k in ("rec", "rec_aligned", "out_dir"):
                 ss.pop(k, None)
         st.success(f"{len(paths)} images ready — go to ② Align.")
@@ -850,10 +909,14 @@ with t_align:
                 counts[g] = counts.get(g, 0) + 1
             st.caption("Setups found: " + " · ".join(f"{g} ({n})" for g, n in counts.items())
                        + ("" if len(counts) > 1 else ". Only one, so the object is found from what the cameras look at."))
-        sec_boxes = {k_: v_ for k_, v_ in (ss.get("section_boxes") or {}).items()
-                     if k_ in inputs and Path(k_).name not in set(exclude)}
-        if sec_boxes:
-            st.caption(f"{len(sec_boxes)} box{'es' if len(sec_boxes) != 1 else ''} round the subject from your video "
+        from src.photo_boxes import for_alignment
+        use_paths = [x for x in inputs if Path(x).name not in set(exclude)]
+        if obj_first:
+            photo_box_picker(use_paths)
+        vid_boxes = {k_: v_ for k_, v_ in (ss.get("section_boxes") or {}).items() if k_ in set(use_paths)}
+        sec_boxes = for_alignment(ss.get("photo_boxes") or {}, vid_boxes, use_paths)
+        if vid_boxes:
+            st.caption(f"{len(vid_boxes)} box{'es' if len(vid_boxes) != 1 else ''} round the subject from your video "
                        "sections: " + ("the object is cut out starting from them." if obj_first else
                                        "turn on *Line up the object only* to cut it out starting from them."))
         go_btn = st.button(f"🚀 Align {len(inputs) - len(exclude)} images", type="primary")
