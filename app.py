@@ -237,31 +237,47 @@ def video_removals(vf) -> list:
     return [ignore.Removal.from_dict(d) for d in ss.get("removals", {}).get(_video_key(vf), [])]
 
 
-def removal_picker(vf, box, t: float) -> None:
-    """Mark things to leave out: a presenter walking round the car, a passer-by, a logo."""
+def removal_picker(vf, box, t: float, poly=None) -> None:
+    """Mark what to keep or leave out, with a box or a lasso: keep only the car, or leave out a
+    presenter walking round it, a passer-by, a logo."""
     from src.sections import fmt_time
     key = _video_key(vf)
     store = ss.setdefault("removals", {})
     rems = video_removals(vf)
-    st.markdown("**Leave something out** · a presenter walking round the car, a passer-by, a logo")
-    st.caption("Drag a box round it on the frame above, then press a button. *Follow it* tracks it through "
-               "that shot (until the shot cuts or it walks out of view): mark it once in each shot it shows up "
-               "in. *Same spot all video* is for a logo or watermark that never moves. Those areas are ignored "
-               "when lining up, in the dense cloud and the splats, and the export tells Brush to ignore them too.")
-    c1_, c2_ = st.columns(2)
+    st.markdown("**Keep or leave something out** · keep only the car, or leave out a presenter walking "
+                "round it, a passer-by, a logo")
+    st.caption("Draw round it on the frame above (box or lasso), then press a button. *Follow it* tracks it "
+               "through that shot, moving and resizing your outline with it, until the shot cuts or it leaves "
+               "the frame: mark it once in each shot. If it turns a lot within a shot, draw it again on a later "
+               "frame. *Keep only this* ignores everything outside the outline in those frames; *leave it out* "
+               "ignores the inside. *Same spot all video* is for a logo or watermark that never moves. Ignored "
+               "areas are skipped when lining up, in the dense cloud and the splats, and the export tells Brush "
+               "to skip them too.")
+
+    def add(**kw):
+        if poly:
+            r_ = ignore.Removal.from_lasso([x for x, _ in poly], [y for _, y in poly], float(t), **kw)
+        else:
+            r_ = ignore.Removal(box, float(t), **kw)
+        if r_ is not None:
+            rems.append(r_)
+            store[key] = [x.to_dict() for x in rems]
+        st.rerun()
+
+    c0_, c1_, c2_ = st.columns(3)
+    if c0_.button("✅ Follow it and keep only this", disabled=box is None, key=f"rm_keep_{key}"):
+        add(keep=True)
     if c1_.button("🚫 Follow it and leave it out", disabled=box is None, key=f"rm_add_{key}"):
-        rems.append(ignore.Removal(box, float(t)))
-        store[key] = [r_.to_dict() for r_ in rems]
-        st.rerun()
+        add()
     if c2_.button("🚫 Same spot all video (logo)", disabled=box is None, key=f"rm_all_{key}"):
-        rems.append(ignore.Removal(box, float(t), everywhere=True))
-        store[key] = [r_.to_dict() for r_ in rems]
-        st.rerun()
+        add(everywhere=True)
     for i_, r_ in enumerate(rems):
         r1_, r2_ = st.columns([6, 1])
-        r1_.markdown(f"🚫 **{i_ + 1}.** " + ("the same spot on every frame" if r_.everywhere
-                                             else f"followed from {fmt_time(r_.at)}"))
-        if r2_.button("✕", key=f"rm_rm_{key}_{i_}", help="Stop leaving this out"):
+        what = "keep only this" if r_.keep else "leave out"
+        how = "lasso" if r_.poly else "box"
+        r1_.markdown(("✅" if r_.keep else "🚫") + f" **{i_ + 1}.** {what} ({how}), "
+                     + ("the same spot on every frame" if r_.everywhere else f"followed from {fmt_time(r_.at)}"))
+        if r2_.button("✕", key=f"rm_rm_{key}_{i_}", help="Stop using this"):
             rems.pop(i_)
             store[key] = [x.to_dict() for x in rems]
             st.rerun()
@@ -287,7 +303,12 @@ def section_picker(vf) -> None:
             else f"🎬 {vf.name} · whole video ({fmt_time(dur)}) · mark the parts that show the subject")
     n_rm = len(video_removals(vf))
     if n_rm:
-        head += f" · {n_rm} thing{'s' if n_rm != 1 else ''} left out"
+        rr_ = video_removals(vf)
+        n_k = sum(r_.keep for r_ in rr_)
+        if n_k:
+            head += f" · {n_k} kept-only outline{'s' if n_k != 1 else ''}"
+        if n_rm - n_k:
+            head += f" · {n_rm - n_k} thing{'s' if n_rm - n_k != 1 else ''} left out"
     with st.expander(head, expanded=False):
         if dur <= 0:
             st.warning("Couldn't read how long this video is.")
@@ -326,7 +347,7 @@ def section_picker(vf) -> None:
         else:
             t = st.slider("Look at (seconds)", 0.0, dur, 0.0, step=0.1, format="%.1f", key=t_key)
         img = frame_at(str(vp), t, side=900)
-        box = None
+        box, poly = None, None
         if img is not None:
             h_, w_ = img.shape[:2]
             fig = go.Figure(go.Image(z=img[:, :, ::-1]))
@@ -335,21 +356,36 @@ def section_picker(vf) -> None:
                     x0, y0, x1, y1 = s_.box
                     fig.add_shape(type="rect", x0=x0 * w_, y0=y0 * h_, x1=x1 * w_, y1=y1 * h_,
                                   line=dict(color="#ffa500", width=3))
-            for r_ in video_removals(vf):                 # things you're leaving out, drawn on this frame
+            for r_ in video_removals(vf):                 # what you keep (green) or leave out (red) on this frame
                 if r_.everywhere or abs(r_.at - t) < 0.06:
-                    x0, y0, x1, y1 = r_.box
-                    fig.add_shape(type="rect", x0=x0 * w_, y0=y0 * h_, x1=x1 * w_, y1=y1 * h_,
-                                  line=dict(color="#e5484d", width=3, dash="dash" if r_.everywhere else "solid"))
-            fig.update_layout(dragmode="select", margin=dict(l=0, r=0, t=0, b=0), height=int(h_ * 0.62),
-                              xaxis=dict(visible=False), yaxis=dict(visible=False))
-            ev = st.plotly_chart(fig, key=f"sec_box_{key}_{t:.1f}", on_select="rerun", selection_mode="box", **FULL)
+                    pts_ = r_.outline()
+                    path_ = "M " + " L ".join(f"{x * w_:.1f},{y * h_:.1f}" for x, y in pts_) + " Z"
+                    fig.add_shape(type="path", path=path_,
+                                  line=dict(color="#30a46c" if r_.keep else "#e5484d", width=3,
+                                            dash="dash" if r_.everywhere else "solid"))
+            lasso_on = st.radio("Draw with", ["Box", "Lasso"], horizontal=True, key=f"sec_draw_{key}",
+                                help="Lasso: draw freehand round the subject or the person, closer to "
+                                     "their outline than a box") == "Lasso"
+            fig.update_layout(dragmode="lasso" if lasso_on else "select", margin=dict(l=0, r=0, t=0, b=0),
+                              height=int(h_ * 0.62), xaxis=dict(visible=False), yaxis=dict(visible=False))
+            ev = st.plotly_chart(fig, key=f"sec_box_{key}_{t:.1f}_{int(lasso_on)}", on_select="rerun",
+                                 selection_mode=("box", "lasso"), **FULL)
             try:
-                bx = ev.selection.box[0] if ev and ev.selection and ev.selection.box else None
-                if bx:
+                sel_ = ev.selection if ev else None
+                la = sel_.lasso[-1] if sel_ and sel_.lasso else None
+                bx = sel_.box[-1] if sel_ and sel_.box else None
+                if la and len(la.get("x", [])) >= 3:
+                    pl = ignore.clean_poly([(x / w_, y / h_) for x, y in zip(la["x"], la["y"])])
+                    if pl:
+                        poly = pl
+                        a_ = np.array(pl)
+                        box = (float(a_[:, 0].min()), float(a_[:, 1].min()),
+                               float(a_[:, 0].max()), float(a_[:, 1].max()))
+                elif bx:
                     xs, ys = sorted(bx["x"]), sorted(bx["y"])
                     box = (xs[0] / w_, ys[0] / h_, xs[1] / w_, ys[1] / h_)
             except (AttributeError, KeyError, IndexError, TypeError):
-                box = None
+                box, poly = None, None
         a_key, b_key = f"sec_a_{key}", f"sec_b_{key}"
         c1_, c2_, c3_ = st.columns(3)
         if c1_.button("⏮ Start here", key=f"sec_start_{key}"):
@@ -393,7 +429,7 @@ def section_picker(vf) -> None:
                             n_.box, n_.box_at = o_.box, o_.box_at
                 store[key] = [s_.to_dict() for s_ in clean_sections(new, dur)]
                 st.rerun()
-        removal_picker(vf, box, t)
+        removal_picker(vf, box, t, poly)
         if secs:
             clip_key, sig_ = f"sec_clips_{key}", sections_text(secs)
             made = ss.get(clip_key)

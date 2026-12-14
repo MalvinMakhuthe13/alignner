@@ -162,3 +162,40 @@ def test_thin_watermark_is_found_and_hidden():
             shares.append(float((a[text > 128] < 128).mean()))
         print(np.mean(shares))
         assert np.mean(shares) > 0.6                                 # most of the handle is hidden
+
+
+def test_lasso_is_followed_and_keep_only_turns_the_mask_round():
+    """A freehand outline moves with the person; 'keep only this' uses just its inside,
+    'leave it out' skips just its inside (not the whole box round it)."""
+    with tempfile.TemporaryDirectory() as td:
+        vp = td + "/walk.mp4"
+        truth = _walker_video(vp)
+        x0, y0, x1, y1 = truth[30]
+        # a triangle over the person's upper-left: its bounds are the person's top half
+        xs = [x0, x1, x0]
+        ys = [y0, y0, (y0 + y1) / 2]
+        keep_r = ignore.Removal.from_lasso(xs, ys, 1.0, keep=True)
+        out_r = ignore.Removal.from_lasso(xs, ys, 1.0)
+        assert keep_r is not None and keep_r.keep and keep_r.poly
+        assert ignore.Removal.from_dict(keep_r.to_dict()) == keep_r
+        assert ignore.Removal.from_lasso([0.1, 0.1001, 0.1], [0.1, 0.1, 0.1001], 0.0) is None   # too small
+        for rem, inside_kept in ((keep_r, True), (out_r, False)):
+            vf = smart_frames(vp, td + f"/f{int(inside_kept)}", target=24, mode="orbit", removals=[rem])
+            seen = 0
+            for p, k in zip(vf.paths, vf.picked):
+                keep = ignore.load_keep(p)
+                if k >= 60:
+                    assert keep is None                              # after the cut: not followed
+                    continue
+                assert keep is not None, k
+                h, w = keep.shape
+                a0, b0, a1, b1 = truth[k]
+                px = lambda fx, fy: (int(fy * h), int(fx * w))      # noqa: E731
+                inside = px(a0 + 0.25 * (a1 - a0), b0 + 0.12 * (b1 - b0))       # inside the triangle
+                below = px(a0 + 0.5 * (a1 - a0), b0 + 0.85 * (b1 - b0))        # person, outside the outline
+                corner = (10, 10)
+                assert bool(keep[inside]) == inside_kept, (k, inside_kept)
+                assert bool(keep[below]) != inside_kept, (k, inside_kept)
+                assert bool(keep[corner]) != inside_kept, (k, inside_kept)
+                seen += 1
+            assert seen >= 10
