@@ -34,6 +34,10 @@ import numpy as np
 # IoU given up per degree a photo's angle moves from the one the user gave (outlines alone can't be
 # trusted to pick the angle: a box-like shape looks much the same 10-15° round)
 ANGLE_COST = 0.003
+# A photo may use another lens than the rest of the set only within these steps of the set's lens, and
+# only when its outline match gains this much (a real zoom shows; noise doesn't).
+LENS_STEPS = (0.7, 1.4)
+LENS_EVIDENCE = 0.03
 
 
 def clean_mask(alpha, min_share=0.02):
@@ -100,6 +104,13 @@ def _footprint(cam, X, rad):
     img[v[ok].astype(int), u[ok].astype(int)] = 1
     r = max(1, int(np.ceil(rad))); return cv2.dilate(img, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)) > 0
 
+def _shell(occ, ax):
+    """The carved shape's outer voxels only. Its outline in any photo is the same as the solid's
+    (every ray through the outline crosses the surface), at a tenth of the points to project."""
+    from scipy.ndimage import binary_erosion
+    idx = np.nonzero(occ & ~binary_erosion(occ, border_value=0))
+    return np.stack([ax[k][idx[k]] for k in range(3)], -1)
+
 def carve(cams, masks, lo, hi, n, miss=0):
     """Visual hull on an n-voxel grid. miss: how many outlines a voxel may fall outside of
     (1 forgives one cut-out that lost a part, e.g. a dark roof against a dark wall)."""
@@ -146,7 +157,7 @@ def place(masks, angles, *, rounds=3, el0=6.0, symmetric=True, miss=0, lens=3.0,
         cs = [_fit_to_bbox(Cam(a, e, 10, 0, 0, c.f, c.w, c.h), box, _bbox(m)) for c, m, a in zip(cams, masks, angles)]
         mc, mm = mirrored(cs, masks, angles) if symmetric else ([], [])
         occ, ax, st = carve(cs + mc, masks + mm, lo, hi, 70, miss)
-        X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+        X = _shell(occ, ax)
         if len(X) < 50: continue
         sc = []
         for c, m in zip(cs, masks):
@@ -158,7 +169,7 @@ def place(masks, angles, *, rounds=3, el0=6.0, symmetric=True, miss=0, lens=3.0,
     for rd in range(rounds):
         mc, mm = mirrored(cams, masks, angles) if symmetric else ([], [])
         occ, ax, st = carve(cams + mc, masks + mm, lo, hi, 90, miss)
-        X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+        X = _shell(occ, ax)
         if len(X) < 50: X = box
         lo = X.min(0) - 3 * st; hi = X.max(0) + 3 * st
         tot = []
@@ -176,9 +187,60 @@ def place(masks, angles, *, rounds=3, el0=6.0, symmetric=True, miss=0, lens=3.0,
                  " | angles " + " ".join(f"{c.th:.0f}/{c.el:.0f}" for c in cams))
     if fixed_camera:
         cams = shared_camera(cams, masks, angles, lo, hi, symmetric=symmetric, miss=miss, progress=progress)
+        set_lens = None
+    else:
+        cams, set_lens = one_lens(cams, masks, angles, lo, hi, symmetric=symmetric, miss=miss, progress=progress)
     cams = refine_each(cams, masks, angles, lo, hi, symmetric=symmetric, miss=miss, shared=fixed_camera,
-                       progress=progress)
+                       set_lens=set_lens, progress=progress)
     return cams, lo, hi
+
+
+def one_lens(cams, masks, angles, lo, hi, *, symmetric=True, miss=0, n=80, progress=None):
+    """One lens for the whole set (lens = focal length / longest image side). Photos of one shoot
+    are taken with much the same lens; fitting it once for the set, from how well every photo's
+    outline matches the shape carved from the others, is far steadier than per photo."""
+    progress = progress or (lambda m: None)
+    f0 = float(np.median([c.f / max(c.w, c.h) for c in cams]))
+    def with_(lens):
+        return [Cam(c.th, c.el, c.D, c.a, c.b, lens * max(c.w, c.h), c.w, c.h, c.roll) for c in cams]
+    best = (_loo_match(with_(f0), masks, angles, lo, hi, symmetric, miss, n), f0)
+    for lens in (f0 * 0.5, f0 * 0.7, f0 * 1.4, f0 * 2.0):
+        sc_ = _loo_match(with_(lens), masks, angles, lo, hi, symmetric, miss, n)
+        if sc_ > best[0] + 0.005: best = (sc_, lens)
+    progress(f"one lens for the set: {best[1]:.1f}× the photo's longest side (outline match {best[0]:.2f})")
+    return with_(best[1]), best[1]
+
+
+def trim_to_others(cams, masks, angles, lo, hi, *, symmetric=True, n=110, grow=0.03, keep_at_least=0.6,
+                   progress=None):
+    """Cut-outs often keep a bit of background: a building above the car, the floor or its shadow.
+    Each outline counts as the object, so that background pulls the cameras off and gets painted on.
+    Trim each cut-out to the shape carved from all the *other* photos (with some room to spare):
+    what none of them sees can't be the object. Needs 4 photos or more; a trim that would take
+    away more than 40% of a cut-out is left alone (more likely a camera off than a bad cut-out)."""
+    progress = progress or (lambda m: None)
+    if len(masks) < 4:
+        return list(masks), [0.0] * len(masks)
+    out, cut = [], []
+    for i, m in enumerate(masks):
+        oc = [c for j, c in enumerate(cams) if j != i]; om = [mm for j, mm in enumerate(masks) if j != i]
+        oa = [a for j, a in enumerate(angles) if j != i]
+        mc, mm = mirrored(oc, om, oa) if symmetric else ([], [])
+        occ, ax, st = carve(oc + mc, om + mm, lo, hi, n)
+        X = _shell(occ, ax)
+        if len(X) < 50:
+            out.append(m); cut.append(0.0); continue
+        c = cams[i]
+        fp = _footprint(c, X, st * c.f / c.D * 0.7)
+        r = max(2, int(grow * np.hypot(*m.shape)))
+        fp = cv2.dilate(fp.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)) > 0
+        t = clean_mask(((m & fp) * 255).astype(np.uint8))
+        share = 1.0 - t.sum() / max(m.sum(), 1)
+        if t.sum() < keep_at_least * m.sum():
+            out.append(m); cut.append(0.0); continue
+        out.append(t); cut.append(float(share))
+    progress("trimmed background off the cut-outs: " + " ".join(f"{100 * x:.0f}%" for x in cut))
+    return out, cut
 
 
 def _loo_match(cams, masks, angles, lo, hi, symmetric, miss, n):
@@ -189,7 +251,7 @@ def _loo_match(cams, masks, angles, lo, hi, symmetric, miss, n):
         oa = [a for j, a in enumerate(angles) if j != i]
         mc, mm = mirrored(oc, om, oa) if symmetric else ([], [])
         occ, ax, st = carve(oc + mc, om + mm, lo, hi, n, miss if len(oc) >= 6 else 0)
-        X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+        X = _shell(occ, ax)
         if len(X) < 50:
             return 0.0
         c = _fit_to_bbox(cams[i], X, _bbox(m))
@@ -219,7 +281,7 @@ def shared_camera(cams, masks, angles, lo, hi, *, symmetric=True, miss=0, n=80, 
 
 
 def refine_each(cams, masks, angles, lo, hi, *, symmetric=True, miss=0, n=110, passes=2, shared=False,
-                progress=None):
+                set_lens=None, progress=None):
     """Fit each camera to the shape carved from all the *other* photos (leave one out). A camera
     that is a little off cuts a slice off the shape in every other view (a roof, a bumper) and the
     textures then land in the wrong place; fitted against the rest, it can't hide its own error.
@@ -237,7 +299,7 @@ def refine_each(cams, masks, angles, lo, hi, *, symmetric=True, miss=0, n=110, p
                 if min(abs((-angles[i] - b + 180) % 360 - 180) for b in oa) >= 20:
                     mc, mm = mc + mc2, mm + mm2
             occ, ax, st = carve(oc + mc, om + mm, lo, hi, n, miss if len(oc) >= 6 else 0)
-            X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+            X = _shell(occ, ax)
             if len(X) < 50:
                 tot.append(float("nan")); continue
             c0 = cams[i]; best = (-1.0, c0)
@@ -254,11 +316,14 @@ def refine_each(cams, masks, angles, lo, hi, *, symmetric=True, miss=0, n=110, p
                                      base.w, base.h, float(np.clip(base.roll + dr, -8, 8)))
                             sc_ = score(cc)
                             if sc_ > best[0]: best = (sc_, cc)
-            for lf in () if shared else (0.5, 0.7, 1.4, 2.0):   # photos from other lenses (zoomed, wide and close)
+            # A photo from another lens (zoomed in, or wide and close) — but only on clear evidence:
+            # outlines barely tell lenses apart, and a camera that wanders to its own lens paints the
+            # object's colours somewhere else than the others do (smeared, spiky splats).
+            for lf in () if shared or set_lens is None else LENS_STEPS:
                 b_ = best[1]
-                cc = Cam(b_.th, b_.el, b_.D, 0, 0, b_.f * lf, b_.w, b_.h, b_.roll)
+                cc = Cam(b_.th, b_.el, b_.D, 0, 0, set_lens * max(b_.w, b_.h) * lf, b_.w, b_.h, b_.roll)
                 sc_ = score(cc)
-                if sc_ > best[0] + 0.003: best = (sc_, cc)
+                if sc_ > best[0] + LENS_EVIDENCE: best = (sc_, cc)
             cams[i] = best[1]; tot.append(best[0])
         progress(f"fitted against the others {ps + 1}: outline match " + " ".join(f"{t:.2f}" for t in tot) +
                  " | angles " + " ".join(f"{c.th:.0f}/{c.el:.0f}/{c.roll:.0f}" for c in cams))
@@ -404,6 +469,7 @@ def refine_depth(V, N, cams, imgs, masks, *, depth=0.2, steps=17, lam=0.3, margi
 def build_from_angles(cutouts: Sequence[str], angles: Sequence[float], out_dir: str, *,
                       symmetric: bool = True, detail: int = 320, refine: bool = True,
                       fixed_camera: bool = False, leave_out: Optional[Sequence[Optional[np.ndarray]]] = None,
+                      trim: bool = True,
                       progress: Optional[Callable[[float, str], None]] = None) -> AngleBuild:
     """Cut-out photos (PNG with transparency, object kept) + their shot angles → COLMAP folder.
 
@@ -439,11 +505,24 @@ def build_from_angles(cutouts: Sequence[str], angles: Sequence[float], out_dir: 
                              progress=lambda m: pr(0.05 + 0.3 * (k + 0.5) / len(tries), "Placing the cameras: " + m))
         mc, mm = mirrored(cams, masks, [c.th for c in cams]) if symmetric else ([], [])
         occ, ax, st0 = carve(cams + mc, masks + mm, lo, hi, 90, miss)
-        X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+        X = _shell(occ, ax)
         sc = float(np.mean(outline_match(cams, masks, X, st0))) if len(X) else 0.0
         if best is None or sc > best[0]:
             best = (sc, cams, lo, hi, k)
     _, cams, lo, hi, flipped = best
+    if trim:
+        pr(0.4, "Trimming background off the cut-outs")
+        masks, trimmed = trim_to_others(cams, masks, [c.th for c in cams], lo, hi, symmetric=symmetric,
+                                        progress=lambda m: pr(0.4, m))
+        if max(trimmed) > 0.01:                    # the cameras were fitted to the untrimmed outlines
+            cams = refine_each(cams, masks, [c.th for c in cams], lo, hi, symmetric=symmetric, miss=miss,
+                               passes=1, set_lens=float(np.median([c.f / max(c.w, c.h) for c in cams])),
+                               progress=lambda m: pr(0.42, "Placing the cameras again: " + m))
+            for im, m in zip(imgs, masks):         # trimmed parts become see-through in the export
+                im[..., 3] = np.where(cv2.resize(m.astype(np.uint8), (im.shape[1], im.shape[0]),
+                                                 interpolation=cv2.INTER_NEAREST) > 0, im[..., 3], 0)
+    else:
+        trimmed = [0.0] * len(masks)
     pr(0.45, "Carving the shape from the outlines")
     mc, mm = mirrored(cams, masks, [c.th for c in cams]) if symmetric else ([], [])
     V, N, st = surface(cams + mc, masks + mm, lo, hi, n=detail, miss=miss)
@@ -493,7 +572,9 @@ def build_from_angles(cutouts: Sequence[str], angles: Sequence[float], out_dir: 
         "photos": [Path(p).name for p in cutouts], "angles_given": [float(a) for a in angles],
         "angles": [round(c.th, 1) for c in cams], "heights": [round(c.el, 1) for c in cams],
         "outline_match": [round(s, 3) for s in score], "points": int(len(V)), "mirrored": n_m,
-        "turned_the_other_way": bool(flipped), "photos_with_parts_left_out": n_left}, indent=2))
+        "turned_the_other_way": bool(flipped), "photos_with_parts_left_out": n_left,
+        "lens": [round(c.f / max(c.w, c.h), 2) for c in cams],
+        "background_trimmed": [round(x, 3) for x in trimmed]}, indent=2))
     pr(1.0, "Done")
     return AngleBuild(str(out), [c.th for c in cams], [c.el for c in cams], score, int(len(V)), n_m)
 

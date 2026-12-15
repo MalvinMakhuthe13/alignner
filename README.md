@@ -59,6 +59,7 @@ On synthetic scenes with known cameras it recovers poses to <0.02 % of the scene
    - **Brush-ready (default)** — dense surface plus reliable sparse points, cleaned, evenly spaced to a size you pick (100k–800k) and with small holes closed: Brush starts from an even, object-shaped cloud and trains faster and cleaner
    - **Everything** — sparse + the full dense cloud
    - **Sparse only**
+   - **🖌️ Build the splat** — runs [Brush](https://github.com/ArthurBrussee/brush) for you, without its window: Alignner prepares the export (only if something changed), trains it in Brush on this computer's graphics, shows the time left, then brings the splat back with your photos and the splat side by side, a spin-round view, ⑦'s clean-up and downloads. Brush is found on its own (or use **Get Brush**, or paste where `brush_app` is; it's remembered). Same speed as running Brush yourself; what goes is the exporting, unzipping and opening in between. Pressing anything on the page while it trains stops Brush.
 
 ## Command line
 
@@ -69,7 +70,8 @@ python align.py photos out_colmap --dense --brush 300000   # even, gap-filled st
 python align.py photos out_colmap --dense --fill-hidden     # + fill the side nobody filmed → out_colmap_filled
 python -m src.complete any_colmap_folder filled_folder --preview top.jpg   # same, on any COLMAP folder
 python align.py car_photos out_colmap --object-first --fill-hidden   # several days / places / videos of one object
-# then open out_colmap (or *_filled) in Brush
+# then open out_colmap (or *_filled) in Brush, or let Alignner run it:
+python -m src.brush_run out_colmap --steps 30000      # trains in Brush, writes out_colmap_brush/brush_splat.ply
 ```
 
 ### Fill the side nobody filmed

@@ -425,6 +425,9 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
         # every photo is a whole side here: holding one out for scoring would leave that side unpainted
         hold_out = False
     train, test = split_views(len(scene.names), 8 if hold_out else 0)
+    # close-ups with a camera of their own are for Brush; here they're added below, onto the part they show
+    train = [i for i in train if not scene.names[i].startswith("closeup_")]
+    test = [i for i in test if not scene.names[i].startswith("closeup_")]
     info["train"], info["test"] = len(train), len(test)
     sp = make_splats(scene, train, sharpness=sharpness, view_colour=bool(info.get("shot_angles")),
                      progress=lambda f, m: pr(0.25 * f, m))
