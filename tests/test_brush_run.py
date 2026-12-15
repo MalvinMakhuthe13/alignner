@@ -171,3 +171,26 @@ def test_finds_a_brush_built_from_its_code():
     built.write_text(Path(FAKE).read_text())
     built.chmod(0o755)
     assert brush_run.find_brush() == str(built)
+
+
+def test_brush_can_start_from_alignners_own_splats(tmp_path):
+    import numpy as np
+    props = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2",
+             "rot_0", "rot_1", "rot_2", "rot_3"]
+    n = 1000
+    d = np.zeros((n, len(props)), np.float32)
+    d[:, :3] = np.random.default_rng(1).normal(size=(n, 3)); d[:, 6] = 2.0; d[:, 7:10] = -3.0; d[:, 10] = 1
+    head = "ply\nformat binary_little_endian 1.0\nelement vertex %d\n" % n + \
+        "".join(f"property float {p}\n" for p in props) + "end_header\n"
+    src = tmp_path / "alignner_splats.ply"; src.write_bytes(head.encode() + d.tobytes())
+    out = tmp_path / "start.ply"
+    assert brush_run.start_from_splats(str(src), str(out), keep=100) == 100
+    raw = out.read_bytes(); body = raw[raw.index(b"end_header\n") + 11:]
+    got = np.frombuffer(body, np.float32).reshape(100, len(props))
+    assert b"element vertex 100" in raw
+    assert np.allclose(got[:, 7], -3.0 + 0.5 * np.log(10), atol=1e-5)   # grown to cover the same surface
+    # and the staged folder holds only that one starting cloud
+    exp = tmp_path / "exp"; (exp / "images").mkdir(parents=True); (exp / "sparse" / "0").mkdir(parents=True)
+    (exp / "sparse_points.ply").write_text("x")
+    data = brush_run.stage(str(exp), str(tmp_path / "run"), start_ply=str(src))
+    assert sorted(p.name for p in data.glob("*.ply")) == ["start.ply"]

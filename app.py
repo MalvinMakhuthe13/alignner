@@ -845,8 +845,12 @@ def brush_settings() -> dict:
         clean = c2.toggle("Clean the splat afterwards", True, key="brush_clean",
                           help="Runs ⑦ on the result: needles trimmed, halos shrunk, haze and floaters removed. "
                                "The untouched splat is kept too.")
+        own = c2.toggle("Start from Alignner's own splats", True, key="brush_own",
+                        help="When ⑥ has made splats for this export, Brush starts from them instead of loose points. "
+                             "The car keeps its shape and colour, and Brush sharpens it, which matters most with "
+                             "few photos. Make them in ⑥ first.")
     return {"exe": ss.get("brush_exe"), "steps": BRUSH_LENGTHS[length], "max_resolution": res,
-            "hold_out": hold, "clean": clean}
+            "hold_out": hold, "clean": clean, "own": own}
 
 
 def build_in_brush(out_dir: Path, opts: dict) -> None:
@@ -858,9 +862,11 @@ def build_in_brush(out_dir: Path, opts: dict) -> None:
     bar = st.progress(0.0, "Starting Brush…")
     note = st.caption("Brush is training on this computer's graphics. Pressing anything on this page stops it.")
     try:
+        own = out_dir / "alignner_splats.ply"
         r = brush_run.train(str(out_dir), str(run_dir), exe=opts["exe"], steps=opts["steps"],
                             max_resolution=opts["max_resolution"], hold_out=opts["hold_out"],
-                            progress=lambda f, m: bar.progress(min(1.0, f), m))
+                            progress=lambda f, m: bar.progress(min(1.0, f), m),
+                            start_ply=str(own) if opts.get("own") and own.exists() else None)
     except brush_run.BrushError as e:
         bar.empty(); note.empty()
         st.error(str(e))

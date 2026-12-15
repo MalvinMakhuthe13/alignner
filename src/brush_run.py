@@ -155,13 +155,45 @@ def inspect(exe: str) -> BrushInfo:
 
 
 # ───────────────────────────────────────────── the folder Brush trains on
-def stage(export_dir: str, run_dir: str) -> Path:
+def start_from_splats(splat_ply: str, out_ply: str, keep: int = 80_000) -> int:
+    """A starting cloud for Brush from Alignner's own splats: the shape they already hold, thinned to `keep`
+    (picked by opacity, the kept ones grown to cover the same surface). Brush then sharpens rather than guesses."""
+    import numpy as np
+    with open(splat_ply, "rb") as f:
+        head = b""
+        while True:
+            line = f.readline()
+            if not line:
+                raise BrushError("Alignner's splat file looks cut short.")
+            head += line
+            if line.strip() == b"end_header":
+                break
+        lines = head.decode("ascii", "replace").splitlines()
+        n = int(next(l for l in lines if l.startswith("element vertex")).split()[-1])
+        props = [l.split()[-1] for l in lines if l.startswith("property")]
+        if any(l.startswith("property") and l.split()[1] not in ("float", "float32") for l in lines):
+            raise BrushError("Alignner's splat file isn't in the usual layout.")
+        data = np.frombuffer(f.read(n * 4 * len(props)), np.float32).reshape(n, len(props)).copy()
+    if n > keep and "opacity" in props:
+        w = 1.0 / (1.0 + np.exp(-data[:, props.index("opacity")].astype(np.float64)))
+        idx = np.random.default_rng(0).choice(n, keep, replace=False, p=w / w.sum())
+        data = data[np.sort(idx)]
+        for s in ("scale_0", "scale_1", "scale_2"):
+            if s in props:
+                data[:, props.index(s)] += 0.5 * np.log(n / keep)
+    out = "\n".join(f"element vertex {len(data)}" if l.startswith("element vertex") else l for l in lines) + "\n"
+    Path(out_ply).write_bytes(out.encode("ascii") + data.astype("<f4").tobytes())
+    return len(data)
+
+
+def stage(export_dir: str, run_dir: str, start_ply: Optional[str] = None) -> Path:
     """A clean copy of the export for Brush: images/, sparse/ and masks/ only.
 
     Brush treats any .ply in the folder as its starting cloud (newer builds pick the
     last one by name, which would be sparse_points.ply, not the Brush-ready cloud).
     Without them it starts from sparse/0/points3D, where Alignner already put the
-    starting points chosen in ⑤. Photos are linked, not copied, where the disk allows.
+    starting points chosen in ⑤. With start_ply (Alignner's own splats) it starts from those instead.
+    Photos are linked, not copied, where the disk allows.
     """
     src, dst = Path(export_dir), Path(run_dir) / "data"
     if not (src / "sparse" / "0").is_dir() or not (src / "images").is_dir():
@@ -181,6 +213,8 @@ def stage(export_dir: str, run_dir: str) -> Path:
                     os.link(f, out)
                 except OSError:
                     shutil.copy2(f, out)
+    if start_ply:
+        start_from_splats(start_ply, str(dst / "start.ply"))
     return dst
 
 
@@ -226,7 +260,8 @@ def _fmt(sec: float) -> str:
 
 def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: int = 30_000,
           max_resolution: int = 1920, hold_out: bool = False, progress: Optional[Progress] = None,
-          should_stop: Optional[Callable[[], bool]] = None, poll: float = 0.5) -> BrushResult:
+          should_stop: Optional[Callable[[], bool]] = None, poll: float = 0.5,
+          start_ply: Optional[str] = None) -> BrushResult:
     """Train the export in Brush, without its window, and return the finished splat."""
     p = progress or (lambda f, m: None)
     exe = exe or find_brush()
@@ -239,7 +274,7 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     if out.exists():
         shutil.rmtree(out)
     p(0.0, "Getting the photos ready for Brush…")
-    data = stage(export_dir, str(run))
+    data = stage(export_dir, str(run), start_ply=start_ply)
     cmd = build_command(info, str(data), str(out), steps=steps, max_resolution=max_resolution,
                         eval_every_nth_photo=8 if hold_out else 0)
     env = dict(os.environ, RUST_LOG="warn,brush_cli=info,brush_process=info,brush_dataset=info", NO_COLOR="1")
