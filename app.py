@@ -203,6 +203,31 @@ def section_marker(**kw):
     return _section_marker(**kw)
 
 
+_mask_brush = None
+
+
+def mask_brush(**kw):
+    """Paint what stays (green) and what goes (red) on a photo's cut-out (components/mask_brush)."""
+    global _mask_brush
+    if _mask_brush is None:
+        import streamlit.components.v1 as components
+        _mask_brush = components.declare_component(
+            "mask_brush", path=str(Path(__file__).parent / "components" / "mask_brush"))
+    return _mask_brush(**kw)
+
+
+def _data_url(img: np.ndarray, ext: str = ".jpg") -> str:
+    import base64
+    ok, buf = cv2.imencode(ext, img, [cv2.IMWRITE_JPEG_QUALITY, 88] if ext == ".jpg" else [])
+    kind = "jpeg" if ext == ".jpg" else "png"
+    return f"data:image/{kind};base64," + base64.b64encode(buf.tobytes()).decode() if ok else ""
+
+
+def photo_strokes(path: str) -> list:
+    """The brush strokes painted on a photo so far, in the photo's own pixels."""
+    return (ss.get("photo_strokes") or {}).get(path) or []
+
+
 _splat_studio = None
 
 
@@ -525,7 +550,7 @@ def photo_box_picker(paths) -> None:
     h_, w_ = img.shape[:2]
     full_w, full_h = round(w_ / s), round(h_ / s)
     fig = go.Figure(go.Image(z=img))
-    if path in drawn:
+    if drawn.get(path) is not None:
         from src.masking import is_lasso
         sh_ = drawn[path]
         if is_lasso(sh_):
@@ -557,25 +582,73 @@ def photo_box_picker(paths) -> None:
                   help="Keeps what you drew for this photo and shows the cut-out below"):
         drawn[path] = shape
         st.rerun()
+    strokes_all = ss.setdefault("photo_strokes", {})
     if b2_.button("Remove", disabled=path not in drawn, key="pbox_del"):
         drawn.pop(path, None)
+        strokes_all.pop(path, None)
         st.rerun()
     if b3_.button("Clear all", disabled=not drawn, key="pbox_clear"):
         drawn.clear()
+        strokes_all.clear()
         st.rerun()
-    if path in drawn:
+    crc = zlib.crc32(path.encode())
+    own_alpha = pb._own_alpha(path, 900) is not None
+    rgba = None
+    if path in drawn or own_alpha:
         cache = ss.setdefault("pbox_cuts", {})
-        ck = (path, repr(drawn[path]))
+        strokes = photo_strokes(path)
+        ck = (path, repr(drawn.get(path)), len(strokes), repr(strokes[-1:]))
         if ck not in cache:
             with st.spinner("Cutting it out…"):
-                cache[ck] = pb.cutout(path, drawn[path])
+                cache[ck] = pb.cutout(path, drawn.get(path), strokes=strokes or None)
         rgba = cache[ck]
         if rgba is None:
-            st.warning("Nothing could be cut out from that. Draw a little wider round it and try again.")
+            st.warning("Nothing could be cut out from that. Draw a little wider round it, or paint the object "
+                       "green with the brush below, and try again.")
         else:
-            st.image(pb.on_checks(rgba), caption="The cut-out that will be lined up (checks = left out)", **FULL)
+            st.image(pb.on_checks(rgba), caption="The cut-out that will be lined up (checks = left out)"
+                     + (f" · {len(strokes)} brush stroke{'s' if len(strokes) != 1 else ''}" if strokes else ""), **FULL)
             st.download_button("⬇️ Download this cut-out (.png)", pb.png_bytes(rgba),
-                               f"{Path(path).stem}_cutout.png", "image/png", key=f"pbox_dl_{zlib.crc32(path.encode())}")
+                               f"{Path(path).stem}_cutout.png", "image/png", key=f"pbox_dl_{crc}")
+            if own_alpha and path not in drawn:
+                drawn[path] = None                   # already a cut-out: counts as cut out
+    with st.expander("🖌️ Fix the cut-out with the brush" + (" (in use)" if photo_strokes(path) else ""),
+                     expanded=bool(photo_strokes(path))):
+        st.caption("Paint green over what must stay and red over what must go (building, floor, people), then "
+                   "press Apply. Alignner cuts the photo out again: your strokes are certain, the rest follows "
+                   "colour and edges, and only the parts your strokes touch change. A few strokes per photo are "
+                   "usually enough; paint again and Apply again to fix what's left. Works without a box too: "
+                   "paint the object green.")
+        mask_img = None
+        if rgba is not None:
+            mask_img = _data_url(np.where(rgba[..., 3] > 127, 255, 0).astype(np.uint8), ".png")
+        ev_ = mask_brush(image=_data_url(img[:, :, ::-1]), mask=mask_img, key=f"brush_{crc}", default=None)
+        seen = ss.setdefault("photo_stroke_ids", set())
+        if ev_ and ev_.get("id") and ev_["id"] not in seen and ev_.get("key") == f"brush_{crc}":
+            seen.add(ev_["id"])
+            new_ = pb.strokes_to_photo(ev_.get("strokes") or [], s)
+            if new_:
+                strokes_all.setdefault(path, []).extend(new_)
+                ss.setdefault("photo_stroke_groups", {}).setdefault(path, []).append(len(new_))
+                if path not in drawn:
+                    drawn[path] = None           # brush alone: the strokes say what the object is
+                st.rerun()
+        u1_, u2_ = st.columns(2)
+        groups = ss.setdefault("photo_stroke_groups", {}).get(path) or []
+        if u1_.button("↶ Undo the last Apply", disabled=not groups, key=f"brush_undo_{crc}"):
+            k_ = groups.pop()
+            del strokes_all[path][-k_:]
+            if not strokes_all[path]:
+                strokes_all.pop(path)
+                if drawn.get(path, 0) is None and not own_alpha:
+                    drawn.pop(path, None)
+            st.rerun()
+        if u2_.button("Clear the brush strokes", disabled=not photo_strokes(path), key=f"brush_clear_{crc}"):
+            strokes_all.pop(path, None)
+            ss["photo_stroke_groups"].pop(path, None)
+            if drawn.get(path, 0) is None and not own_alpha:
+                drawn.pop(path, None)
+            st.rerun()
     if drawn:
         st.caption(f"Cut out on {len(drawn)} photo{'s' if len(drawn) != 1 else ''}: "
                    + ", ".join(Path(k_).name for k_ in drawn))
@@ -732,7 +805,8 @@ def shot_angle_panel(paths) -> None:
             cut_paths = []
             for x in full:
                 im = cv2.imread(x)
-                rgba = pb.cutout(x, drawn[x], side=max(im.shape[:2]) if im is not None else 900)
+                rgba = pb.cutout(x, drawn[x], side=max(im.shape[:2]) if im is not None else 900,
+                                 strokes=photo_strokes(x) or None)
                 if rgba is None:
                     raise ValueError(f"Nothing could be cut out of {Path(x).name}. Draw round it again.")
                 cp_ = work / "cuts" / (Path(x).stem + ".png")
@@ -752,8 +826,8 @@ def shot_angle_panel(paths) -> None:
                     im = cv2.imread(k_)
                     if im is None:
                         continue
-                    if shape_ is not None:                     # its own cut-out keeps only the part
-                        rgba = pb.cutout(k_, shape_, side=max(im.shape[:2]))
+                    if shape_ is not None or photo_strokes(k_):  # its own cut-out keeps only the part
+                        rgba = pb.cutout(k_, shape_, side=max(im.shape[:2]), strokes=photo_strokes(k_) or None)
                         if rgba is not None:
                             im = np.dstack([rgba[..., :3][..., ::-1], rgba[..., 3]])
                     f_ = f"closeups/{Path(k_).stem}.png"

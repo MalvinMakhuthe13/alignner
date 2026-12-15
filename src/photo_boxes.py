@@ -254,5 +254,5 @@ def for_alignment(drawn: Dict[str, Shape], other: Dict[str, Box], paths: Sequenc
     keep = set(paths)
     out = {p: tuple(b) for p, b in (other or {}).items() if p in keep}
     out.update({p: (list(map(tuple, b)) if len(b) != 4 or not all(isinstance(v, (int, float)) for v in b)
-                    else tuple(b)) for p, b in (drawn or {}).items() if p in keep})
+                    else tuple(b)) for p, b in (drawn or {}).items() if p in keep and b is not None})
     return out

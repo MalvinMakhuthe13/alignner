@@ -93,3 +93,29 @@ def test_nothing_to_cut_gives_none(tmp_path):
 def test_lassos_go_to_the_alignment_as_lassos():
     got = pb.for_alignment({"a.png": [(1, 1), (9, 1), (9, 9)]}, {"b.png": (0, 0, 4, 4)}, ["a.png", "b.png"])
     assert got == {"a.png": [(1, 1), (9, 1), (9, 9)], "b.png": (0, 0, 4, 4)}
+
+
+def test_red_strokes_take_out_what_the_box_let_in(tmp_path):
+    p = _two_things(tmp_path)
+    box = (40, 60, 380, 240)                                   # round both things
+    before = pb.cutout(p, box)[:, :, 3] > 0
+    assert before[150, 300]                                    # the rectangle came along
+    red = [{"keep": False, "r": 12, "pts": [[270, 120], [340, 120], [340, 180], [270, 180]]}]
+    after = pb.cutout(p, box, strokes=red)[:, :, 3] > 0
+    assert not after[150, 300] and after[150, 120]             # rectangle gone, circle kept
+
+
+def test_green_strokes_alone_cut_the_object_out(tmp_path):
+    p = _two_things(tmp_path)
+    green = [{"keep": True, "r": 10, "pts": [[90, 150], [150, 150], [120, 120], [120, 180]]}]
+    a = pb.cutout(p, None, strokes=green)[:, :, 3] > 0
+    assert a[150, 120] and not a[150, 300] and not a[10, 10]
+
+
+def test_strokes_come_back_in_the_photos_own_pixels():
+    s = pb.strokes_to_photo([{"keep": True, "r": 8, "pts": [[50, 100]]}, {"keep": False, "pts": []}], 0.5)
+    assert s == [{"keep": True, "r": 16.0, "pts": [[100.0, 200.0]]}]
+
+
+def test_a_photo_cut_out_with_the_brush_alone_is_left_to_the_strokes():
+    assert pb.for_alignment({"a.png": None, "b.png": (0, 0, 4, 4)}, {}, ["a.png", "b.png"]) == {"b.png": (0, 0, 4, 4)}
