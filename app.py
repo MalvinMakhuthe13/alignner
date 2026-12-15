@@ -588,10 +588,10 @@ def shot_angle_panel(paths) -> None:
         cboxes.pop(k_)
     if close and full:
         st.markdown("**Put each close-up on a full shot**")
-        st.caption("Pick the full shot that shows the same part, then drag a box round that part on it. Alignner "
-                   "matches the close-up into the box and adds its detail to the splat, for when you zoom in. A "
-                   "close-up shot from a very different angle or light may not match; it is then left out rather "
-                   "than smeared on.")
+        st.caption("Alignner finds where each close-up sits on the object by itself, gives it a camera angle of "
+                   "its own (so Brush trains on it too) and adds its detail to the part it shows. Only if one "
+                   "isn't found, pick the full shot that shows the same part and drag a box round that part. A "
+                   "close-up that still doesn't match is left out rather than smeared on.")
         c1_, c2_ = st.columns(2)
         cp = c1_.selectbox("Close-up", close, format_func=lambda x: ("✓ " if x in cboxes else "") + Path(x).name,
                            key="cu_pick")
@@ -705,9 +705,10 @@ def shot_angle_panel(paths) -> None:
             b = build_from_angles(cut_paths, [angs[x] for x in full], str(out), symmetric=mirror,
                                   leave_out=left, progress=lambda f, m: bar.progress(min(1.0, f), m))
             spec = []
-            if cboxes:
+            if close:
                 (out / "closeups").mkdir(exist_ok=True)
-                for k_, (on_, box_) in cboxes.items():
+                for k_ in close:
+                    on_, box_ = cboxes.get(k_, (None, None))
                     shape_ = drawn.get(k_)
                     im = cv2.imread(k_)
                     if im is None:
@@ -718,10 +719,14 @@ def shot_angle_panel(paths) -> None:
                             im = np.dstack([rgba[..., :3][..., ::-1], rgba[..., 3]])
                     f_ = f"closeups/{Path(k_).stem}.png"
                     cv2.imwrite(str(out / f_), im)
-                    spec.append({"file": f_, "on": f"{full.index(on_):02d}_{Path(on_).stem}.png",
-                                 "box": [float(v) for v in box_]})
+                    spec.append({"file": f_, "on": f"{full.index(on_):02d}_{Path(on_).stem}.png" if on_ else None,
+                                 "box": [float(v) for v in box_] if box_ else None})
                 (out / "closeups.json").write_text(json.dumps(spec, indent=2))
-            report = {"images": len(full) + b.mirrored, "points": b.points, "undistorted": False,
+                from src.closeup_place import pose_closeups
+                cu_rep = pose_closeups(str(out), progress=lambda f, m: bar.progress(min(1.0, f), m))
+            else:
+                cu_rep = []
+            report = {"images": len(full) + b.mirrored + sum(1 for r_ in cu_rep if r_.get("camera")), "points": b.points, "undistorted": False,
                       "shot_angles": json.loads((out / "shot_angles.json").read_text())}
             (out / "alignner_report.json").write_text(json.dumps(report, indent=2))
             ss["out_dir"] = str(out)
@@ -731,7 +736,8 @@ def shot_angle_panel(paths) -> None:
             ss.pop("export_brush", None); ss.pop("export_dense", None)
             ss["angle_result"] = {"angles": b.angles, "heights": b.heights, "match": b.match,
                                   "names": [Path(x).name for x in full], "mirrored": b.mirrored,
-                                  "closeups": len(spec), "top": angle_preview(str(out), str(work / "top.jpg"))}
+                                  "closeups": len(spec), "closeup_cameras": [r_ for r_ in cu_rep],
+                                  "top": angle_preview(str(out), str(work / "top.jpg"))}
         except ValueError as e:
             st.error(str(e))
     res = ss.get("angle_result")
@@ -753,6 +759,11 @@ def shot_angle_panel(paths) -> None:
         elif any(m_ < 0.9 for m_ in res["match"]):
             st.info("Some outlines don't quite agree. If a cut-out still holds background (a building, the floor, "
                     "a shadow), draw it again: with this few photos that background becomes part of the car.")
+        if res.get("closeup_cameras"):
+            got = [r_ for r_ in res["closeup_cameras"] if r_.get("camera")]
+            st.caption(f"Close-ups with a camera angle of their own: {len(got)} of {len(res['closeup_cameras'])}. "
+                       + " · ".join(f"{Path(r_['file']).name}: " + ("placed" if r_.get("camera") else r_.get("note", ""))
+                                    for r_ in res["closeup_cameras"]))
         if res.get("top") and Path(res["top"]).exists():
             st.image(res["top"], caption="From above: the shape, your cameras (green), mirrored ones (magenta)", width=420)
 
