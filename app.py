@@ -228,6 +228,96 @@ def photo_strokes(path: str) -> list:
     return (ss.get("photo_strokes") or {}).get(path) or []
 
 
+def auto_mask(path: str) -> Optional[np.ndarray]:
+    """The automatic cut-out of a photo (1 = subject), if it has one."""
+    f = (ss.get("photo_auto") or {}).get(path)
+    if not f or not Path(f).exists():
+        return None
+    m = cv2.imread(f, cv2.IMREAD_GRAYSCALE)
+    return None if m is None else (m > 127).astype(np.uint8)
+
+
+def finished_cutouts(paths) -> dict:
+    """The cut-outs you finished (automatic, or touched up with the brush) as masks, for lining
+    up: those photos are used exactly as you see them."""
+    from src import photo_boxes as pb
+    drawn = ss.get("photo_boxes") or {}
+    out = {}
+    for p in paths:
+        base = auto_mask(p)
+        if base is None and not photo_strokes(p):
+            continue
+        rgba = pb.cutout(p, drawn.get(p), side=1600, strokes=photo_strokes(p) or None, base=base)
+        if rgba is not None and (rgba[..., 3] > 127).any():
+            out[p] = (rgba[..., 3] > 127).astype(np.uint8)
+    return out
+
+
+def auto_cut_panel(paths) -> None:
+    """Cut the subject out of every photo by itself: camera stayed put, or walked round it."""
+    from src import auto_cut
+    auto = ss.setdefault("photo_auto", {})
+    drawn = ss.setdefault("photo_boxes", {})
+    with st.expander("✨ Cut out every photo automatically" + (f" ({len(auto)} done)" if auto else ""),
+                     expanded=False):
+        st.caption("No drawing needed. Alignner finds the subject on its own, then you check each photo below "
+                   "and fix what it got wrong with the brush.")
+        still = st.radio(
+            "How was it shot?", ["The camera stayed put and the subject moved", "I walked round the subject"],
+            key="autocut_how",
+            help="Camera stayed put: a car driving past, a turntable, someone walking through. What every "
+                 "photo shares is the background; what changes is the subject, and its shadow is left out.\n\n"
+                 "Walked round: a 360 of a car. The photos are lined up first; the subject is what every "
+                 "camera points at, without the floor under it.").startswith("The camera")
+        bg_file = None
+        if still:
+            bg_file = st.file_uploader(
+                "A photo of the empty scene (optional)", type=["jpg", "jpeg", "png", "webp"], key="autocut_bg",
+                help="Needed for a turntable or anything that never moves out of the middle of the picture. "
+                     "Without it, the subject has to move across the picture between photos.")
+        a1_, a2_ = st.columns(2)
+        if a1_.button(f"✨ Cut out {len(paths)} photo{'s' if len(paths) != 1 else ''}", type="primary",
+                      key="autocut_go", disabled=len(paths) < (1 if bg_file else 3), **FULL):
+            out_dir = Path(ss["workdir"]) / "auto_cut"
+            shutil.rmtree(out_dir, ignore_errors=True); out_dir.mkdir(parents=True)
+            bar = st.progress(0.0)
+            bgp = None
+            if bg_file is not None:
+                bgp = str(out_dir / ("empty_scene" + Path(bg_file.name).suffix.lower()))
+                Path(bgp).write_bytes(bg_file.getvalue())
+            prog = lambda f, m: bar.progress(min(1.0, max(0.0, float(f))), m)
+            try:
+                masks = (auto_cut.still_camera(paths, prog, background=bgp) if still
+                         else auto_cut.walk_around(paths, prog))
+            except (ValueError, RuntimeError) as e:
+                masks = {}
+                st.error(str(e))
+            for p_ in [p_ for p_, v_ in drawn.items() if v_ is None and p_ in auto]:
+                drawn.pop(p_)                    # last run's: replaced below
+            auto.clear()
+            for p_, m_ in masks.items():
+                if m_ is None or not m_.any():
+                    continue
+                f_ = out_dir / f"{zlib.crc32(p_.encode()):08x}.png"
+                cv2.imwrite(str(f_), m_.astype(np.uint8) * 255)
+                auto[p_] = str(f_)
+                drawn.setdefault(p_, None)       # counts as cut out
+            ss.pop("pbox_cuts", None)
+            if masks:
+                miss = len(paths) - len(auto)
+                ss["autocut_note"] = (f"Cut out {len(auto)} of {len(paths)} photos"
+                                      + (f"; {miss} found nothing (draw round those or paint them)" if miss else "")
+                                      + ". Check each one below and fix it with the brush if needed.")
+                st.rerun()
+        if a2_.button("Remove the automatic cut-outs", disabled=not auto, key="autocut_clear", **FULL):
+            for p_ in [p_ for p_, v_ in drawn.items() if v_ is None and p_ in auto and not photo_strokes(p_)]:
+                drawn.pop(p_)
+            auto.clear(); ss.pop("pbox_cuts", None); ss.pop("autocut_note", None)
+            st.rerun()
+        if ss.get("autocut_note") and auto:
+            st.caption(ss["autocut_note"])
+
+
 _splat_studio = None
 
 
@@ -540,6 +630,7 @@ def photo_box_picker(paths) -> None:
                "a wheel), then press *Cut it out* to see what will be lined up. One photo per setup is often "
                "enough. If a photo comes back *not found*, cut that one out too; when the photos are far "
                "apart (a turntable, a few angles, close-ups), cut out every one.")
+    auto_cut_panel(paths)
     pick = st.selectbox("Photo", names, key="pbox_pick",
                         format_func=lambda n: ("✓ " if paths[names.index(n)] in drawn else "") + n)
     path = paths[names.index(pick)]
@@ -586,27 +677,31 @@ def photo_box_picker(paths) -> None:
     if b2_.button("Remove", disabled=path not in drawn, key="pbox_del"):
         drawn.pop(path, None)
         strokes_all.pop(path, None)
+        (ss.get("photo_auto") or {}).pop(path, None)
         st.rerun()
     if b3_.button("Clear all", disabled=not drawn, key="pbox_clear"):
         drawn.clear()
         strokes_all.clear()
+        (ss.get("photo_auto") or {}).clear()
         st.rerun()
     crc = zlib.crc32(path.encode())
     own_alpha = pb._own_alpha(path, 900) is not None
+    auto_ = auto_mask(path)
     rgba = None
-    if path in drawn or own_alpha:
+    if path in drawn or own_alpha or auto_ is not None:
         cache = ss.setdefault("pbox_cuts", {})
         strokes = photo_strokes(path)
-        ck = (path, repr(drawn.get(path)), len(strokes), repr(strokes[-1:]))
+        ck = (path, repr(drawn.get(path)), len(strokes), repr(strokes[-1:]), (ss.get("photo_auto") or {}).get(path))
         if ck not in cache:
             with st.spinner("Cutting it out…"):
-                cache[ck] = pb.cutout(path, drawn.get(path), strokes=strokes or None)
+                cache[ck] = pb.cutout(path, drawn.get(path), strokes=strokes or None, base=auto_)
         rgba = cache[ck]
         if rgba is None:
             st.warning("Nothing could be cut out from that. Draw a little wider round it, or paint the object "
                        "green with the brush below, and try again.")
         else:
             st.image(pb.on_checks(rgba), caption="The cut-out that will be lined up (checks = left out)"
+                     + (" · found automatically" if auto_ is not None and drawn.get(path) is None else "")
                      + (f" · {len(strokes)} brush stroke{'s' if len(strokes) != 1 else ''}" if strokes else ""), **FULL)
             st.download_button("⬇️ Download this cut-out (.png)", pb.png_bytes(rgba),
                                f"{Path(path).stem}_cutout.png", "image/png", key=f"pbox_dl_{crc}")
@@ -640,13 +735,13 @@ def photo_box_picker(paths) -> None:
             del strokes_all[path][-k_:]
             if not strokes_all[path]:
                 strokes_all.pop(path)
-                if drawn.get(path, 0) is None and not own_alpha:
+                if drawn.get(path, 0) is None and not own_alpha and auto_ is None:
                     drawn.pop(path, None)
             st.rerun()
         if u2_.button("Clear the brush strokes", disabled=not photo_strokes(path), key=f"brush_clear_{crc}"):
             strokes_all.pop(path, None)
             ss["photo_stroke_groups"].pop(path, None)
-            if drawn.get(path, 0) is None and not own_alpha:
+            if drawn.get(path, 0) is None and not own_alpha and auto_ is None:
                 drawn.pop(path, None)
             st.rerun()
     if drawn:
@@ -806,7 +901,7 @@ def shot_angle_panel(paths) -> None:
             for x in full:
                 im = cv2.imread(x)
                 rgba = pb.cutout(x, drawn[x], side=max(im.shape[:2]) if im is not None else 900,
-                                 strokes=photo_strokes(x) or None)
+                                 strokes=photo_strokes(x) or None, base=auto_mask(x))
                 if rgba is None:
                     raise ValueError(f"Nothing could be cut out of {Path(x).name}. Draw round it again.")
                 cp_ = work / "cuts" / (Path(x).stem + ".png")
@@ -826,8 +921,9 @@ def shot_angle_panel(paths) -> None:
                     im = cv2.imread(k_)
                     if im is None:
                         continue
-                    if shape_ is not None or photo_strokes(k_):  # its own cut-out keeps only the part
-                        rgba = pb.cutout(k_, shape_, side=max(im.shape[:2]), strokes=photo_strokes(k_) or None)
+                    if shape_ is not None or photo_strokes(k_) or auto_mask(k_) is not None:  # its own cut-out keeps only the part
+                        rgba = pb.cutout(k_, shape_, side=max(im.shape[:2]), strokes=photo_strokes(k_) or None,
+                                         base=auto_mask(k_))
                         if rgba is not None:
                             im = np.dstack([rgba[..., :3][..., ::-1], rgba[..., 3]])
                     f_ = f"closeups/{Path(k_).stem}.png"
@@ -1532,6 +1628,7 @@ with t_align:
                 shutil.rmtree(cut_dir, ignore_errors=True)
                 try:
                     of = object_first(paths, str(cut_dir), boxes={k_: v_ for k_, v_ in sec_boxes.items() if k_ in paths} or None,
+                                      fixed=finished_cutouts(paths) or None,
                                       progress=lambda f, m: prog(0.5 * f, "Finding the object: " + m))
                     contact_sheet(of, str(cut_dir / "_cutouts.jpg"))
                     ss["object_first"] = {"summary": of.summary(), "sheet": str(cut_dir / "_cutouts.jpg"),

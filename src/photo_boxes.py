@@ -208,10 +208,11 @@ def _own_alpha(path: str, side: int) -> Optional[np.ndarray]:
 
 
 def cutout(path: str, shape: Optional[Shape], side: int = 900,
-           strokes: Optional[Sequence[Stroke]] = None) -> Optional[np.ndarray]:
+           strokes: Optional[Sequence[Stroke]] = None, base: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
     """The object cut out of the photo from your box or lasso (or the photo's own
     transparency when it is already a cut-out), touched up with your brush strokes, as it
     will be used for lining up: RGBA at shown size (transparent where it is left out).
+    base: a mask made another way (the automatic cut-out), used when nothing is drawn.
     None if nothing could be cut."""
     from .masking import grabcut_shape
     img, s = shown(path, side)
@@ -224,6 +225,9 @@ def cutout(path: str, shape: Optional[Shape], side: int = 900,
             m = grabcut_shape(bgr, shape, s)
         except (ValueError, cv2.error):
             m = None
+    if (m is None or not m.any()) and base is not None and base.any():
+        m = (cv2.resize(base.astype(np.uint8) * 255, (img.shape[1], img.shape[0]),
+                        interpolation=cv2.INTER_LINEAR) > 127).astype(np.uint8)
     if m is None or not m.any():
         m = _own_alpha(path, side)
     if strokes:

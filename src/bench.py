@@ -239,10 +239,13 @@ def run_cutouts(spec: dict, root: Path, work: Path, base: Optional[Path], pr) ->
     truth_dir = root / spec["truth"]
     t0 = time.time()
     method = spec.get("method", "still_camera")
+    opts = dict(spec.get("options", {}))
+    if opts.get("background"):
+        opts["background"] = str(root / opts["background"])
     if method == "still_camera":
-        masks = auto_cut.still_camera(imgs, progress=pr, **spec.get("options", {}))
+        masks = auto_cut.still_camera(imgs, progress=pr, **opts)
     elif method == "walk_around":
-        masks = auto_cut.walk_around(imgs, progress=pr, **spec.get("options", {}))
+        masks = auto_cut.walk_around(imgs, progress=pr, **opts)
     else:
         raise ValueError(f"unknown cut-out method {method!r}")
     secs = time.time() - t0

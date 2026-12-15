@@ -45,3 +45,33 @@ def test_painting_cuts_the_photo_out_and_undo_takes_it_back(tmp_path, monkeypatc
     at = undo.click().run()
     assert not at.exception
     assert p not in at.session_state["photo_strokes"] and p not in at.session_state["photo_boxes"]
+
+
+def test_automatic_cutout_from_a_still_camera_in_the_app(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    rng = np.random.default_rng(2)
+    bg = cv2.resize(rng.integers(60, 200, (30, 40, 3)).astype(np.uint8), (400, 300), interpolation=cv2.INTER_CUBIC)
+    paths = []
+    for i in range(5):
+        img = bg.copy()
+        cv2.rectangle(img, (20 + 60 * i, 120), (120 + 60 * i, 220), (30, 30, 220), -1)
+        p = tmp_path / f"s{i}.png"; cv2.imwrite(str(p), img); paths.append(str(p))
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300)
+    at.session_state["inputs"] = paths
+    at.session_state["workdir"] = str(tmp_path / "work")
+    at.session_state["by_angle"] = True
+    at.session_state["thumbs"] = {}
+    at = at.run()
+    assert not at.exception, at.exception
+    go = [b for b in at.button if b.label.startswith("✨ Cut out 5 photos")][0]
+    at = go.click().run()
+    assert not at.exception, at.exception
+    auto = at.session_state["photo_auto"]
+    assert set(auto) == set(paths)
+    assert all(p in at.session_state["photo_boxes"] for p in paths)    # all count as cut out
+    m = cv2.imread(auto[paths[2]], cv2.IMREAD_GRAYSCALE) > 127
+    assert m[170, 190] and not m[20, 20]
+    clear = [b for b in at.button if b.label == "Remove the automatic cut-outs"][0]
+    at = clear.click().run()
+    assert not at.exception
+    assert not at.session_state["photo_auto"] and not at.session_state["photo_boxes"]
