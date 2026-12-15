@@ -17,7 +17,7 @@ from pathlib import Path
 OLD = os.environ.get("FAKE_BRUSH_STYLE") == "old"
 STEPS = "--total-steps" if OLD else "--total-train-iters"
 FLAGS = [STEPS, "--max-resolution", "--eval-split-every", "--eval-every", "--export-every", "--export-path",
-         "--export-name", "--with-viewer", "--sh-degree"]
+         "--export-name", "--with-viewer"]
 
 
 def points(data: Path):
@@ -48,9 +48,17 @@ def main(a):
         print("Brush - universal splats\n\nUsage: brush_app [OPTIONS] [PATH_OR_URL]\n\nOptions:")
         for f in FLAGS:
             print(f"      {f} <VALUE>")
+        print("\nModel Options:\n      --sh-degree <SH_DEGREE>\n          SH degree of splats\n\n"
+              "          [default: 3]\n\nRefine options:\n      --max-splats <MAX_SPLATS>\n"
+              "          Max nr. of splats\n\n          [default: 10000000]\n")
         return 0
     if "--version" in a:
         print("brush_app 0.3.0" if OLD else "brush_app 1.0.0")
+        return 0
+    if not a:                                   # the app with its window, nothing loaded
+        if os.environ.get("FAKE_BRUSH_RECORD"):
+            Path(os.environ["FAKE_BRUSH_RECORD"]).write_text(json.dumps({"args": a, "cwd": os.getcwd()}))
+        time.sleep(30)
         return 0
     opt = {a[i]: a[i + 1] for i in range(1, len(a) - 1) if a[i].startswith("--") and not a[i + 1].startswith("--")}
     if STEPS not in opt:
@@ -82,6 +90,8 @@ def main(a):
     if "--eval-split-every" in opt:
         print(f"[INFO  brush_cli] Eval iter {steps}: PSNR 27.5, ssim 0.91", flush=True)
     print("[INFO  brush_cli] Done training! Took 1s.", flush=True)
+    if "--with-viewer" in a:                    # the window stays open until the person closes it
+        time.sleep(30)
     return 0
 
 

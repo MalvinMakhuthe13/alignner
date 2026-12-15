@@ -194,3 +194,47 @@ def test_brush_can_start_from_alignners_own_splats(tmp_path):
     (exp / "sparse_points.ply").write_text("x")
     data = brush_run.stage(str(exp), str(tmp_path / "run"), start_ply=str(src))
     assert sorted(p.name for p in data.glob("*.ply")) == ["start.ply"]
+
+
+def test_every_brush_setting_is_offered_and_only_changes_are_passed(monkeypatch):
+    info = brush_run.inspect(FAKE)
+    opts = {o.flag: o for o in brush_run.options(info)}
+    assert set(opts) == {"--sh-degree", "--max-splats"}            # Alignner's own controls aren't offered twice
+    assert opts["--sh-degree"].default == "3" and opts["--sh-degree"].group == "Model Options"
+    args = brush_run.changed_args(list(opts.values()), {"--sh-degree": "3", "--max-splats": "500000", "--nope": "1"})
+    assert args == ["--max-splats", "500000"]
+
+
+def test_brushs_window_can_be_watched_and_stays_open(tmp_path, monkeypatch):
+    rec = tmp_path / "record.json"
+    monkeypatch.setenv("FAKE_BRUSH_RECORD", str(rec))
+    exp = make_export(tmp_path)
+    t0 = time.time()
+    r = brush_run.train(str(exp), str(tmp_path / "run"), exe=FAKE, steps=2000, poll=0.01, viewer=True,
+                        extra=["--sh-degree", "1"])
+    assert time.time() - t0 < 20                                    # doesn't wait for the window to be closed
+    assert Path(r.ply).exists() and r.steps == 2000
+    a = json.loads(rec.read_text())["args"]
+    assert "--with-viewer" in a and a[a.index("--sh-degree") + 1] == "1"
+    import subprocess
+    left = subprocess.run(["pgrep", "-f", "fake_brush.py.*--with-viewer"], capture_output=True, text=True).stdout.split()
+    assert left                                                     # the window was left open
+    for pid in left:
+        os.kill(int(pid), 15)
+
+
+def test_opens_the_brush_app_itself_with_the_photos_ready(tmp_path, monkeypatch):
+    rec = tmp_path / "record.json"
+    monkeypatch.setenv("FAKE_BRUSH_RECORD", str(rec))
+    exp = make_export(tmp_path)
+    z = brush_run.open_app(str(exp), str(tmp_path / "app"), exe=FAKE)
+    import zipfile
+    names = zipfile.ZipFile(z).namelist()
+    assert "sparse/0/points3D.txt" in names and len([n for n in names if n.startswith("images/")]) == 10
+    for _ in range(100):
+        if rec.exists():
+            break
+        time.sleep(0.05)
+    assert json.loads(rec.read_text())["args"] == []                 # just the app, set up by hand
+    import subprocess
+    subprocess.run(["pkill", "-f", "fake_brush.py$"])

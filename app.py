@@ -31,6 +31,7 @@ from src.video import smart_frames
 from src import ignore
 from src.sections import fmt_time
 from src.splat_clean import read_splat_ply, write_splat_ply, clean_splats
+from typing import Optional
 
 st.set_page_config(page_title="Alignner", page_icon="📷", layout="wide", initial_sidebar_state="expanded")
 
@@ -200,6 +201,44 @@ def section_marker(**kw):
         _section_marker = components.declare_component(
             "section_marker", path=str(Path(__file__).parent / "components" / "section_marker"))
     return _section_marker(**kw)
+
+
+_splat_studio = None
+
+
+def splat_studio(**kw):
+    """The Scene and Stats panes of the Brush studio: the splat drawn live while Brush trains (components/splat_studio)."""
+    global _splat_studio
+    if _splat_studio is None:
+        import streamlit.components.v1 as components
+        _splat_studio = components.declare_component(
+            "splat_studio", path=str(Path(__file__).parent / "components" / "splat_studio"))
+    return _splat_studio(**kw)
+
+
+def _studio_cameras(out_dir: Optional[Path]) -> list:
+    """The export's cameras for the studio view, read once per prepared export."""
+    if out_dir is None or not (out_dir / "sparse" / "0").is_dir():
+        return []
+    key = (str(out_dir), (out_dir / "sparse" / "0").stat().st_mtime)
+    if ss.get("studio_cams_key") != key:
+        from src.splat_make import load_colmap
+        from src.splat_live import cameras
+        try:
+            ss["studio_cams"] = cameras(load_colmap(str(out_dir)))
+        except Exception:  # noqa: BLE001 — the view then starts from a plain spot
+            ss["studio_cams"] = []
+        ss["studio_cams_key"] = key
+    return ss["studio_cams"]
+
+
+def _live_id() -> str:
+    if "live_id" not in ss:
+        import uuid
+        from src.splat_live import clean_old
+        clean_old()
+        ss["live_id"] = uuid.uuid4().hex[:16]
+    return ss["live_id"]
 
 
 def _video_on_disk(vf) -> Path:
@@ -792,8 +831,9 @@ BRUSH_LENGTHS = {"Quick look · 5,000 steps": 5_000, "Standard · 30,000 steps (
                  "Long · 50,000 steps": 50_000}
 
 
-def brush_settings() -> dict:
-    """Which Brush to use and how long to train. Brush is found on its own where it can be."""
+def brush_settings(out_dir: Optional[Path] = None) -> dict:
+    """The Brush studio, laid out like the Brush app: the splat (Scene) and Stats on the left, drawn live
+    while Brush trains, and Settings on the right. Brush is found on its own where it can be."""
     from src import brush_run
     if "brush_exe" not in ss:
         ss["brush_exe"] = brush_run.find_brush()
@@ -805,8 +845,35 @@ def brush_settings() -> dict:
         except brush_run.BrushError as e:
             st.warning(str(e))
             exe = ss["brush_exe"] = None
-    with st.expander(f"🖌️ Brush · {info.version} found" if exe and info else "🖌️ Brush · not found yet",
-                     expanded=not exe):
+    st.markdown("#### 🖌️ Brush studio")
+    scene_col, set_col = st.columns([3, 2], gap="medium")
+    with scene_col:
+        from src import splat_live
+        static_on = bool(st.get_option("server.enableStaticServing"))
+        job_ = _watched_job()
+        lid = job_.live_id if job_ is not None else _live_id()
+        try:
+            sh_ = int(float(ss.get("brush_opt_--sh-degree") or 3))
+        except ValueError:
+            sh_ = 3
+        sp_ = {"base": splat_live.url(lid, "") if static_on else "", "cams": _studio_cameras(out_dir),
+               "height": 480, "sh": sh_, "start": 0}
+        res_ = ss.get("brush_out")
+        if not static_on and res_ and Path(res_["ply"]).exists():
+            # no static serving: the finished splat comes with the page (no live view while training)
+            if ss.get("studio_inline_for") != res_["ply"]:
+                import base64
+                b_ = splat_live.to_splat(res_["ply"])
+                ss["studio_inline"] = {"data": base64.b64encode(b_["bytes"]).decode(),
+                                       "status": {"state": "done", "iter": res_["steps"], "steps": res_["steps"],
+                                                  "seconds": res_["seconds"], "splats": res_["splats"],
+                                                  "shown": b_["shown"], "total": b_["total"], "centre": b_["centre"]}}
+                ss["studio_inline_for"] = res_["ply"]
+            sp_["inline"] = ss["studio_inline"]
+        splat_studio(key="studio", **sp_)
+    set_col.markdown("**Settings**")
+    with set_col.expander(f"Brush · {info.version} found" if exe and info else "Brush · not found yet",
+                          expanded=not exe):
         if exe and info:
             st.caption(f"Using `{exe}`. Brush trains on this computer's graphics, the same as when you open "
                        "the folder in Brush yourself.")
@@ -832,75 +899,102 @@ def brush_settings() -> dict:
                 st.success("Brush found. Alignner will remember it.")
             except brush_run.BrushError as e:
                 st.error(str(e))
-        c1, c2 = st.columns(2)
-        length = c1.radio("How long to train", list(BRUSH_LENGTHS), index=1, key="brush_len",
+    with set_col:
+        length = st.radio("How long to train", list(BRUSH_LENGTHS) + ["Your own number of steps"], index=1,
+                          key="brush_len",
                           help="More steps give sharper splats and take longer. Brush shows the time left while it runs.")
-        res = c1.select_slider("Photo size Brush trains on", [960, 1280, 1600, 1920, 2560, 3840], 1920, key="brush_res",
+        steps = BRUSH_LENGTHS.get(length) or int(st.number_input(
+            "Steps", 500, 1_000_000, 30_000, 500, key="brush_steps",
+            help="Any number in steps of 500. There is no upper limit in Brush; past about 50,000 the gain is small."))
+        res = st.select_slider("Photo size Brush trains on", [960, 1280, 1600, 1920, 2560, 3840], 1920, key="brush_res",
                                format_func=lambda v: f"up to {v}px",
                                help="Brush shrinks larger photos to this width. Larger keeps more detail and "
                                     "needs more graphics memory.")
-        hold = c2.toggle("Score on unseen photos", False, key="brush_hold",
+        hold = st.toggle("Score on unseen photos", False, key="brush_hold",
                          help="Keeps every 8th photo out of training and checks the splat against it at the end "
                               "(the same photos ⑥ uses). With few photos, leave this off so Brush sees every side.")
-        clean = c2.toggle("Clean the splat afterwards", True, key="brush_clean",
+        clean = st.toggle("Clean the splat afterwards", True, key="brush_clean",
                           help="Runs ⑦ on the result: needles trimmed, halos shrunk, haze and floaters removed. "
                                "The untouched splat is kept too.")
-        own = c2.toggle("Start from Alignner's own splats", True, key="brush_own",
+        own = st.toggle("Start from Alignner's own splats", True, key="brush_own",
                         help="When ⑥ has made splats for this export, Brush starts from them instead of loose points. "
                              "The car keeps its shape and colour, and Brush sharpens it, which matters most with "
                              "few photos. Make them in ⑥ first.")
-    return {"exe": ss.get("brush_exe"), "steps": BRUSH_LENGTHS[length], "max_resolution": res,
-            "hold_out": hold, "clean": clean, "own": own}
+        can_view = bool(info and info.viewer)
+        viewer = st.toggle("Also open Brush's own window while it trains", False, key="brush_viewer",
+                           disabled=not can_view,
+                           help="The studio here already shows the splat forming. This also opens Brush's own window "
+                                "next to Alignner, with its own controls. It stays open when training ends; close it "
+                                "when you're done. Drawing in two places takes a little graphics time from training."
+                                + ("" if can_view else " This Brush version can't show its window from Alignner."))
+        extra = []
+        if info and st.toggle("Set every Brush setting myself", False, key="brush_all",
+                              help="All of Brush's own training settings, read from the Brush you have. Leave a box "
+                                   "as it is to keep Brush's default; only the ones you change are passed on."):
+            from src import brush_run
+            opts_ = brush_run.options(info)
+            vals = {}
+            for grp in dict.fromkeys(o.group for o in opts_):
+                st.markdown(f"**{grp}**")
+                cols = st.columns(2)
+                for k_, o in enumerate([o for o in opts_ if o.group == grp]):
+                    name = o.flag[2:].replace("-", " ").capitalize()
+                    v = cols[k_ % 2].text_input(name, o.default or "", key=f"brush_opt_{o.flag}", help=o.help or None,
+                                                placeholder="not set" if o.default is None else None)
+                    if v.strip() and v.strip() != (o.default or ""):
+                        try:
+                            float(v)
+                            vals[o.flag] = v.strip()
+                        except ValueError:
+                            cols[k_ % 2].caption(f"{name} needs a number; Brush's default is used.")
+            extra = brush_run.changed_args(opts_, vals)
+            if extra:
+                st.caption("Passed to Brush: `" + " ".join(extra) + "`")
+    return {"exe": ss.get("brush_exe"), "steps": steps, "max_resolution": res,
+            "hold_out": hold, "clean": clean, "own": own, "viewer": viewer, "extra": extra}
 
 
 def build_in_brush(out_dir: Path, opts: dict) -> None:
-    """Train the prepared export in Brush and bring the splat back."""
-    from src import brush_run
-    from src.splat_make import load_colmap, split_views
-    from src.splat_eval import load_splats, render
-    run_dir = out_dir.parent / "brush_run"
-    bar = st.progress(0.0, "Starting Brush…")
-    note = st.caption("Brush is training on this computer's graphics. Pressing anything on this page stops it.")
+    """Start Brush on the prepared export. It trains on its own, away from the page, so pressing
+    things here doesn't stop it; brush_job_panel follows it and brings the splat back."""
+    from src import brush_job, brush_run
     try:
-        own = out_dir / "alignner_splats.ply"
-        r = brush_run.train(str(out_dir), str(run_dir), exe=opts["exe"], steps=opts["steps"],
-                            max_resolution=opts["max_resolution"], hold_out=opts["hold_out"],
-                            progress=lambda f, m: bar.progress(min(1.0, f), m),
-                            start_ply=str(own) if opts.get("own") and own.exists() else None)
+        brush_job.start(_live_id(), str(out_dir), str(out_dir.parent / "brush_run"), opts)
     except brush_run.BrushError as e:
-        bar.empty(); note.empty()
         st.error(str(e))
         return
-    out = {"raw": r.ply, "ply": r.ply, "steps": r.steps, "seconds": r.seconds, "splats": r.splats,
-           "psnr": r.psnr, "ssim": r.ssim, "version": r.version, "clean": None, "pictures": []}
-    if opts["clean"]:
-        from src import splat_clean as SC
-        bar.progress(1.0, "Cleaning the splat…")
-        data, head = SC.read_splat_ply(r.ply)
-        cleaned, rep_ = SC.clean_splats(data, strength=70, remove_floaters=True)
-        cp = run_dir / "brush_splat_clean.ply"
-        SC.write_splat_ply(str(cp), cleaned, head)
-        out.update(ply=str(cp), clean=rep_.as_text(), splats_clean=len(cleaned))
-    bar.progress(1.0, "Comparing the splat with your photos…")
-    try:
-        scene = load_colmap(str(out_dir))
-        n = len(scene.names)
-        views = split_views(n, 8)[1] if opts["hold_out"] else sorted({round(k * (n - 1) / 2) for k in range(3)})
-        sp = load_splats(out["ply"])
-        for i in views[:3]:
-            w0, h0 = scene.size[i]
-            w, h = 480, round(h0 * 480 / w0)
-            K = scene.K[i].copy(); K[:2] *= 480 / w0
-            ren = (np.clip(render(sp, K, scene.R[i], scene.t[i], w, h), 0, 1) * 255).astype(np.uint8)[:, :, ::-1]
-            gt = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)
-            pic = run_dir / f"compare_{i:03d}.jpg"
-            cv2.imwrite(str(pic), np.hstack([gt, ren]))
-            out["pictures"].append((str(pic), scene.names[i]))
-    except Exception as e:  # noqa: BLE001 — pictures are a bonus; the splat is already made
-        out["pictures_error"] = str(e)
-    bar.empty(); note.empty()
-    ss["brush_out"] = out
+    ss.pop("brush_out", None)
     ss.pop("brush_spin", None)
+
+
+def _watched_job():
+    from src import brush_job
+    return brush_job.get(_live_id()) or (brush_job.running() if DESKTOP else None)
+
+
+@st.fragment(run_every=2)
+def brush_job_panel() -> None:
+    """Where Brush stands, refreshed every 2 seconds on its own. Only the Stop button ends training."""
+    from src import brush_job
+    job = _watched_job()
+    if job is None:
+        return
+    if job.running:
+        c1, c2 = st.columns([5, 1])
+        c1.progress(job.fraction, job.message)
+        if c2.button("⏹ Stop Brush", key="brush_stop", help="Ends training. The last saved splat is kept."):
+            job.stop()
+        st.caption(("Brush's window shows it too. " if job.opts.get("viewer") else "")
+                   + "Brush keeps training while you use the rest of Alignner; only Stop ends it.")
+        return
+    # finished: bring the result to this page once, then the whole page shows it
+    if job.result is not None:
+        ss["brush_out"] = job.result
+        ss.pop("brush_spin", None)
+    elif job.error:
+        ss["brush_error"] = job.error
+    brush_job.forget(job.live_id)
+    st.rerun()
 
 
 def show_brush_result() -> None:
@@ -1639,17 +1733,24 @@ with t_export:
                                    "from its own 3D shape and adds mirrored cameras looking at the side that was never "
                                    "filmed (each real photo flipped). Real photos always win where they exist. Exports the "
                                    "object only (cut out — found automatically if you didn't mask it).")
-        brush_opts = brush_settings()
+        brush_opts = brush_settings(out_dir)
         export_sig = json.dumps([start, target, add_dense, even_colour, fill_side,
                                  bool(ss.get("object_masks") and ss.get("object_use")),
                                  len(ss.get("scene_log", [])), id(rec), id(dense)])
-        b_ = st.columns([1, 1, 2])
+        b_ = st.columns([1, 1, 1, 1])
         prep = b_[0].button("Prepare export", help="Writes the COLMAP folder to download or open in Brush yourself.")
-        build = b_[1].button("🖌️ Build the splat", type="primary", disabled=not brush_opts["exe"],
+        from src import brush_job as _bj
+        busy_ = _bj.running() is not None
+        build = b_[1].button("🖌️ Build the splat", type="primary", disabled=not brush_opts["exe"] or busy_,
                              help="Prepares the export if anything changed, trains it in Brush on this computer's "
                                   "graphics and brings the splat back here. No exporting or importing in between.")
+        in_app = b_[2].button("🪟 Open in the Brush app", disabled=not (brush_opts["exe"] and DESKTOP),
+                              help="Prepares the export if anything changed and opens the Brush app itself with "
+                                   "its window, so you set up the steps and every setting there and watch it train. "
+                                   "Load the file Alignner shows below. The finished splat stays in Brush; export it "
+                                   "from there.")
         stale = ss.get("export_sig") != export_sig or "export_zip" not in ss or not out_dir.exists()
-        if prep or (build and stale):
+        if prep or ((build or in_app) and stale):
             if out_dir.exists():
                 shutil.rmtree(out_dir)
             with st.spinner("Writing COLMAP model and images…"):
@@ -1762,6 +1863,25 @@ with t_export:
                     st.info(f"Saved to {ss['saved_export']} — open this folder in Brush (it has `images/` and `sparse/0/`).")
         if build and "export_zip" in ss:
             build_in_brush(out_dir, brush_opts)
+        brush_job_panel()
+        if ss.get("brush_error"):
+            st.error(ss.pop("brush_error"))
+        if in_app and "export_zip" in ss:
+            from src import brush_run
+            own_ = out_dir / "alignner_splats.ply"
+            try:
+                with st.spinner("Getting the photos ready and opening Brush…"):
+                    z_ = brush_run.open_app(str(out_dir), str(out_dir.parent / "brush_app_run"), exe=brush_opts["exe"],
+                                            start_ply=str(own_) if brush_opts.get("own") and own_.exists() else None)
+                ss["brush_app_zip"] = str(z_)
+                open_folder(z_.parent)
+            except brush_run.BrushError as e:
+                st.error(str(e))
+        if ss.get("brush_app_zip"):
+            st.info("Brush is opening in its own window. In Brush, load "
+                    f"`{Path(ss['brush_app_zip']).name}` (or the `data` folder next to it) from the folder that just opened "
+                    f"({Path(ss['brush_app_zip']).parent}). Brush then shows its settings: set the steps and "
+                    "anything else, press Start, and watch it train. Export the splat from Brush when it's done.")
         show_brush_result()
 
 st.markdown("---")

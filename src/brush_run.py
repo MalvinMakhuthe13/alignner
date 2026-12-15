@@ -127,6 +127,12 @@ class BrushInfo:
     exe: str
     version: str
     flags: set
+    help: str = ""
+
+    @property
+    def viewer(self) -> bool:
+        """This Brush can show its own window while it trains (--with-viewer)."""
+        return "--with-viewer" in self.flags
 
     @property
     def steps_flag(self) -> str:
@@ -151,7 +157,73 @@ def inspect(exe: str) -> BrushInfo:
     if "--export-path" not in flags or not ({"--total-steps", "--total-train-iters"} & flags):
         raise BrushError("That program doesn't look like Brush (its help has no training options). "
                          "Pick brush_app from Brush's release download.")
-    return BrushInfo(exe=exe, version=version[0] if version else "Brush", flags=flags)
+    return BrushInfo(exe=exe, version=version[0] if version else "Brush", flags=flags, help=help_text)
+
+
+# ───────────────────────────────────────────── every setting Brush has
+@dataclass
+class BrushOption:
+    flag: str
+    group: str
+    default: Optional[str]          # None: Brush has no default (off / not set)
+    help: str
+    takes_value: bool
+
+
+# set by Alignner itself from its own controls, so not offered twice
+HANDLED = {"--total-steps", "--total-train-iters", "--export-path", "--export-name", "--export-every",
+           "--max-resolution", "--eval-split-every", "--eval-every", "--with-viewer", "--help", "--version",
+           "--start-iter", "--eval-save-to-disk"}
+
+
+def options(info: BrushInfo) -> List[BrushOption]:
+    """Brush's own settings, read from its --help (names, groups, defaults and help), so whatever this Brush
+    version has can be set from Alignner too. Rerun logging and the ones Alignner sets itself are left out."""
+    out: List[BrushOption] = []
+    group, cur = "", None
+    for line in info.help.splitlines():
+        if re.match(r"^[A-Z][A-Za-z ]+:\s*$", line):
+            group = line.strip().rstrip(":")
+            cur = None
+            continue
+        m = re.match(r"^\s+(?:-\w, )?(--[a-z][a-z0-9-]+)(?:\s+<([A-Z_]+)>)?\s*$", line)
+        if m:
+            cur = BrushOption(m.group(1), group, None, "", bool(m.group(2)))
+            if group.lower().startswith(("training", "refine", "model", "dataset", "process")) \
+                    and cur.flag not in HANDLED:
+                out.append(cur)
+            continue
+        if cur is None or not line.strip():
+            continue
+        d = re.search(r"\[default: ([^\]]*)\]", line)
+        if d:
+            cur.default = d.group(1).strip()
+        elif not cur.help:
+            cur.help = line.strip()
+    return out
+
+
+def changed_args(opts: List[BrushOption], values: Dict[str, object]) -> List[str]:
+    """Command-line arguments for the settings that differ from Brush's own defaults."""
+    args: List[str] = []
+    by = {o.flag: o for o in opts}
+    for flag, v in values.items():
+        o = by.get(flag)
+        if o is None or v is None or v == "":
+            continue
+        if not o.takes_value:
+            if v is True:
+                args.append(flag)
+            continue
+        if o.default is not None:
+            try:
+                if float(v) == float(o.default):
+                    continue
+            except (TypeError, ValueError):
+                if str(v) == o.default:
+                    continue
+        args += [flag, str(v)]
+    return args
 
 
 # ───────────────────────────────────────────── the folder Brush trains on
@@ -218,11 +290,21 @@ def stage(export_dir: str, run_dir: str, start_ply: Optional[str] = None) -> Pat
     return dst
 
 
+def preview_every(steps: int) -> int:
+    """How often Brush saves when the splat is watched live: about 60 saves a run, never under 100 steps,
+    and a whole number of times into the steps so the last step is saved too."""
+    target = max(100, steps // 60)
+    for e in range(target, max(99, target // 2), -1):
+        if steps % e == 0:
+            return e
+    return steps // 10 if steps % 10 == 0 else max(500, steps // 10)
+
+
 def build_command(info: BrushInfo, data_dir: str, out_dir: str, *, steps: int, max_resolution: int = 1920,
                   eval_every_nth_photo: int = 0, export_every: int = 0, extra: Optional[List[str]] = None) -> List[str]:
     cmd = [info.exe, str(data_dir), info.steps_flag, str(int(steps)),
            "--export-path", str(Path(out_dir).resolve()), "--export-name", "export_{iter}.ply",
-           "--export-every", str(int(export_every or max(500, steps // 10)))]
+           "--export-every", str(int(export_every or (steps // 10 if steps % 10 == 0 else max(500, steps // 10))))]
     if "--max-resolution" in info.flags:
         cmd += ["--max-resolution", str(int(max_resolution))]
     if eval_every_nth_photo and "--eval-split-every" in info.flags:
@@ -261,8 +343,15 @@ def _fmt(sec: float) -> str:
 def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: int = 30_000,
           max_resolution: int = 1920, hold_out: bool = False, progress: Optional[Progress] = None,
           should_stop: Optional[Callable[[], bool]] = None, poll: float = 0.5,
-          start_ply: Optional[str] = None) -> BrushResult:
-    """Train the export in Brush, without its window, and return the finished splat."""
+          start_ply: Optional[str] = None, viewer: bool = False,
+          extra: Optional[List[str]] = None, live: Optional[Callable[[dict], None]] = None) -> BrushResult:
+    """Train the export in Brush and return the finished splat.
+
+    viewer: also open Brush's own window, so the splat can be watched forming step by step (orbit,
+    zoom, look at the photos) exactly as in the Brush app. The window stays open when training ends;
+    close it whenever you like. extra: more Brush settings (see options / changed_args).
+    live: called about twice a second with where training stands and Brush's newest save (for the
+    studio's live view); Brush then saves more often so the splat can be watched forming."""
     p = progress or (lambda f, m: None)
     exe = exe or find_brush()
     if not exe:
@@ -276,7 +365,11 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     p(0.0, "Getting the photos ready for Brush…")
     data = stage(export_dir, str(run), start_ply=start_ply)
     cmd = build_command(info, str(data), str(out), steps=steps, max_resolution=max_resolution,
-                        eval_every_nth_photo=8 if hold_out else 0)
+                        eval_every_nth_photo=8 if hold_out else 0, extra=extra,
+                        export_every=preview_every(steps) if live else 0)
+    viewer = bool(viewer and info.viewer)
+    if viewer:
+        cmd.append("--with-viewer")
     env = dict(os.environ, RUST_LOG="warn,brush_cli=info,brush_process=info,brush_dataset=info", NO_COLOR="1")
     kw = {"creationflags": 0x08000000} if IS_WIN else {}
     BRUSH_DIR.mkdir(parents=True, exist_ok=True)   # Brush keeps its graphics tuning here, so later runs start sooner
@@ -319,6 +412,9 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
             if ex:
                 st["iter"] = max(st["iter"], max(ex))
             done = proc.poll() is not None
+            # with its window open Brush keeps running after the last step, so the last save is the end
+            if viewer and ex and max(ex) >= steps:
+                done = True
             if should_stop and should_stop() and not done:
                 stopped = True
                 break
@@ -334,24 +430,39 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
             else:
                 p(0.02, ("Brush is loading the photos…" if st["loading"] else "Brush is warming up the graphics…")
                   + f" ({_fmt(now - t0)})")
+            if live:
+                left = None
+                if first and it > first[1] and now - first[0] > 5:
+                    left = (now - first[0]) / (it - first[1]) * max(0, steps - it)
+                try:
+                    live({"state": "training" if it else ("loading" if st["loading"] else "starting"),
+                          "iter": it, "steps": steps, "splats": st["splats"], "seconds": now - t0, "left": left,
+                          "psnr": st["psnr"], "latest": str(ex[max(ex)]) if ex else None})
+                except Exception:  # noqa: BLE001 — the live view must never stop training
+                    pass
             if done:
                 break
             time.sleep(poll)
     finally:
-        # stopped, or the page was left or changed (Streamlit ends this script mid-run): don't leave Brush running
-        if proc.poll() is None:
+        # stopped, or the page was left or changed (Streamlit ends this script mid-run): don't leave Brush running.
+        # A finished run with its window open is left open for looking at the splat; the person closes it.
+        finished = viewer and not stopped and bool(_exports(out)) and max(_exports(out)) >= steps
+        if proc.poll() is None and not finished:
             proc.terminate()
             try:
                 proc.wait(10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-    proc.wait()
-    reader.join(5)
-    take()
+    if proc.poll() is None:                      # window left open on a finished run
+        take()
+    else:
+        proc.wait()
+        reader.join(5)
+        take()
     ex = _exports(out) if out.exists() else {}
     if stopped:
         raise BrushError("Stopped." + (f" The last saved splat (step {max(ex):,}) is in {out}." if ex else ""))
-    if proc.returncode != 0 or not ex:
+    if (proc.returncode not in (0, None)) or not ex:
         tail = "\n".join(log)[-1500:]
         raise BrushError(f"Brush stopped before finishing (exit code {proc.returncode}).\n{tail}")
     final_iter = max(ex)
@@ -363,6 +474,33 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     p(1.0, f"Brush finished {final_iter:,} steps in {_fmt(time.time() - t0)}")
     return BrushResult(ply=str(final), steps=final_iter, seconds=time.time() - t0, splats=_count(final) or st["splats"],
                        psnr=st["psnr"], ssim=st["ssim"], version=info.version, log=log)
+
+
+def open_app(export_dir: str, run_dir: str, *, exe: Optional[str] = None, start_ply: Optional[str] = None) -> Path:
+    """Open the Brush app itself, with its window, for setting everything up by hand.
+
+    The export is staged as for training (images/, sparse/, masks/, and Alignner's own splats as the start when
+    given) and also zipped next to it, because Brush's Load button takes a .zip on every system. Brush is left
+    running on its own: closing Alignner doesn't close it. Returns the zip to pick in Brush."""
+    exe = exe or find_brush()
+    if not exe:
+        raise BrushError("Brush isn't installed on this computer yet. Use “Get Brush”, or pick brush_app yourself.")
+    inspect(exe)
+    data = stage(export_dir, run_dir, start_ply=start_ply)
+    z = Path(run_dir) / "brush_data.zip"
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_STORED) as zf:      # photos are already compressed
+        for f in sorted(data.rglob("*")):
+            if f.is_file():
+                zf.write(f, f.relative_to(data))
+    BRUSH_DIR.mkdir(parents=True, exist_ok=True)
+    kw = ({"creationflags": 0x00000008 | 0x00000200} if IS_WIN      # DETACHED_PROCESS | NEW_PROCESS_GROUP
+          else {"start_new_session": True})
+    try:
+        subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         cwd=str(BRUSH_DIR), **kw)
+    except OSError as e:
+        raise BrushError(f"Brush didn't start ({e}).") from e
+    return z
 
 
 def _count(ply: Path) -> int:

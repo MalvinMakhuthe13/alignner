@@ -1,0 +1,427 @@
+"""
+The test bench: the same sets, the same settings, every time, so a change is judged by
+numbers and pictures and not by eye on one lucky set.
+
+A bench file (JSON) lists the sets. Three kinds:
+
+  photos       a folder of photos → full alignment (align.py's pipeline), then optionally
+               Alignner's own splats scored on held-out photos (every 8th).
+               Measures: photos placed, reprojection error, time, and how far each camera
+               moved compared with the baseline run (rotation in degrees, position as a
+               share of the camera spread). That last one is what says the alignment still
+               makes sense after a change, not just that it ran.
+  shot_angles  cut-out photos + the angle each was shot from → shot-angle placement.
+               Measures: outline match per photo, fitted angles, time. With "reference"
+               cut-outs (clean ones) it also builds from those and reports how far the
+               cameras placed from your cut-outs are from the ones placed from clean ones.
+  cutouts      photos or frames + true masks → automatic cut-outs (see src/auto_cut.py).
+               Measures: overlap with the truth (IoU) per photo, time.
+
+    {"sets": [
+      {"name": "polo", "kind": "photos", "images": "sets/polo/images", "splats": {"polish": 0}},
+      {"name": "bmw", "kind": "shot_angles", "cutouts": "sets/bmw/cutouts_yours",
+       "reference": "sets/bmw/cutouts_clean", "angles": "sets/bmw/angles.json"},
+      {"name": "stillcam", "kind": "cutouts", "method": "still_camera",
+       "images": "sets/stillcam/frames", "truth": "sets/stillcam/truth"}
+    ]}
+
+Paths are relative to the bench file. Each run writes results.json, results.md and
+pictures to its own folder; with a baseline folder every number is compared and anything
+that got worse beyond its tolerance is flagged (and the command exits with 1).
+CPU only, no AI.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+IMG_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+
+
+def _images(folder: Path) -> List[str]:
+    return sorted(str(p) for p in Path(folder).iterdir() if p.suffix.lower() in IMG_EXT)
+
+
+# ─────────────────────────────────────────────── comparing two sets of cameras
+
+
+def similarity(A: np.ndarray, B: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray]:
+    """Scale s, rotation R and shift t with s·R·A + t ≈ B (Umeyama), for A, B of shape (n, 3)."""
+    mA, mB = A.mean(0), B.mean(0)
+    a, b = A - mA, B - mB
+    U, S, Vt = np.linalg.svd(b.T @ a / len(A))
+    D = np.eye(3)
+    if np.linalg.det(U @ Vt) < 0:
+        D[2, 2] = -1
+    R = U @ D @ Vt
+    va = (a ** 2).sum() / len(A)
+    s = float(np.trace(np.diag(S) @ D) / va) if va > 0 else 1.0
+    return s, R, mB - s * R @ mA
+
+
+def compare_cameras(ref: Dict[str, Tuple[np.ndarray, np.ndarray]],
+                    new: Dict[str, Tuple[np.ndarray, np.ndarray]]) -> dict:
+    """How far the cameras in `new` are from those in `ref` (both {name: (R, t)}, world→camera),
+    after the best similarity (alignments are only defined up to scale, turn and shift).
+    position: distance as a share of the reference cameras' spread; rotation: degrees."""
+    names = sorted(set(ref) & set(new))
+    out = {"common": len(names), "missing": sorted(set(ref) - set(new)), "extra": sorted(set(new) - set(ref))}
+    if len(names) < 3:
+        out.update(position_median=None, position_max=None, rotation_median=None, rotation_max=None)
+        return out
+    C_ref = np.array([-ref[n][0].T @ ref[n][1] for n in names])
+    C_new = np.array([-new[n][0].T @ new[n][1] for n in names])
+    s, Rs, t = similarity(C_new, C_ref)
+    moved = C_new @ (s * Rs).T + t
+    spread = float(np.sqrt(((C_ref - C_ref.mean(0)) ** 2).sum(1).mean())) or 1.0
+    pos = np.linalg.norm(moved - C_ref, axis=1) / spread
+    rot = []
+    for n in names:
+        # camera-to-world of the new one, taken into the reference frame
+        Rn = new[n][0] @ Rs.T
+        dR = Rn @ ref[n][0].T
+        rot.append(np.degrees(np.arccos(np.clip((np.trace(dR) - 1) / 2, -1, 1))))
+    rot = np.array(rot)
+    out.update(position_median=float(np.median(pos)), position_max=float(pos.max()),
+               rotation_median=float(np.median(rot)), rotation_max=float(rot.max()),
+               per_photo={n: {"position": float(p), "rotation": float(r)} for n, p, r in zip(names, pos, rot)})
+    return out
+
+
+def cameras_of(colmap_folder: str) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    from .splat_make import load_colmap
+    sc = load_colmap(colmap_folder)
+    return {Path(n).name: (np.asarray(R, float), np.asarray(t, float).ravel()) for n, R, t in zip(sc.names, sc.R, sc.t)}
+
+
+def iou(a: np.ndarray, b: np.ndarray) -> float:
+    a, b = a.astype(bool), b.astype(bool)
+    u = (a | b).sum()
+    return float((a & b).sum() / u) if u else 1.0
+
+
+def _alpha(path: str) -> Optional[np.ndarray]:
+    im = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    if im is None:
+        return None
+    if im.ndim == 3 and im.shape[2] == 4:
+        return im[..., 3] > 127
+    g = im if im.ndim == 2 else cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+    return g > 127
+
+
+# ─────────────────────────────────────────────── the three kinds of set
+
+
+def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
+    from .sfm import IncrementalSfM, export_colmap
+    imgs = _images(root / spec["images"])
+    t0 = time.time()
+    sfm = IncrementalSfM(progress=lambda f, m: pr(0.6 * f, m), **spec.get("align", {}))
+    rec = sfm.run(imgs)
+    secs = time.time() - t0
+    out = work / "colmap"
+    shutil.rmtree(out, ignore_errors=True)
+    export_colmap(rec, str(out))
+    st = rec.stats()
+    err = st.get("mean_reprojection_error_px")
+    res = {"photos": len(imgs), "placed": st["registered"], "seconds": round(secs, 1), "points": st["points"],
+           "reprojection_px": round(float(err), 3) if err is not None else None,
+           "track_length": round(float(st["mean_track_length"] or 0), 2)}
+    ref = None
+    if spec.get("reference"):
+        ref = root / spec["reference"]
+    elif base is not None and (base / spec["name"] / "colmap" / "sparse").exists():
+        ref = base / spec["name"] / "colmap"
+    if ref is not None:
+        cmp_ = compare_cameras(cameras_of(str(ref)), cameras_of(str(out)))
+        res["vs_baseline"] = {k: v for k, v in cmp_.items() if k != "per_photo"}
+        res["vs_baseline_per_photo"] = cmp_.get("per_photo", {})
+    if spec.get("splats") is not None:
+        from .splat_make import splats_from_export, write_splat_ply, load_colmap
+        from .splat_eval import score
+        sp_opts = dict(spec["splats"])
+        t1 = time.time()
+        sp, info = splats_from_export(str(out), polish_steps=int(sp_opts.get("polish", 0)),
+                                      progress=lambda f, m: pr(0.6 + 0.3 * f, m))
+        ply = work / "splats.ply"
+        write_splat_ply(str(ply), sp)
+        sc = score(load_colmap(str(out)), {"alignner": str(ply)}, width=int(sp_opts.get("width", 480)),
+                   save_dir=str(work / "pictures"))["alignner"]
+        res["splats"] = {"psnr": round(sc["psnr"], 2), "ssim": round(sc["ssim"], 3), "count": sc["splats"],
+                         "held_out": sc["views"], "seconds": round(time.time() - t1, 1)}
+        ply.unlink(missing_ok=True)                 # big, and the score is what's kept
+    _camera_picture(out, work / "pictures" / "cameras_from_above.jpg")
+    return res
+
+
+def run_shot_angles(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
+    from .shot_angles import build_from_angles
+    ang = json.loads((root / spec["angles"]).read_text())
+    names, angles = ang["photos"], ang["angles"]
+
+    def build(folder: str, tag: str):
+        t0 = time.time()
+        b = build_from_angles([str(root / folder / n) for n in names], angles, str(work / tag),
+                              progress=lambda f, m: pr(0.5 * f if tag == "yours" else 0.5 + 0.5 * f, m))
+        return b, time.time() - t0
+
+    b, secs = build(spec["cutouts"], "yours")
+    res = {"photos": len(names), "seconds": round(secs, 1),
+           "outline_match": [round(float(m), 3) for m in b.match],
+           "outline_match_mean": round(float(np.mean(b.match)), 3),
+           "outline_match_min": round(float(np.min(b.match)), 3),
+           "angles": [round(float(a) % 360, 1) for a in b.angles],
+           "heights": [round(float(h), 1) for h in b.heights]}
+    if spec.get("reference"):
+        r, _ = build(spec["reference"], "clean")
+        da = [abs((float(x) - float(y) + 180) % 360 - 180) for x, y in zip(b.angles, r.angles)]
+        dh = [abs(float(x) - float(y)) for x, y in zip(b.heights, r.heights)]
+        res["vs_clean_cutouts"] = {"angle_off_mean": round(float(np.mean(da)), 1),
+                                   "angle_off_max": round(float(np.max(da)), 1),
+                                   "height_off_mean": round(float(np.mean(dh)), 1),
+                                   "outline_match_clean": [round(float(m), 3) for m in r.match]}
+        # the real test of placement: the cameras placed from your cut-outs, scored on the
+        # clean outlines (does the shape they make fit the car itself?)
+        try:
+            res["fit_on_clean_outlines"] = _fit_on(work / "yours", [str(root / spec["reference"] / n) for n in names])
+        except Exception as e:  # noqa: BLE001 — a bonus number
+            res["fit_on_clean_outlines_error"] = str(e)
+    return res
+
+
+def _fit_on(colmap_dir: Path, truth_paths: Sequence[str]) -> List[float]:
+    """IoU of the exported sparse shape's outline (from the placed cameras) with true masks."""
+    from .splat_make import load_colmap
+    sc = load_colmap(str(colmap_dir))
+    by_name = {}
+    for i, n in enumerate(sc.names):
+        if n.startswith("mirror_") or n.startswith("closeup_"):
+            continue
+        by_name[n.split("_", 1)[1] if n[:2].isdigit() else n] = i
+    P = sc.xyz
+    out = []
+    for tp in truth_paths:
+        tm = _alpha(tp)
+        i = by_name.get(Path(tp).name)
+        if tm is None or i is None:
+            out.append(None)
+            continue
+        h, w = tm.shape
+        w0, h0 = sc.size[i]
+        K = sc.K[i].copy(); K[0] *= w / w0; K[1] *= h / h0
+        X = P @ np.asarray(sc.R[i]).T + np.asarray(sc.t[i]).ravel()
+        X = X[X[:, 2] > 1e-6]
+        uv = X @ K.T
+        u = np.round(uv[:, 0] / uv[:, 2]).astype(int); v = np.round(uv[:, 1] / uv[:, 2]).astype(int)
+        ok = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        m = np.zeros((h, w), np.uint8)
+        m[v[ok], u[ok]] = 1
+        k = max(3, int(0.012 * max(w, h))) | 1
+        m = cv2.morphologyEx(cv2.dilate(m, np.ones((3, 3), np.uint8)), cv2.MORPH_CLOSE,
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        f = np.zeros_like(m); cv2.drawContours(f, cnts, -1, 1, -1)
+        out.append(round(iou(f, tm), 3))
+    return out
+
+
+def run_cutouts(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
+    from . import auto_cut
+    imgs = _images(root / spec["images"])
+    truth_dir = root / spec["truth"]
+    t0 = time.time()
+    method = spec.get("method", "still_camera")
+    if method == "still_camera":
+        masks = auto_cut.still_camera(imgs, progress=pr, **spec.get("options", {}))
+    elif method == "walk_around":
+        masks = auto_cut.walk_around(imgs, progress=pr, **spec.get("options", {}))
+    else:
+        raise ValueError(f"unknown cut-out method {method!r}")
+    secs = time.time() - t0
+    scores, pics = [], []
+    for p in imgs:
+        tm = _alpha(str(truth_dir / (Path(p).stem + ".png")))
+        m = masks.get(p)
+        if tm is None or m is None:
+            scores.append(0.0 if tm is not None else None)
+            continue
+        if m.shape != tm.shape:
+            m = cv2.resize(m.astype(np.uint8), (tm.shape[1], tm.shape[0]), interpolation=cv2.INTER_NEAREST)
+        scores.append(round(iou(m, tm), 3))
+        pics.append(_mask_picture(cv2.imread(p), m > 0, tm))
+    if pics:
+        (work / "pictures").mkdir(parents=True, exist_ok=True)
+        _grid(pics, str(work / "pictures" / "cutouts.jpg"))
+    got = [s for s in scores if s is not None]
+    return {"photos": len(imgs), "seconds": round(secs, 1), "iou": scores,
+            "iou_mean": round(float(np.mean(got)), 3) if got else None,
+            "iou_min": round(float(np.min(got)), 3) if got else None}
+
+
+KINDS: Dict[str, Callable] = {"photos": run_photos, "shot_angles": run_shot_angles, "cutouts": run_cutouts}
+
+
+# ─────────────────────────────────────────────── pictures
+
+
+def _mask_picture(img: np.ndarray, m: np.ndarray, truth: Optional[np.ndarray], side: int = 360) -> np.ndarray:
+    """The photo with the cut-out: kept = clear, left out = dimmed; red = kept but not the
+    object (background left in), yellow = the object but left out (missed)."""
+    out = img.astype(np.float32)
+    out[~m] *= 0.3
+    if truth is not None:
+        out[m & ~truth] = 0.4 * out[m & ~truth] + 0.6 * np.array([40, 40, 255])
+        out[~m & truth] = 0.4 * out[~m & truth] + 0.6 * np.array([0, 220, 255])
+    out = out.astype(np.uint8)
+    s = side / max(out.shape[:2])
+    return cv2.resize(out, (round(out.shape[1] * s), round(out.shape[0] * s)), interpolation=cv2.INTER_AREA)
+
+
+def _grid(pics: List[np.ndarray], path: str, cols: int = 4) -> None:
+    h = max(p.shape[0] for p in pics); w = max(p.shape[1] for p in pics)
+    tiles = [cv2.copyMakeBorder(p, 0, h - p.shape[0], 0, w - p.shape[1], cv2.BORDER_CONSTANT) for p in pics]
+    while len(tiles) % cols:
+        tiles.append(np.zeros_like(tiles[0]))
+    cv2.imwrite(path, np.vstack([np.hstack(tiles[i:i + cols]) for i in range(0, len(tiles), cols)]),
+                [cv2.IMWRITE_JPEG_QUALITY, 88])
+
+
+def _camera_picture(colmap_dir: Path, path: Path, side: int = 520) -> None:
+    """Cameras and points seen from above (the main ground plane), to see at a glance that
+    the cameras circle the object and nothing is flipped."""
+    try:
+        from .splat_make import load_colmap
+        sc = load_colmap(str(colmap_dir))
+    except Exception:  # noqa: BLE001
+        return
+    C = np.array([-np.asarray(R).T @ np.asarray(t).ravel() for R, t in zip(sc.R, sc.t)])
+    up = np.mean([-np.asarray(R)[1] for R in sc.R], 0); up /= np.linalg.norm(up) + 1e-12
+    a = np.cross(up, [1, 0, 0]) if abs(up[0]) < 0.9 else np.cross(up, [0, 1, 0]); a /= np.linalg.norm(a)
+    b = np.cross(up, a)
+    P = sc.xyz[np.random.default_rng(0).choice(len(sc.xyz), min(len(sc.xyz), 20000), replace=False)] if len(sc.xyz) else np.zeros((0, 3))
+    pts2 = np.c_[P @ a, P @ b]; cam2 = np.c_[C @ a, C @ b]
+    allp = np.r_[cam2, pts2] if len(pts2) else cam2
+    lo, hi = np.percentile(allp, 1, 0), np.percentile(allp, 99, 0)
+    lo, hi = np.minimum(lo, cam2.min(0)), np.maximum(hi, cam2.max(0))
+    sc_ = (side - 40) / max(hi - lo)
+    img = np.full((side, side, 3), 24, np.uint8)
+    to = lambda q: (int(20 + (q[0] - lo[0]) * sc_), int(20 + (q[1] - lo[1]) * sc_))
+    cols = (np.clip(sc.rgb[: len(P)], 0, 255) if len(sc.rgb) >= len(P) else np.full((len(P), 3), 160)).astype(int)
+    for q, c in zip(pts2, cols):
+        x, y = to(q)
+        if 0 <= x < side and 0 <= y < side:
+            img[y, x] = c[::-1]
+    for i, (q, R) in enumerate(zip(cam2, sc.R)):
+        f = np.asarray(R)[2]; d = np.array([f @ a, f @ b]); d /= np.linalg.norm(d) + 1e-12
+        x, y = to(q)
+        cv2.circle(img, (x, y), 5, (0, 200, 255), -1)
+        cv2.line(img, (x, y), (int(x + 22 * d[0]), int(y + 22 * d[1])), (0, 200, 255), 2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), img)
+
+
+# ─────────────────────────────────────────────── comparing with a baseline
+
+# metric → (higher is better?, tolerance before it counts as worse)
+CHECKS = {
+    "placed": (True, 0), "reprojection_px": (False, 0.05), "seconds": (False, None),
+    "vs_baseline.position_median": (False, 0.02), "vs_baseline.position_max": (False, 0.05),
+    "vs_baseline.rotation_median": (False, 0.5), "vs_baseline.rotation_max": (False, 2.0),
+    "splats.psnr": (True, 0.2), "splats.ssim": (True, 0.005),
+    "outline_match_mean": (True, 0.005), "outline_match_min": (True, 0.01),
+    "vs_clean_cutouts.angle_off_mean": (False, 1.0),
+    "iou_mean": (True, 0.005), "iou_min": (True, 0.01),
+}
+
+
+def _get(d: dict, key: str):
+    for k in key.split("."):
+        if not isinstance(d, dict) or k not in d:
+            return None
+        d = d[k]
+    return d
+
+
+def compare(new: dict, old: dict) -> List[dict]:
+    """Every checked number of every set, new against old: better / same / worse."""
+    rows = []
+    for name, r in new.items():
+        o = old.get(name)
+        if not isinstance(r, dict) or o is None or "error" in r:
+            continue
+        for key, (higher, tol) in CHECKS.items():
+            a, b = _get(r, key), _get(o, key)
+            if a is None or b is None:
+                continue
+            if tol is None:                         # time: reported, never a failure
+                verdict = "slower" if a > 1.25 * b + 2 else ("faster" if a < 0.8 * b else "same")
+            else:
+                d = (a - b) if higher else (b - a)
+                verdict = "better" if d > tol else ("worse" if d < -tol else "same")
+            rows.append({"set": name, "metric": key, "before": b, "after": a, "verdict": verdict})
+    return rows
+
+
+def _md(results: dict, rows: List[dict]) -> str:
+    lines = ["# Alignner test bench", ""]
+    for name, r in results.items():
+        lines.append(f"## {name}")
+        if "error" in r:
+            lines += [f"Failed: {r['error']}", ""]
+            continue
+        for k, v in r.items():
+            if k.endswith("per_photo"):
+                continue
+            lines.append(f"- {k}: {v}")
+        lines.append("")
+    if rows:
+        lines += ["## Against the baseline", "", "| Set | Metric | Before | After | |", "|---|---|---|---|---|"]
+        for x in rows:
+            lines.append(f"| {x['set']} | {x['metric']} | {x['before']} | {x['after']} | {x['verdict']} |")
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class BenchRun:
+    results: dict
+    rows: List[dict]
+    out_dir: str
+
+    @property
+    def worse(self) -> List[dict]:
+        return [x for x in self.rows if x["verdict"] == "worse"]
+
+
+def run(bench_file: str, out_dir: str, *, baseline: Optional[str] = None, only: Optional[Sequence[str]] = None,
+        progress: Optional[Callable[[float, str], None]] = None) -> BenchRun:
+    pr = progress or (lambda f, m: None)
+    bench_file = Path(bench_file).resolve()
+    root = bench_file.parent
+    spec = json.loads(bench_file.read_text())
+    out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
+    base = Path(baseline) if baseline else None
+    sets = [s for s in spec["sets"] if not only or s["name"] in only]
+    results = {}
+    for k, s in enumerate(sets):
+        work = out / s["name"]
+        work.mkdir(parents=True, exist_ok=True)
+        step = lambda f, m, k=k, s=s: pr((k + min(1.0, max(0.0, f))) / len(sets), f"{s['name']}: {m}")
+        try:
+            results[s["name"]] = KINDS[s["kind"]](s, root, work, base, step)
+        except Exception as e:  # noqa: BLE001 — one broken set mustn't hide the others
+            results[s["name"]] = {"error": f"{type(e).__name__}: {e}"}
+    old = {}
+    if base is not None and (base / "results.json").exists():
+        old = json.loads((base / "results.json").read_text())
+    rows = compare(results, old)
+    (out / "results.json").write_text(json.dumps(results, indent=1, default=float))
+    (out / "results.md").write_text(_md(results, rows))
+    return BenchRun(results, rows, str(out))

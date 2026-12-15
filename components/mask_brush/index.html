@@ -1,0 +1,147 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+  Alignner · cut-out brush.
+  Shows a photo with its cut-out (what is left out is dimmed) and lets you paint over it:
+  green = keep this (part of the object), red = leave this out (background, floor, a person).
+  Apply sends the strokes to Python, which cuts the photo out again with them (GrabCut:
+  your strokes are certain, the rest follows colour and edges). Plain HTML/JS, no build step.
+  Talks to Streamlit with its component messages (API v1). Coordinates sent back are in the
+  shown image's pixels.
+-->
+<style>
+  :root { --bg:#15181d; --line:#23272e; --txt:#e6e6e6; --mut:#8a919b; --keep:#38d36b; --drop:#ff4d4d; }
+  html, body { margin:0; background:transparent; color:var(--txt); font:14px/1.35 system-ui, sans-serif; }
+  .bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:6px; }
+  button { background:var(--bg); color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:6px 10px; font:500 13px system-ui; cursor:pointer; }
+  button:hover { border-color:#3a4049; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.on.keep { border-color:var(--keep); background:#0f2a17; color:#fff; }
+  button.on.drop { border-color:var(--drop); background:#3a1010; color:#fff; }
+  button.apply { border-color:#4a5d00; color:#c8ff00; }
+  label { color:var(--mut); font-size:12.5px; display:flex; align-items:center; gap:6px; }
+  .wrap { position:relative; display:inline-block; touch-action:none; max-width:100%; }
+  canvas { display:block; max-width:100%; height:auto; cursor:crosshair; border-radius:6px; }
+  #paint { position:absolute; left:0; top:0; }
+  .msg { color:var(--mut); font-size:12.5px; margin-top:4px; min-height:17px; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <button id="keep" class="keep on" title="Paint over parts of the object that were left out (K)">🟢 Keep</button>
+  <button id="drop" class="drop" title="Paint over background, floor or anything else that was kept (R)">🔴 Remove</button>
+  <label>Brush <input id="size" type="range" min="3" max="80" value="18"></label>
+  <button id="undo" title="Take back the last stroke (Ctrl+Z)">↶ Undo</button>
+  <button id="clear" title="Take back every stroke not yet applied">Clear</button>
+  <span style="flex:1"></span>
+  <button id="apply" class="apply" title="Cut the photo out again with your strokes">✔ Apply</button>
+</div>
+<div class="wrap" id="wrap"><canvas id="base"></canvas><canvas id="paint"></canvas></div>
+<div class="msg" id="msg">Paint green over what belongs to the object and red over what doesn't, then press Apply. A rough stroke is enough: the rest of the area follows its colour.</div>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var base = $("base"), paint = $("paint"), bctx = base.getContext("2d"), pctx = paint.getContext("2d");
+  var strokes = [], cur = null, mode = "keep", lastH = 0, key = null, img = null, mask = null;
+
+  function post(type, data) {
+    var m = { isStreamlitMessage: true, type: type };
+    for (var k in (data || {})) m[k] = data[k];
+    window.parent.postMessage(m, "*");
+  }
+  function fitHeight() {
+    var h = Math.ceil(document.body.scrollHeight) + 4;
+    if (h !== lastH) { lastH = h; post("streamlit:setFrameHeight", { height: h }); }
+  }
+  function say(t) { $("msg").innerHTML = t; fitHeight(); }
+
+  function drawBase() {
+    if (!img) return;
+    base.width = paint.width = img.width; base.height = paint.height = img.height;
+    bctx.drawImage(img, 0, 0);
+    if (mask) {
+      // dim what the cut-out leaves out, so you see at once what is kept
+      var off = document.createElement("canvas"); off.width = img.width; off.height = img.height;
+      var o = off.getContext("2d");
+      o.drawImage(mask, 0, 0, img.width, img.height);
+      var md = o.getImageData(0, 0, img.width, img.height), bd = bctx.getImageData(0, 0, img.width, img.height);
+      for (var i = 0; i < md.data.length; i += 4) {
+        if (md.data[i] < 128) { bd.data[i] *= 0.28; bd.data[i + 1] *= 0.28; bd.data[i + 2] *= 0.28; }
+      }
+      bctx.putImageData(bd, 0, 0);
+    }
+    drawStrokes(); fitHeight();
+  }
+  function drawStrokes() {
+    pctx.clearRect(0, 0, paint.width, paint.height);
+    strokes.concat(cur ? [cur] : []).forEach(function (s) {
+      pctx.strokeStyle = s.keep ? "rgba(56,211,107,.65)" : "rgba(255,77,77,.65)";
+      pctx.fillStyle = pctx.strokeStyle;
+      pctx.lineWidth = 2 * s.r; pctx.lineCap = "round"; pctx.lineJoin = "round";
+      pctx.beginPath();
+      s.pts.forEach(function (p, i) { if (i) pctx.lineTo(p[0], p[1]); else pctx.moveTo(p[0], p[1]); });
+      if (s.pts.length === 1) { pctx.arc(s.pts[0][0], s.pts[0][1], s.r, 0, 6.283); pctx.fill(); } else pctx.stroke();
+    });
+    $("undo").disabled = $("clear").disabled = $("apply").disabled = !strokes.length;
+  }
+  function at(e) {
+    var r = paint.getBoundingClientRect();
+    return [Math.round((e.clientX - r.left) * paint.width / r.width * 10) / 10,
+            Math.round((e.clientY - r.top) * paint.height / r.height * 10) / 10];
+  }
+  function brush() {   // brush radius in image pixels, so it looks the same however the picture is scaled
+    var r = paint.getBoundingClientRect();
+    return (+$("size").value / 2) * (paint.width / Math.max(1, r.width));
+  }
+  paint.addEventListener("pointerdown", function (e) {
+    if (!img) return;
+    paint.setPointerCapture(e.pointerId);
+    cur = { keep: mode === "keep", r: Math.round(brush() * 10) / 10, pts: [at(e)] }; drawStrokes();
+  });
+  paint.addEventListener("pointermove", function (e) {
+    if (!cur) return;
+    var p = at(e), q = cur.pts[cur.pts.length - 1];
+    if (Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) >= 1.5) { cur.pts.push(p); drawStrokes(); }
+  });
+  function end() {
+    if (!cur) return;
+    strokes.push(cur); cur = null; drawStrokes();
+    say(strokes.length + " stroke" + (strokes.length === 1 ? "" : "s") + " not applied yet. Press <b>Apply</b> to cut it out again.");
+  }
+  paint.addEventListener("pointerup", end); paint.addEventListener("pointercancel", end);
+
+  function setMode(m) { mode = m; $("keep").classList.toggle("on", m === "keep"); $("drop").classList.toggle("on", m === "drop"); }
+  $("keep").onclick = function () { setMode("keep"); };
+  $("drop").onclick = function () { setMode("drop"); };
+  $("undo").onclick = function () { strokes.pop(); drawStrokes(); };
+  $("clear").onclick = function () { strokes = []; drawStrokes(); };
+  $("apply").onclick = function () {
+    if (!strokes.length) return;
+    post("streamlit:setComponentValue", { value: { key: key, strokes: strokes, id: Date.now().toString(36) }, dataType: "json" });
+    say("Cutting it out again with your strokes…");
+    strokes = []; drawStrokes();
+  };
+  document.addEventListener("keydown", function (e) {
+    var k = (e.key || "").toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); strokes.pop(); drawStrokes(); }
+    else if (k === "k") setMode("keep"); else if (k === "r") setMode("drop");
+  });
+
+  function load(src, cb) { if (!src) return cb(null); var i = new Image(); i.onload = function () { cb(i); }; i.onerror = function () { cb(null); }; i.src = src; }
+  window.addEventListener("message", function (e) {
+    var d = e.data || {};
+    if (d.type !== "streamlit:render") return;
+    var a = d.args || {};
+    if (a.key !== key) { strokes = []; cur = null; key = a.key; }   // another photo: start clean
+    load(a.image, function (i) { img = i; load(a.mask, function (m) { mask = m; drawBase(); }); });
+  });
+  post("streamlit:componentReady", { apiVersion: 1 });
+  drawStrokes(); fitHeight();
+})();
+</script>
+</body>
+</html>
