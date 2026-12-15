@@ -409,13 +409,13 @@ def on_object(K, R, t, w, h, P: np.ndarray) -> np.ndarray:
     return cv2.erode(m.astype(np.uint8), np.ones((int(max(3, 1.5 * ds)) | 1,) * 2, np.uint8)) > 0
 
 
-def _agreement(close, full, Kc, Rc, tc, Kf, Rf, tf, P) -> float:
+def _agreement(close, full, Kc, Rc, tc, Kf, Rf, tf, P, with_map: bool = False):
     """How well the full shot, seen from the close-up's camera over the object's surface, matches the
     close-up (correlation of the blurred pictures, -1..1)."""
     h, w = close.shape[:2]
     z = _depth_dense(P, Kc, Rc, tc, w, h); ok = np.isfinite(z)
     if ok.mean() < 0.05:
-        return -1.0
+        return (-1.0, None) if with_map else -1.0
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
     rays = np.dstack([(xs - Kc[0, 2]) / Kc[0, 0], (ys - Kc[1, 2]) / Kc[1, 1], np.ones_like(xs)])
     X = ((rays * np.where(ok, z, 0)[..., None]) - tc) @ Rc
@@ -426,10 +426,46 @@ def _agreement(close, full, Kc, Rc, tc, Kf, Rf, tf, P) -> float:
     fm = full[..., 3] > 127 if full.ndim == 3 and full.shape[2] == 4 else np.ones(full.shape[:2], bool)
     ok &= cv2.remap(fm.astype(np.uint8), uf, vf, cv2.INTER_NEAREST) > 0
     if ok.sum() < 500:
-        return -1.0
+        return (-1.0, None) if with_map else -1.0
     a = cv2.cvtColor(cv2.GaussianBlur(close, (0, 0), 3), cv2.COLOR_BGR2GRAY).astype(float)[ok]
     b = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY).astype(float)[ok]
-    return float(np.corrcoef(a, b)[0, 1]) if a.std() > 1 and b.std() > 1 else -1.0
+    r = float(np.corrcoef(a, b)[0, 1]) if a.std() > 1 and b.std() > 1 else -1.0
+    if not with_map:
+        return r
+    # where the close-up roughly agrees with the object in the full shot (drops floor and background
+    # that the coarse shape reaches into)
+    la = cv2.cvtColor(cv2.GaussianBlur(close, (0, 0), 4), cv2.COLOR_BGR2LAB).astype(np.float32)
+    lb = cv2.cvtColor(cv2.GaussianBlur(ref, (0, 0), 2), cv2.COLOR_BGR2LAB).astype(np.float32)
+    m = ok & (np.linalg.norm(la - lb, axis=2) < 45)
+    m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((21, 21), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8)) > 0
+    return r, m & ok
+
+
+def _cut_out(img: np.ndarray, hull: np.ndarray, side: int = 480) -> np.ndarray:
+    """The object in a close-up: where its rays miss the shape is surely background; GrabCut learns that
+    background's colours (a floor, a showroom) and takes them out of the part the shape covers too."""
+    h, w = img.shape[:2]
+    sc = side / max(h, w)
+    small = cv2.resize(img, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
+    hs = cv2.resize(hull.astype(np.uint8), (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+    out_ = ~cv2.dilate(hs.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    if out_.mean() < 0.02 or hs.mean() < 0.02:
+        return hull
+    m = np.where(hs, cv2.GC_PR_FGD, cv2.GC_PR_BGD).astype(np.uint8)
+    m[out_] = cv2.GC_BGD
+    m[cv2.erode(hs.astype(np.uint8), np.ones((41, 41), np.uint8)) > 0] = cv2.GC_PR_FGD
+    try:
+        cv2.grabCut(small, m, None, np.zeros((1, 65)), np.zeros((1, 65)), 4, cv2.GC_INIT_WITH_MASK)
+    except cv2.error:
+        return hull
+    fg = ((m == cv2.GC_FGD) | (m == cv2.GC_PR_FGD)).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(fg)
+    if n > 1:                                   # keep the pieces of any size, drop specks
+        keep = [k for k in range(1, n) if st[k, cv2.CC_STAT_AREA] >= 0.01 * fg.size]
+        fg = np.isin(lab, keep).astype(np.uint8)
+    fg = cv2.resize(fg, (w, h), interpolation=cv2.INTER_LINEAR) > 0
+    return fg & hull
 
 
 def pose_closeups(folder: str, *, min_features: int = 40, min_agreement: float = 0.2,
@@ -465,15 +501,15 @@ def pose_closeups(folder: str, *, min_features: int = 40, min_agreement: float =
             report.append(dict(r, note="too little of it matches the full shots to place it")); continue
         i_on = scene.names.index(cam["on"])
         fu = cv2.imread(scene.paths[i_on], cv2.IMREAD_UNCHANGED)
-        agree = _agreement(im[..., :3], fu, cam["K"], cam["R"], cam["t"], scene.K[i_on], scene.R[i_on],
-                           scene.t[i_on], P) if fu is not None else -1.0
+        agree, amap = _agreement(im[..., :3], fu, cam["K"], cam["R"], cam["t"], scene.K[i_on], scene.R[i_on],
+                                 scene.t[i_on], P, with_map=True) if fu is not None else (-1.0, None)
         if agree < min_agreement:            # the features agree but the picture doesn't: a look-alike part
             c.pop("camera", None)
             report.append(dict(r, note="where its features point, the full shot looks different")); continue
         if not c.get("on") or not c.get("box"):
             c["on"], c["box"], c["auto"] = cam["on"], cam["box"], True
         h, w = im.shape[:2]
-        mask = on_object(cam["K"], cam["R"], cam["t"], w, h, P)
+        mask = _cut_out(im[..., :3], on_object(cam["K"], cam["R"], cam["t"], w, h, P))
         if own is not None:
             mask &= own
         if mask.mean() < 0.05:
