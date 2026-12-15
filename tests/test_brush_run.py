@@ -162,3 +162,12 @@ def test_download_names():
     assert brush_run.release_asset("Darwin", "arm64").endswith("apple-darwin.tar.xz")
     with pytest.raises(brush_run.BrushError):
         brush_run.release_asset("Linux", "aarch64")
+
+
+def test_finds_a_brush_built_from_its_code():
+    """The newest Brush, built from its code, is a program called brush-cli."""
+    built = brush_run.BRUSH_DIR / "brush" / "target" / "release" / "brush-cli"
+    built.parent.mkdir(parents=True)
+    built.write_text(Path(FAKE).read_text())
+    built.chmod(0o755)
+    assert brush_run.find_brush() == str(built)

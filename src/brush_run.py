@@ -35,7 +35,7 @@ HOME = Path(os.environ.get("ALIGNNER_HOME", Path.home() / ".alignner"))
 SETTINGS = HOME / "settings.json"
 BRUSH_DIR = HOME / "brush"                      # where "Get Brush" puts it
 RELEASES = "https://github.com/ArthurBrussee/brush/releases"
-NAMES = ["brush_app", "brush", "brush-app"]     # release binary, cargo build, older builds
+NAMES = ["brush_app", "brush", "brush-app", "brush-cli"]   # release binary, cargo builds, newer headless build
 IS_WIN = os.name == "nt"
 
 Progress = Callable[[float, str], None]
