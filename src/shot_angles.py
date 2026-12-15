@@ -104,6 +104,13 @@ def _footprint(cam, X, rad):
     img[v[ok].astype(int), u[ok].astype(int)] = 1
     r = max(1, int(np.ceil(rad))); return cv2.dilate(img, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)) > 0
 
+def _shell(occ, ax):
+    """The carved shape's outer voxels only. Its outline in any photo is the same as the solid's
+    (every ray through the outline crosses the surface), at a tenth of the points to project."""
+    from scipy.ndimage import binary_erosion
+    idx = np.nonzero(occ & ~binary_erosion(occ, border_value=0))
+    return np.stack([ax[k][idx[k]] for k in range(3)], -1)
+
 def carve(cams, masks, lo, hi, n, miss=0):
     """Visual hull on an n-voxel grid. miss: how many outlines a voxel may fall outside of
     (1 forgives one cut-out that lost a part, e.g. a dark roof against a dark wall)."""
@@ -150,7 +157,7 @@ def place(masks, angles, *, rounds=3, el0=6.0, symmetric=True, miss=0, lens=3.0,
         cs = [_fit_to_bbox(Cam(a, e, 10, 0, 0, c.f, c.w, c.h), box, _bbox(m)) for c, m, a in zip(cams, masks, angles)]
         mc, mm = mirrored(cs, masks, angles) if symmetric else ([], [])
         occ, ax, st = carve(cs + mc, masks + mm, lo, hi, 70, miss)
-        X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+        X = _shell(occ, ax)
         if len(X) < 50: continue
         sc = []
         for c, m in zip(cs, masks):
@@ -162,7 +169,7 @@ def place(masks, angles, *, rounds=3, el0=6.0, symmetric=True, miss=0, lens=3.0,
     for rd in range(rounds):
         mc, mm = mirrored(cams, masks, angles) if symmetric else ([], [])
         occ, ax, st = carve(cams + mc, masks + mm, lo, hi, 90, miss)
-        X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+        X = _shell(occ, ax)
         if len(X) < 50: X = box
         lo = X.min(0) - 3 * st; hi = X.max(0) + 3 * st
         tot = []
@@ -220,7 +227,7 @@ def trim_to_others(cams, masks, angles, lo, hi, *, symmetric=True, n=110, grow=0
         oa = [a for j, a in enumerate(angles) if j != i]
         mc, mm = mirrored(oc, om, oa) if symmetric else ([], [])
         occ, ax, st = carve(oc + mc, om + mm, lo, hi, n)
-        X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+        X = _shell(occ, ax)
         if len(X) < 50:
             out.append(m); cut.append(0.0); continue
         c = cams[i]
@@ -244,7 +251,7 @@ def _loo_match(cams, masks, angles, lo, hi, symmetric, miss, n):
         oa = [a for j, a in enumerate(angles) if j != i]
         mc, mm = mirrored(oc, om, oa) if symmetric else ([], [])
         occ, ax, st = carve(oc + mc, om + mm, lo, hi, n, miss if len(oc) >= 6 else 0)
-        X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+        X = _shell(occ, ax)
         if len(X) < 50:
             return 0.0
         c = _fit_to_bbox(cams[i], X, _bbox(m))
@@ -292,7 +299,7 @@ def refine_each(cams, masks, angles, lo, hi, *, symmetric=True, miss=0, n=110, p
                 if min(abs((-angles[i] - b + 180) % 360 - 180) for b in oa) >= 20:
                     mc, mm = mc + mc2, mm + mm2
             occ, ax, st = carve(oc + mc, om + mm, lo, hi, n, miss if len(oc) >= 6 else 0)
-            X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+            X = _shell(occ, ax)
             if len(X) < 50:
                 tot.append(float("nan")); continue
             c0 = cams[i]; best = (-1.0, c0)
@@ -498,7 +505,7 @@ def build_from_angles(cutouts: Sequence[str], angles: Sequence[float], out_dir: 
                              progress=lambda m: pr(0.05 + 0.3 * (k + 0.5) / len(tries), "Placing the cameras: " + m))
         mc, mm = mirrored(cams, masks, [c.th for c in cams]) if symmetric else ([], [])
         occ, ax, st0 = carve(cams + mc, masks + mm, lo, hi, 90, miss)
-        X = np.stack(np.meshgrid(*ax, indexing="ij"), -1)[occ]
+        X = _shell(occ, ax)
         sc = float(np.mean(outline_match(cams, masks, X, st0))) if len(X) else 0.0
         if best is None or sc > best[0]:
             best = (sc, cams, lo, hi, k)
