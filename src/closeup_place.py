@@ -442,7 +442,34 @@ def _agreement(close, full, Kc, Rc, tc, Kf, Rf, tf, P, with_map: bool = False):
     return r, m & ok
 
 
-def _cut_out(img: np.ndarray, hull: np.ndarray, side: int = 480) -> np.ndarray:
+_BINS = 16
+
+
+def _lab_hist(px: np.ndarray) -> np.ndarray:
+    H, _ = np.histogramdd(px.reshape(-1, 3).astype(float), bins=(_BINS,) * 3, range=[(0, 256)] * 3)
+    return H / max(H.sum(), 1.0)
+
+
+def _bg_likeness(img: np.ndarray, Hb: np.ndarray, Hf: np.ndarray) -> np.ndarray:
+    """Log odds that each pixel's colour is background rather than object, from colour tables."""
+    L = cv2.cvtColor(img, cv2.COLOR_BGR2Lab).astype(int) // (256 // _BINS)
+    a, b, c = L[..., 0], L[..., 1], L[..., 2]
+    return np.log((Hb[a, b, c] + 1e-6) / (Hf[a, b, c] + 1e-6))
+
+
+def _object_colours(scene, views) -> np.ndarray:
+    """The object's own colours, from the inside of every cut-out in the export."""
+    px = []
+    for i in views:
+        im = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
+        if im is None or im.ndim < 3 or im.shape[2] < 4:
+            continue
+        a = cv2.erode((im[..., 3] > 200).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        px.append(cv2.cvtColor(im[..., :3], cv2.COLOR_BGR2Lab)[a][::4])
+    return _lab_hist(np.concatenate(px)) if px else np.full((_BINS,) * 3, 1.0 / _BINS ** 3)
+
+
+def _cut_out(img: np.ndarray, hull: np.ndarray, side: int = 480, bg: Optional[np.ndarray] = None) -> np.ndarray:
     """The object in a close-up: where its rays miss the shape is surely background; GrabCut learns that
     background's colours (a floor, a showroom) and takes them out of the part the shape covers too."""
     h, w = img.shape[:2]
@@ -450,11 +477,18 @@ def _cut_out(img: np.ndarray, hull: np.ndarray, side: int = 480) -> np.ndarray:
     small = cv2.resize(img, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
     hs = cv2.resize(hull.astype(np.uint8), (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
     out_ = ~cv2.dilate(hs.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
-    if out_.mean() < 0.02 or hs.mean() < 0.02:
+    if hs.mean() < 0.02:
         return hull
     m = np.where(hs, cv2.GC_PR_FGD, cv2.GC_PR_BGD).astype(np.uint8)
     m[out_] = cv2.GC_BGD
     m[cv2.erode(hs.astype(np.uint8), np.ones((41, 41), np.uint8)) > 0] = cv2.GC_PR_FGD
+    if bg is not None:   # colours seen around the object in the other close-ups, and never on it
+        b = cv2.resize(bg.astype(np.float32), (small.shape[1], small.shape[0]), interpolation=cv2.INTER_AREA)
+        m[hs & (b > 0.7)] = cv2.GC_PR_BGD
+        m[hs & (cv2.erode((b > 2.5).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)] = cv2.GC_BGD
+    sure_bg = (m == cv2.GC_BGD).mean()
+    if sure_bg < 0.01 or (m == cv2.GC_PR_FGD).mean() < 0.02:   # nothing known to be background: keep the shape
+        return hull
     try:
         cv2.grabCut(small, m, None, np.zeros((1, 65)), np.zeros((1, 65)), 4, cv2.GC_INIT_WITH_MASK)
     except cv2.error:
@@ -485,7 +519,7 @@ def pose_closeups(folder: str, *, min_features: int = 40, min_agreement: float =
     lens = float(np.median([scene.K[i][0, 0] / max(scene.size[i]) for i in views]))
     pr(0.0, "Reading the full shots")
     feats = surface_features(scene, P, views)
-    added, report = [], []
+    added, report, placed = [], [], []
     for k, c in enumerate(spec):
         pr((k + 0.5) / max(1, len(spec)), f"Close-up {k + 1}/{len(spec)}: finding where it sits on the object")
         r = {"file": c["file"], "camera": False}
@@ -501,18 +535,31 @@ def pose_closeups(folder: str, *, min_features: int = 40, min_agreement: float =
             report.append(dict(r, note="too little of it matches the full shots to place it")); continue
         i_on = scene.names.index(cam["on"])
         fu = cv2.imread(scene.paths[i_on], cv2.IMREAD_UNCHANGED)
-        agree, amap = _agreement(im[..., :3], fu, cam["K"], cam["R"], cam["t"], scene.K[i_on], scene.R[i_on],
-                                 scene.t[i_on], P, with_map=True) if fu is not None else (-1.0, None)
+        agree = _agreement(im[..., :3], fu, cam["K"], cam["R"], cam["t"], scene.K[i_on], scene.R[i_on],
+                           scene.t[i_on], P) if fu is not None else -1.0
         if agree < min_agreement:            # the features agree but the picture doesn't: a look-alike part
             c.pop("camera", None)
             report.append(dict(r, note="where its features point, the full shot looks different")); continue
         if not c.get("on") or not c.get("box"):
             c["on"], c["box"], c["auto"] = cam["on"], cam["box"], True
         h, w = im.shape[:2]
-        mask = _cut_out(im[..., :3], on_object(cam["K"], cam["R"], cam["t"], w, h, P))
+        placed.append((c, r, im, own, cam, on_object(cam["K"], cam["R"], cam["t"], w, h, P)))
+    # what lies around the object (a floor, a showroom) shows outside the shape in some close-ups;
+    # its colours, against the object's own, take it out where the coarse shape covers it in others
+    Hf = _object_colours(scene, views) if placed else None
+    ring = [cv2.cvtColor(im[..., :3], cv2.COLOR_BGR2Lab)[
+                ~cv2.dilate(hull.astype(np.uint8), np.ones((25, 25), np.uint8)).astype(bool)][::3]
+            for c, r, im, own, cam, hull in placed]
+    ring = [x for x in ring if len(x)]
+    Hb = _lab_hist(np.concatenate(ring)) if ring else None
+    for c, r, im, own, cam, hull in placed:
+        h, w = im.shape[:2]
+        bgl = _bg_likeness(im[..., :3], Hb, Hf) if Hb is not None else None
+        mask = _cut_out(im[..., :3], hull, bg=bgl)
         if own is not None:
             mask &= own
         if mask.mean() < 0.05:
+            c.pop("camera", None)
             report.append(dict(r, note="its camera doesn't see enough of the object")); continue
         name = f"{CLOSEUP_PREFIX}{Path(c['file']).stem}.png"
         rgba = np.dstack([im[..., :3], (mask * 255).astype(np.uint8)])
