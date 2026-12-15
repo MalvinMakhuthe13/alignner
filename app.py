@@ -739,7 +739,7 @@ def shot_angle_panel(paths) -> None:
         st.success(f"Placed {len(res['names'])} photos"
                    + (f" + {res['mirrored']} mirrored for the side nobody shot" if res["mirrored"] else "")
                    + (f" · {res['closeups']} close-up{'s' if res['closeups'] != 1 else ''} to add" if res["closeups"] else "")
-                   + ". Make the splat in ⑥, or open the folder in Brush.")
+                   + ". Make the splat in ⑥: with this few photos it keeps the shape, where Brush tends to smear it.")
         if ss.get("export_zip"):
             st.download_button("⬇️ COLMAP folder for Brush (.zip)", ss["export_zip"], "alignner_shot_angles.zip",
                                "application/zip", key="angle_dl")
@@ -750,6 +750,9 @@ def shot_angle_panel(paths) -> None:
                      hide_index=True, **FULL)
         if any(m_ < 0.7 for m_ in res["match"]):
             st.warning("A photo's outline matches poorly: check its angle and its cut-out.")
+        elif any(m_ < 0.9 for m_ in res["match"]):
+            st.info("Some outlines don't quite agree. If a cut-out still holds background (a building, the floor, "
+                    "a shadow), draw it again: with this few photos that background becomes part of the car.")
         if res.get("top") and Path(res["top"]).exists():
             st.image(res["top"], caption="From above: the shape, your cameras (green), mirrored ones (magenta)", width=420)
 
