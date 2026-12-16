@@ -14,6 +14,8 @@ A bench file (JSON) lists the sets. Three kinds:
                Measures: outline match per photo, fitted angles, time. With "reference"
                cut-outs (clean ones) it also builds from those and reports how far the
                cameras placed from your cut-outs are from the ones placed from clean ones.
+               "mirror": false turns off the mirrored copies (for a car that isn't the same on
+               both sides, or one that moved between photos); it is on when left out.
   cutouts      photos or frames + true masks → automatic cut-outs (see src/auto_cut.py).
                Measures: overlap with the truth (IoU) per photo, time.
 
@@ -170,6 +172,7 @@ def run_shot_angles(spec: dict, root: Path, work: Path, base: Optional[Path], pr
     def build(folder: str, tag: str):
         t0 = time.time()
         b = build_from_angles([str(root / folder / n) for n in names], angles, str(work / tag),
+                              symmetric=bool(spec.get("mirror", True)),
                               progress=lambda f, m: pr(0.5 * f if tag == "yours" else 0.5 + 0.5 * f, m))
         return b, time.time() - t0
 
@@ -180,6 +183,7 @@ def run_shot_angles(spec: dict, root: Path, work: Path, base: Optional[Path], pr
            "outline_match_min": round(float(np.min(b.match)), 3),
            "angles": [round(float(a) % 360, 1) for a in b.angles],
            "heights": [round(float(h), 1) for h in b.heights]}
+    _camera_picture(work / "yours", work / "pictures" / "cameras_from_above.jpg")
     if spec.get("reference"):
         r, _ = build(spec["reference"], "clean")
         da = [abs((float(x) - float(y) + 180) % 360 - 180) for x, y in zip(b.angles, r.angles)]
