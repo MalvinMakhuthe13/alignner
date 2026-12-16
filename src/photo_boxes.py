@@ -117,6 +117,27 @@ def paint(strokes: Sequence[Stroke], size: Tuple[int, int], scale: float = 1.0) 
     return lab == 1, lab == 2
 
 
+def exact_with_strokes(mask: Optional[np.ndarray], strokes: Sequence[Stroke], size: Tuple[int, int],
+                       scale: float = 1.0) -> np.ndarray:
+    """Only your paint decides: the cut-out so far, plus everything painted green, minus
+    everything painted red, with nothing trimmed or grown by itself. A spot you ring with green
+    is kept inside too (unless you painted red in it). `size` is (width, height)."""
+    w, h = size
+    keep, drop = paint(strokes, (w, h), scale)
+    base = (mask > 0) if mask is not None else np.zeros((h, w), bool)
+    out = (base | keep) & ~drop
+    if not out.any():
+        return out.astype(np.uint8)
+    ff = out.astype(np.uint8).copy()
+    cv2.floodFill(ff, np.zeros((h + 2, w + 2), np.uint8), (0, 0), 1)
+    holes = (ff == 0) & ~out
+    if holes.any():
+        hn, hl = cv2.connectedComponents(holes.astype(np.uint8), connectivity=4)
+        red = np.unique(hl[drop & holes])
+        out = out | (holes & ~np.isin(hl, red[red > 0]))
+    return out.astype(np.uint8)
+
+
 def refine_with_strokes(img: np.ndarray, mask: Optional[np.ndarray], strokes: Sequence[Stroke],
                         scale: float = 1.0, iters: int = 5) -> np.ndarray:
     """Cut the object out again with brush strokes: green strokes are certainly the object,
@@ -208,11 +229,13 @@ def _own_alpha(path: str, side: int) -> Optional[np.ndarray]:
 
 
 def cutout(path: str, shape: Optional[Shape], side: int = 900,
-           strokes: Optional[Sequence[Stroke]] = None, base: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
+           strokes: Optional[Sequence[Stroke]] = None, base: Optional[np.ndarray] = None,
+           exact: bool = False) -> Optional[np.ndarray]:
     """The object cut out of the photo from your box or lasso (or the photo's own
     transparency when it is already a cut-out), touched up with your brush strokes, as it
     will be used for lining up: RGBA at shown size (transparent where it is left out).
     base: a mask made another way (the automatic cut-out), used when nothing is drawn.
+    exact: only your paint decides (green always stays, red always goes, nothing else changes).
     None if nothing could be cut."""
     from .masking import grabcut_shape
     img, s = shown(path, side)
@@ -231,7 +254,8 @@ def cutout(path: str, shape: Optional[Shape], side: int = 900,
     if m is None or not m.any():
         m = _own_alpha(path, side)
     if strokes:
-        m = refine_with_strokes(bgr, m, strokes, s)
+        m = (exact_with_strokes(m, strokes, (img.shape[1], img.shape[0]), s) if exact
+             else refine_with_strokes(bgr, m, strokes, s))
     if m is None or not m.any():
         return None
     return np.dstack([img, (m > 0).astype(np.uint8) * 255])
