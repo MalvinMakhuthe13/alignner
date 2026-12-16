@@ -228,6 +228,11 @@ def photo_strokes(path: str) -> list:
     return (ss.get("photo_strokes") or {}).get(path) or []
 
 
+def brush_exact() -> bool:
+    """Only your paint decides what stays (no trimming near your strokes); on unless you turn it off."""
+    return bool(ss.get("brush_exact", True))
+
+
 def auto_mask(path: str) -> Optional[np.ndarray]:
     """The automatic cut-out of a photo (1 = subject), if it has one."""
     f = (ss.get("photo_auto") or {}).get(path)
@@ -247,7 +252,8 @@ def finished_cutouts(paths) -> dict:
         base = auto_mask(p)
         if base is None and not photo_strokes(p):
             continue
-        rgba = pb.cutout(p, drawn.get(p), side=1600, strokes=photo_strokes(p) or None, base=base)
+        rgba = pb.cutout(p, drawn.get(p), side=1600, strokes=photo_strokes(p) or None, base=base,
+                         exact=brush_exact())
         if rgba is not None and (rgba[..., 3] > 127).any():
             out[p] = (rgba[..., 3] > 127).astype(np.uint8)
     return out
@@ -691,10 +697,12 @@ def photo_box_picker(paths) -> None:
     if path in drawn or own_alpha or auto_ is not None:
         cache = ss.setdefault("pbox_cuts", {})
         strokes = photo_strokes(path)
-        ck = (path, repr(drawn.get(path)), len(strokes), repr(strokes[-1:]), (ss.get("photo_auto") or {}).get(path))
+        ck = (path, repr(drawn.get(path)), len(strokes), repr(strokes[-1:]), (ss.get("photo_auto") or {}).get(path),
+              brush_exact())
         if ck not in cache:
             with st.spinner("Cutting it out…"):
-                cache[ck] = pb.cutout(path, drawn.get(path), strokes=strokes or None, base=auto_)
+                cache[ck] = pb.cutout(path, drawn.get(path), strokes=strokes or None, base=auto_,
+                                      exact=brush_exact())
         rgba = cache[ck]
         if rgba is None:
             st.warning("Nothing could be cut out from that. Draw a little wider round it, or paint the object "
@@ -709,11 +717,22 @@ def photo_box_picker(paths) -> None:
                 drawn[path] = None                   # already a cut-out: counts as cut out
     with st.expander("🖌️ Fix the cut-out with the brush" + (" (in use)" if photo_strokes(path) else ""),
                      expanded=bool(photo_strokes(path))):
-        st.caption("Paint green over what must stay and red over what must go (building, floor, people), then "
-                   "press Apply. Alignner cuts the photo out again: your strokes are certain, the rest follows "
-                   "colour and edges, and only the parts your strokes touch change. A few strokes per photo are "
-                   "usually enough; paint again and Apply again to fix what's left. Works without a box too: "
-                   "paint the object green.")
+        st.toggle("Keep exactly what I paint", value=brush_exact(), key=f"brush_exact_w_{crc}",
+                  on_change=lambda k_=f"brush_exact_w_{crc}": ss.__setitem__("brush_exact", bool(ss[k_])),
+                  help="On: whatever you paint green stays and whatever you paint red goes, and nothing else "
+                       "is trimmed or added by itself. A spot you ring with green is kept inside too. "
+                       "Off: Alignner also follows the photo's colours and edges round your strokes.")
+        if brush_exact():
+            st.caption("Paint green over what must stay and red over what must go (building, floor, people), then "
+                       "press Apply. Only your paint changes the cut-out: green always stays, red always goes, "
+                       "nothing is trimmed by itself. Ring a part with green to keep everything inside it. "
+                       "Works without a box too: paint the object green, or ring it.")
+        else:
+            st.caption("Paint green over what must stay and red over what must go (building, floor, people), then "
+                       "press Apply. Alignner cuts the photo out again: your strokes are certain, the rest follows "
+                       "colour and edges, and only the parts your strokes touch change. A few strokes per photo are "
+                       "usually enough; paint again and Apply again to fix what's left. Works without a box too: "
+                       "paint the object green.")
         mask_img = None
         if rgba is not None:
             mask_img = _data_url(np.where(rgba[..., 3] > 127, 255, 0).astype(np.uint8), ".png")
@@ -901,7 +920,7 @@ def shot_angle_panel(paths) -> None:
             for x in full:
                 im = cv2.imread(x)
                 rgba = pb.cutout(x, drawn[x], side=max(im.shape[:2]) if im is not None else 900,
-                                 strokes=photo_strokes(x) or None, base=auto_mask(x))
+                                 strokes=photo_strokes(x) or None, base=auto_mask(x), exact=brush_exact())
                 if rgba is None:
                     raise ValueError(f"Nothing could be cut out of {Path(x).name}. Draw round it again.")
                 cp_ = work / "cuts" / (Path(x).stem + ".png")
@@ -923,7 +942,7 @@ def shot_angle_panel(paths) -> None:
                         continue
                     if shape_ is not None or photo_strokes(k_) or auto_mask(k_) is not None:  # its own cut-out keeps only the part
                         rgba = pb.cutout(k_, shape_, side=max(im.shape[:2]), strokes=photo_strokes(k_) or None,
-                                         base=auto_mask(k_))
+                                         base=auto_mask(k_), exact=brush_exact())
                         if rgba is not None:
                             im = np.dstack([rgba[..., :3][..., ::-1], rgba[..., 3]])
                     f_ = f"closeups/{Path(k_).stem}.png"

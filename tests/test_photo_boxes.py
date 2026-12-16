@@ -119,3 +119,39 @@ def test_strokes_come_back_in_the_photos_own_pixels():
 
 def test_a_photo_cut_out_with_the_brush_alone_is_left_to_the_strokes():
     assert pb.for_alignment({"a.png": None, "b.png": (0, 0, 4, 4)}, {}, ["a.png", "b.png"]) == {"b.png": (0, 0, 4, 4)}
+
+
+def test_keep_exactly_what_you_paint():
+    """Only your paint decides: green always stays, red always goes, nothing is trimmed by
+    itself, and a part you ring with green is kept inside too."""
+    from src import photo_boxes as pb
+    h, w = 200, 300
+    base = np.zeros((h, w), np.uint8); base[60:140, 60:160] = 1          # a cut-out that missed a part
+    keep_line = {"keep": True, "r": 6, "pts": [[170, 100], [240, 100]]}  # paint the missed part green
+    ring = {"keep": True, "r": 4, "pts": [[200, 20], [260, 20], [260, 50], [200, 50], [200, 20]]}
+    red = {"keep": False, "r": 5, "pts": [[80, 100], [100, 100]]}       # a hole you want
+    out = pb.exact_with_strokes(base, [keep_line, ring, red], (w, h))
+    keep, drop = pb.paint([keep_line, ring, red], (w, h))
+    assert out[keep & ~drop].all()                                       # everything painted green stays
+    assert not out[drop].any()                                           # everything painted red goes
+    assert out[base.astype(bool) & ~drop].all()                          # the rest of the cut-out isn't trimmed
+    assert out[35, 230]                                                  # inside the green ring is kept
+    assert not out[180, 20] and not out[100, 280]                        # nothing grows by itself
+    # a ring with red painted inside keeps the red as a hole
+    out2 = pb.exact_with_strokes(None, [ring, {"keep": False, "r": 3, "pts": [[230, 35], [231, 35]]}], (w, h))
+    assert not out2[35, 230]
+
+
+def test_cutout_exact_keeps_green_that_grabcut_would_drop(tmp_path):
+    """A thin green stroke over background-coloured paint stays when only your paint decides."""
+    from src import photo_boxes as pb
+    img = np.full((200, 300, 3), 230, np.uint8)
+    cv2.rectangle(img, (60, 60), (160, 140), (40, 40, 200), -1)
+    p = tmp_path / "car.png"; cv2.imwrite(str(p), img)
+    base = np.zeros((200, 300), np.uint8); base[60:141, 60:161] = 1
+    strokes = [{"keep": True, "r": 5, "pts": [[170, 100], [250, 100]]}]   # over plain background
+    rgba = pb.cutout(str(p), None, side=300, strokes=strokes, base=base, exact=True)
+    a = rgba[..., 3] > 127
+    keep, _ = pb.paint(strokes, (300, 200))
+    assert a[keep].all() and a[base > 0].all()
+    assert a.sum() <= (base.astype(bool) | keep).sum() + 5

@@ -41,6 +41,11 @@ def test_painting_cuts_the_photo_out_and_undo_takes_it_back(tmp_path, monkeypatc
     assert not at.exception, at.exception
     assert at.session_state["photo_strokes"][p][0]["keep"]
     assert p in at.session_state["photo_boxes"]                       # counts as cut out
+    tg = [t for t in at.toggle if t.label == "Keep exactly what I paint"][0]
+    assert tg.value
+    at = tg.set_value(False).run()                                    # turn it off: the edges are followed again
+    assert not at.exception, at.exception
+    assert at.session_state["brush_exact"] is False
     undo = [b for b in at.button if b.label == "↶ Undo the last Apply"][0]
     at = undo.click().run()
     assert not at.exception
