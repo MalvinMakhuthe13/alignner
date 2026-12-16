@@ -258,14 +258,16 @@ def start_from_splats(splat_ply: str, out_ply: str, keep: int = 80_000) -> int:
     return len(data)
 
 
-def stage(export_dir: str, run_dir: str, start_ply: Optional[str] = None) -> Path:
+def stage(export_dir: str, run_dir: str, start_ply: Optional[str] = None,
+          resume_ply: Optional[str] = None) -> Path:
     """A clean copy of the export for Brush: images/, sparse/ and masks/ only.
 
     Brush treats any .ply in the folder as its starting cloud (newer builds pick the
     last one by name, which would be sparse_points.ply, not the Brush-ready cloud).
     Without them it starts from sparse/0/points3D, where Alignner already put the
     starting points chosen in ⑤. With start_ply (Alignner's own splats) it starts from those instead.
-    Photos are linked, not copied, where the disk allows.
+    With resume_ply (a splat Brush made earlier) it carries on from that splat exactly as it is, saved
+    as init.ply, the name Brush looks for. Photos are linked, not copied, where the disk allows.
     """
     src, dst = Path(export_dir), Path(run_dir) / "data"
     if not (src / "sparse" / "0").is_dir() or not (src / "images").is_dir():
@@ -285,9 +287,44 @@ def stage(export_dir: str, run_dir: str, start_ply: Optional[str] = None) -> Pat
                     os.link(f, out)
                 except OSError:
                     shutil.copy2(f, out)
-    if start_ply:
+    if resume_ply:
+        if not Path(resume_ply).exists():
+            raise BrushError("The splat to carry on from isn't there any more. Build it again first.")
+        shutil.copy2(resume_ply, dst / "init.ply")
+    elif start_ply:
         start_from_splats(start_ply, str(dst / "start.ply"))
     return dst
+
+
+def resume_args(info: BrushInfo, start_iter: int, steps: int, extra: Optional[List[str]] = None) -> List[str]:
+    """Brush settings to carry on training a splat from step start_iter up to steps.
+
+    Brush counts on from start_iter (--start-iter), so the splat keeps its place in Brush's own
+    schedule (when splats stop growing, how much SH colour is used). Brush starts its two shrinking
+    learning rates (positions and sizes) from the top again on every run, so they're set to where a run
+    planned for `steps` from the start would be at start_iter, and to shrink from there to Brush's usual
+    end value by the last step. A rate you set yourself in "Set every Brush setting myself" is kept."""
+    if "--start-iter" not in info.flags or start_iter <= 0 or steps <= start_iter:
+        return []
+    args = ["--start-iter", str(int(start_iter))]
+    given = set(extra or [])
+    defaults = {o.flag: o.default for o in options(info)}
+    for a, b in (("--lr-mean", "--lr-mean-end"), ("--lr-scale", "--lr-scale-end")):
+        if a not in info.flags or b not in info.flags or a in given or b in given:
+            continue
+        try:
+            lr0, lr1 = float(defaults.get(a) or ""), float(defaults.get(b) or "")
+        except ValueError:
+            continue
+        if lr0 <= 0 or lr1 <= 0:
+            continue
+        frac = start_iter / steps
+        here = lr0 * (lr1 / lr0) ** frac                      # where the planned schedule is now
+        # Brush shrinks from --lr-x to --lr-x-end over all `steps`, but only steps - start_iter are run:
+        # pick the end value so the last step lands on Brush's usual end value.
+        end = here * (lr1 / here) ** (steps / (steps - start_iter))
+        args += [a, f"{here:.6g}", b, f"{end:.6g}"]
+    return args
 
 
 def preview_every(steps: int) -> int:
@@ -326,6 +363,15 @@ class BrushResult:
     log: List[str] = field(default_factory=list)
 
 
+class BrushStopped(BrushError):
+    """Training was stopped before its last step; `ply` is Brush's last save (None if it saved nothing yet)."""
+
+    def __init__(self, msg: str, step: int = 0, ply: Optional[str] = None, seconds: float = 0.0,
+                 version: str = "", log: Optional[List[str]] = None):
+        super().__init__(msg)
+        self.step, self.ply, self.seconds, self.version, self.log = step, ply, seconds, version, log or []
+
+
 _REFINE = re.compile(r"Refine iter (\d+), (\d+) splats")
 _EVAL = re.compile(r"Eval iter (\d+): PSNR ([\d.]+), ssim ([\d.]+)")
 _EXPORT = re.compile(r"export_(\d+)\.ply$")
@@ -344,14 +390,17 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
           max_resolution: int = 1920, hold_out: bool = False, progress: Optional[Progress] = None,
           should_stop: Optional[Callable[[], bool]] = None, poll: float = 0.5,
           start_ply: Optional[str] = None, viewer: bool = False,
-          extra: Optional[List[str]] = None, live: Optional[Callable[[dict], None]] = None) -> BrushResult:
+          extra: Optional[List[str]] = None, live: Optional[Callable[[dict], None]] = None,
+          resume_ply: Optional[str] = None, start_iter: int = 0) -> BrushResult:
     """Train the export in Brush and return the finished splat.
 
     viewer: also open Brush's own window, so the splat can be watched forming step by step (orbit,
     zoom, look at the photos) exactly as in the Brush app. The window stays open when training ends;
     close it whenever you like. extra: more Brush settings (see options / changed_args).
     live: called about twice a second with where training stands and Brush's newest save (for the
-    studio's live view); Brush then saves more often so the splat can be watched forming."""
+    studio's live view); Brush then saves more often so the splat can be watched forming.
+    resume_ply, start_iter: carry on training a splat Brush made earlier, from the step it reached
+    (start_iter) up to `steps`, instead of starting over."""
     p = progress or (lambda f, m: None)
     exe = exe or find_brush()
     if not exe:
@@ -363,10 +412,18 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     if out.exists():
         shutil.rmtree(out)
     p(0.0, "Getting the photos ready for Brush…")
-    data = stage(export_dir, str(run), start_ply=start_ply)
-    cmd = build_command(info, str(data), str(out), steps=steps, max_resolution=max_resolution,
-                        eval_every_nth_photo=8 if hold_out else 0, extra=extra,
-                        export_every=preview_every(steps) if live else 0)
+    if resume_ply and steps <= start_iter:
+        raise BrushError(f"Carrying on needs more steps than the {start_iter:,} already done.")
+    data = stage(export_dir, str(run), start_ply=start_ply, resume_ply=resume_ply)
+    start_iter = int(start_iter) if resume_ply else 0
+    more = resume_args(info, start_iter, steps, extra) if resume_ply else []
+    # offset: a Brush that can't count on from start_iter trains the splat for the extra steps as a run of
+    # its own; its step numbers are then shifted so the page still shows the splat's whole count.
+    offset = start_iter if resume_ply and not more else 0
+    cmd = build_command(info, str(data), str(out), steps=steps - offset,
+                        max_resolution=max_resolution, eval_every_nth_photo=8 if hold_out else 0,
+                        extra=more + list(extra or []),
+                        export_every=preview_every(steps - start_iter) if live else 0)
     viewer = bool(viewer and info.viewer)
     if viewer:
         cmd.append("--with-viewer")
@@ -385,6 +442,9 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     st = {"iter": 0, "splats": 0, "psnr": None, "ssim": None, "loading": True}
     log: List[str] = []
 
+    def exports() -> Dict[int, Path]:
+        return {k + offset: v for k, v in _exports(out).items()} if out.exists() else {}
+
     def take() -> None:
         while True:
             try:
@@ -396,7 +456,7 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
             log.append(line)
             del log[:-300]
             if (m := _REFINE.search(line)):
-                st["iter"], st["splats"] = max(st["iter"], int(m.group(1))), int(m.group(2))
+                st["iter"], st["splats"] = max(st["iter"], int(m.group(1)) + offset), int(m.group(2))
             elif (m := _EVAL.search(line)):
                 st["psnr"], st["ssim"] = float(m.group(2)), float(m.group(3))
             elif "Completed loading" in line or "Start training loop" in line:
@@ -408,7 +468,7 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
         p(0.01, f"Starting {info.version} on your graphics…")
         while True:
             take()
-            ex = _exports(out) if out.exists() else {}
+            ex = exports()
             if ex:
                 st["iter"] = max(st["iter"], max(ex))
             done = proc.poll() is not None
@@ -426,7 +486,7 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
                 msg += f" · {_fmt(now - t0)} so far"
                 if first and it > first[1] and now - first[0] > 5:
                     msg += f", about {_fmt((now - first[0]) / (it - first[1]) * max(0, steps - it))} to go"
-                p(0.02 + 0.96 * min(1.0, it / steps), msg)
+                p(0.02 + 0.96 * min(1.0, max(0, it - start_iter) / max(1, steps - start_iter)), msg)
             else:
                 p(0.02, ("Brush is loading the photos…" if st["loading"] else "Brush is warming up the graphics…")
                   + f" ({_fmt(now - t0)})")
@@ -446,7 +506,7 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     finally:
         # stopped, or the page was left or changed (Streamlit ends this script mid-run): don't leave Brush running.
         # A finished run with its window open is left open for looking at the splat; the person closes it.
-        finished = viewer and not stopped and bool(_exports(out)) and max(_exports(out)) >= steps
+        finished = viewer and not stopped and bool(exports()) and max(exports()) >= steps
         if proc.poll() is None and not finished:
             proc.terminate()
             try:
@@ -459,9 +519,12 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
         proc.wait()
         reader.join(5)
         take()
-    ex = _exports(out) if out.exists() else {}
+    ex = exports()
     if stopped:
-        raise BrushError("Stopped." + (f" The last saved splat (step {max(ex):,}) is in {out}." if ex else ""))
+        last = max(ex) if ex else 0
+        raise BrushStopped("Stopped." + (f" The last saved splat (step {last:,}) is in {out}." if ex else ""),
+                           step=last, ply=str(ex[last]) if ex else None, seconds=time.time() - t0,
+                           version=info.version, log=log)
     if (proc.returncode not in (0, None)) or not ex:
         tail = "\n".join(log)[-1500:]
         raise BrushError(f"Brush stopped before finishing (exit code {proc.returncode}).\n{tail}")

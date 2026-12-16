@@ -24,7 +24,7 @@ def own_home(tmp_path, monkeypatch):
     monkeypatch.setattr(brush_run, "SETTINGS", tmp_path / "home" / "settings.json")
     monkeypatch.setattr(brush_run, "BRUSH_DIR", tmp_path / "home" / "brush")
     monkeypatch.delenv("ALIGNNER_BRUSH", raising=False)
-    for k in ("FAKE_BRUSH_STYLE", "FAKE_BRUSH_FAIL", "FAKE_BRUSH_SLOW"):
+    for k in ("FAKE_BRUSH_STYLE", "FAKE_BRUSH_FAIL", "FAKE_BRUSH_SLOW", "FAKE_BRUSH_NO_RESUME"):
         monkeypatch.delenv(k, raising=False)
 
 
@@ -114,9 +114,12 @@ def test_stopping_ends_brush(tmp_path, monkeypatch):
     stop = threading.Event()
     threading.Timer(1.0, stop.set).start()
     t0 = time.time()
-    with pytest.raises(brush_run.BrushError, match="Stopped"):
-        brush_run.train(str(exp), str(tmp_path / "run"), exe=FAKE, steps=100_000, should_stop=stop.is_set, poll=0.05)
+    with pytest.raises(brush_run.BrushStopped, match="Stopped") as e:
+        brush_run.train(str(exp), str(tmp_path / "run"), exe=FAKE, steps=20_000, should_stop=stop.is_set,
+                        poll=0.05, live=lambda d: None)
     assert time.time() - t0 < 15
+    # the last save is handed back, so the run can be kept and carried on from
+    assert e.value.step > 0 and Path(e.value.ply).exists() and f"{e.value.step}" in Path(e.value.ply).name
 
 
 def test_leaving_the_page_ends_brush(tmp_path, monkeypatch):
@@ -199,7 +202,8 @@ def test_brush_can_start_from_alignners_own_splats(tmp_path):
 def test_every_brush_setting_is_offered_and_only_changes_are_passed(monkeypatch):
     info = brush_run.inspect(FAKE)
     opts = {o.flag: o for o in brush_run.options(info)}
-    assert set(opts) == {"--sh-degree", "--max-splats"}            # Alignner's own controls aren't offered twice
+    assert set(opts) == {"--sh-degree", "--max-splats", "--lr-mean", "--lr-mean-end", "--lr-scale",
+                         "--lr-scale-end"}                          # Alignner's own controls aren't offered twice
     assert opts["--sh-degree"].default == "3" and opts["--sh-degree"].group == "Model Options"
     args = brush_run.changed_args(list(opts.values()), {"--sh-degree": "3", "--max-splats": "500000", "--nope": "1"})
     assert args == ["--max-splats", "500000"]
@@ -238,3 +242,63 @@ def test_opens_the_brush_app_itself_with_the_photos_ready(tmp_path, monkeypatch)
     assert json.loads(rec.read_text())["args"] == []                 # just the app, set up by hand
     import subprocess
     subprocess.run(["pkill", "-f", "fake_brush.py$"])
+
+
+def test_carrying_on_counts_on_from_the_step_reached(tmp_path, monkeypatch):
+    """Continue: Brush gets the earlier splat as init.ply and counts on from its step (--start-iter), with its
+    shrinking learning rates set to where a run planned for the new total would be, ending on Brush's usual end."""
+    monkeypatch.setenv("FAKE_BRUSH_STYLE", "old")
+    rec = tmp_path / "record.json"
+    monkeypatch.setenv("FAKE_BRUSH_RECORD", str(rec))
+    exp = make_export(tmp_path)
+    first = brush_run.train(str(exp), str(tmp_path / "run"), exe=FAKE, steps=2000, poll=0.01)
+    keep = tmp_path / "run" / "brush_splat_step2000.ply"
+    keep.write_bytes(Path(first.ply).read_bytes())
+    seen = []
+    r = brush_run.train(str(exp), str(tmp_path / "run"), exe=FAKE, steps=5000, poll=0.01,
+                        resume_ply=str(keep), start_iter=2000, progress=lambda f, m: seen.append((f, m)))
+    assert r.steps == 5000 and Path(r.ply).exists()
+    got = json.loads(rec.read_text())
+    a = got["args"]
+    assert [f for f in got["files"] if f.endswith(".ply")] == ["init.ply"]   # the earlier splat, as it was
+    assert a[a.index("--total-steps") + 1] == "5000" and a[a.index("--start-iter") + 1] == "2000"
+    lr, end = float(a[a.index("--lr-mean") + 1]), float(a[a.index("--lr-mean-end") + 1])
+    assert lr == pytest.approx(2e-5 * (1e-6 / 2e-5) ** (2000 / 5000), rel=1e-4)
+    # Brush shrinks lr towards end over all 5,000 steps but runs 3,000 of them: it lands on 1e-6
+    assert lr * (end / lr) ** (3000 / 5000) == pytest.approx(1e-6, rel=1e-4)
+    assert float(a[a.index("--lr-scale") + 1]) < 1e-2
+    fr = [f for f, _ in seen]
+    assert fr == sorted(fr) and fr[-1] == 1.0
+    assert "finished 5,000 steps" in seen[-1][1]
+    assert keep.exists()                                                   # the earlier splat is kept
+
+
+def test_a_rate_you_set_yourself_is_kept_when_carrying_on(tmp_path, monkeypatch):
+    info = brush_run.inspect(FAKE)
+    args = brush_run.resume_args(info, 1000, 3000, extra=["--lr-mean", "5e-5"])
+    assert "--lr-mean" not in args and "--lr-scale" in args and args[:2] == ["--start-iter", "1000"]
+    assert brush_run.resume_args(info, 3000, 3000) == [] and brush_run.resume_args(info, 0, 3000) == []
+
+
+def test_carrying_on_with_a_brush_that_cant_count_on(tmp_path, monkeypatch):
+    """Without --start-iter the extra steps run as a run of their own, still shown as the splat's whole count."""
+    monkeypatch.setenv("FAKE_BRUSH_NO_RESUME", "1")
+    rec = tmp_path / "record.json"
+    monkeypatch.setenv("FAKE_BRUSH_RECORD", str(rec))
+    exp = make_export(tmp_path)
+    first = brush_run.train(str(exp), str(tmp_path / "run"), exe=FAKE, steps=1000, poll=0.01)
+    keep = tmp_path / "keep.ply"
+    keep.write_bytes(Path(first.ply).read_bytes())
+    r = brush_run.train(str(exp), str(tmp_path / "run"), exe=FAKE, steps=3000, poll=0.01,
+                        resume_ply=str(keep), start_iter=1000)
+    a = json.loads(rec.read_text())["args"]
+    assert "--start-iter" not in a and a[a.index("--total-train-iters") + 1] == "2000"
+    assert r.steps == 3000
+
+
+def test_carrying_on_needs_more_steps(tmp_path):
+    exp = make_export(tmp_path)
+    keep = tmp_path / "keep.ply"
+    keep.write_text("ply")
+    with pytest.raises(brush_run.BrushError, match="more steps"):
+        brush_run.train(str(exp), str(tmp_path / "run"), exe=FAKE, steps=2000, resume_ply=str(keep), start_iter=2000)

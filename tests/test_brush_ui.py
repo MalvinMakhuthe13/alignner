@@ -127,5 +127,74 @@ def test_pressing_things_doesnt_stop_brush_and_stop_does(tmp_path, rec, monkeypa
     job.thread.join(30)
     assert not job.running
     at = at.run()
-    assert "brush_out" not in at.session_state
-    assert any("Stopped" in e.value for e in at.error)
+    assert not at.exception, at.exception
+    # Brush's last save is kept as the result, so it can be looked at and carried on from
+    out = at.session_state["brush_out"]
+    assert 0 < out["stopped_at"] < 30_000 and out["planned"] == 30_000 and Path(out["ply"]).exists()
+    assert any("Stopped at step" in w.value for w in at.warning)
+    assert not button(at, f"▶️ Continue to {out['steps'] + 5_000:,} steps").disabled
+
+
+def steps_widgets(at):
+    slide = [s for s in at.slider if s.key == "brush_steps_slide"][0]
+    box = [n for n in at.number_input if n.key == "brush_steps_in"][0]
+    return slide, box
+
+
+def test_steps_can_be_dragged_typed_or_picked_and_always_show(tmp_path, rec, monkeypatch):
+    at = app(tmp_path, rec, monkeypatch)
+    assert not at.exception, at.exception
+    slide, box = steps_widgets(at)                                    # on the page from the start
+    assert slide.value == 30_000 and box.value == 30_000
+    at = slide.set_value(12_500).run()                                # drag
+    slide, box = steps_widgets(at)
+    assert box.value == 12_500 and at.session_state["brush_steps"] == 12_500
+    at = box.set_value(2_345).run()                                   # type any number
+    slide, box = steps_widgets(at)
+    assert at.session_state["brush_steps"] == 2_345 and slide.value == 2_500
+    at = box.set_value(250_000).run()                                 # past the slider's end
+    slide, box = steps_widgets(at)
+    assert at.session_state["brush_steps"] == 250_000 and slide.value == 100_000
+    at = button(at, "Quick look · 5,000").click().run()               # quick pick
+    slide, box = steps_widgets(at)
+    assert slide.value == box.value == at.session_state["brush_steps"] == 5_000
+    at = slide.set_value(7_000).run()
+    at = button(at, "🖌️ Build the splat").click().run()
+    at = wait_for_splat(at)
+    assert at.session_state["brush_out"]["steps"] == 7_000             # what Brush was asked for
+
+
+def test_carry_on_training_from_where_it_stopped(tmp_path, rec, monkeypatch):
+    import json
+    record = tmp_path / "record.json"
+    monkeypatch.setenv("FAKE_BRUSH_RECORD", str(record))
+    at = app(tmp_path, rec, monkeypatch)
+    at = button(at, "Quick look · 5,000").click().run()
+    at = button(at, "🖌️ Build the splat").click().run()
+    at = wait_for_splat(at)
+    first = at.session_state["brush_out"]
+    assert first["steps"] == 5_000
+    more = [n for n in at.number_input if n.key == "brush_more"][0]
+    at = more.set_value(3_000).run()
+    at = button(at, "▶️ Continue to 8,000 steps").click().run()
+    assert not at.exception, at.exception
+    at = wait_for_splat(at)
+    assert not at.exception, at.exception
+    out = at.session_state["brush_out"]
+    assert out["steps"] == 8_000 and out["before"]["steps"] == 5_000
+    assert Path(out["before"]["raw"]).exists() and Path(out["raw"]).exists()
+    a = json.loads(record.read_text())["args"]
+    assert a[a.index("--start-iter") + 1] == "5000" and a[a.index("--total-train-iters") + 1] == "8000"
+    assert [f for f in json.loads(record.read_text())["files"] if f.endswith(".ply")] == ["init.ply"]
+    assert any("Carried on from step 5,000 to 8,000" in c.value for c in at.caption)
+    labels = [d.label for d in at.get("download_button")]
+    assert "⬇️ The earlier splat, step 5,000 (.ply)" in labels
+    # before and after pictures, side by side, both still there
+    assert all(Path(p).exists() for p, _ in out["before"]["pictures"]) and len(out["pictures"]) == 3
+    # and again: it chains
+    at = button(at, "▶️ Continue to 13,000 steps").click().run()
+    at = wait_for_splat(at)
+    assert at.session_state["brush_out"]["steps"] == 13_000
+    assert at.session_state["brush_out"]["before"]["steps"] == 8_000
+    import shutil
+    shutil.rmtree(ROOT / "static" / "live" / at.session_state["live_id"], ignore_errors=True)

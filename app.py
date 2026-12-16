@@ -1016,8 +1016,48 @@ def zip_folder(folder: Path) -> bytes:
 
 
 # ─────────────────────────────────────────── Brush, run from inside Alignner
-BRUSH_LENGTHS = {"Quick look · 5,000 steps": 5_000, "Standard · 30,000 steps (Brush's own default)": 30_000,
-                 "Long · 50,000 steps": 50_000}
+BRUSH_LENGTHS = {"Quick look · 5,000": 5_000, "Standard · 30,000": 30_000, "Long · 50,000": 50_000}
+BRUSH_SLIDER_MAX = 100_000          # the slider's end; the box takes any number up to BRUSH_STEPS_MAX
+BRUSH_STEPS_MAX = 1_000_000
+
+
+def _steps_from(src: str) -> None:
+    """Keep the steps slider and the steps box showing the same number, whichever was moved."""
+    v = max(500, min(BRUSH_STEPS_MAX, int(ss.get(src) or 30_000)))
+    ss["brush_steps"] = ss["brush_steps_in"] = v
+    ss["brush_steps_slide"] = min(BRUSH_SLIDER_MAX, max(500, int(round(v / 500.0)) * 500))
+
+
+def _steps_pick(v: int) -> None:
+    ss["brush_steps_in"] = v
+    _steps_from("brush_steps_in")
+
+
+def brush_steps_control() -> int:
+    """How many steps Brush trains for: a slider to drag, a box to type any number into, and three
+    quick picks. All three always show and always agree."""
+    if "brush_steps" not in ss:
+        _steps_pick(30_000)
+    st.markdown("How many steps to train", help="More steps give sharper splats and take longer. Brush shows "
+                "the time left while it runs. Brush's own default is 30,000; past about 50,000 the gain is small. "
+                "When a run ends you can also carry on training it for more steps.")
+    picks = st.columns(len(BRUSH_LENGTHS))
+    for col, (label, v) in zip(picks, BRUSH_LENGTHS.items()):
+        col.button(label, key=f"brush_pick_{v}", on_click=_steps_pick, args=(v,),
+                   type="primary" if ss["brush_steps"] == v else "secondary", **FULL)
+    # a widget that wasn't on the page in some run loses its number; put the agreed one back first
+    if ss.get("brush_steps_in") != ss["brush_steps"]:
+        ss["brush_steps_in"] = ss["brush_steps"]
+    if "brush_steps_slide" not in ss:
+        ss["brush_steps_slide"] = min(BRUSH_SLIDER_MAX, max(500, int(round(ss["brush_steps"] / 500.0)) * 500))
+    c1, c2 = st.columns([3, 1], vertical_alignment="bottom") if _ver >= (1, 36) else st.columns([3, 1])
+    c1.slider("Drag to set the steps", 500, BRUSH_SLIDER_MAX, step=500, key="brush_steps_slide",
+              on_change=_steps_from, args=("brush_steps_slide",), format="%d steps",
+              label_visibility="collapsed")
+    c2.number_input("Steps", 500, BRUSH_STEPS_MAX, step=500, key="brush_steps_in",
+                    on_change=_steps_from, args=("brush_steps_in",), label_visibility="collapsed",
+                    help="Type any number from 500 to 1,000,000.")
+    return int(ss["brush_steps"])
 
 
 def brush_settings(out_dir: Optional[Path] = None) -> dict:
@@ -1089,12 +1129,7 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
             except brush_run.BrushError as e:
                 st.error(str(e))
     with set_col:
-        length = st.radio("How long to train", list(BRUSH_LENGTHS) + ["Your own number of steps"], index=1,
-                          key="brush_len",
-                          help="More steps give sharper splats and take longer. Brush shows the time left while it runs.")
-        steps = BRUSH_LENGTHS.get(length) or int(st.number_input(
-            "Steps", 500, 1_000_000, 30_000, 500, key="brush_steps",
-            help="Any number in steps of 500. There is no upper limit in Brush; past about 50,000 the gain is small."))
+        steps = brush_steps_control()
         res = st.select_slider("Photo size Brush trains on", [960, 1280, 1600, 1920, 2560, 3840], 1920, key="brush_res",
                                format_func=lambda v: f"up to {v}px",
                                help="Brush shrinks larger photos to this width. Larger keeps more detail and "
@@ -1143,17 +1178,19 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
             "hold_out": hold, "clean": clean, "own": own, "viewer": viewer, "extra": extra}
 
 
-def build_in_brush(out_dir: Path, opts: dict) -> None:
+def build_in_brush(out_dir: Path, opts: dict) -> bool:
     """Start Brush on the prepared export. It trains on its own, away from the page, so pressing
-    things here doesn't stop it; brush_job_panel follows it and brings the splat back."""
+    things here doesn't stop it; brush_job_panel follows it and brings the splat back.
+    opts["before"]: carry on training that earlier result instead of starting over."""
     from src import brush_job, brush_run
     try:
         brush_job.start(_live_id(), str(out_dir), str(out_dir.parent / "brush_run"), opts)
     except brush_run.BrushError as e:
         st.error(str(e))
-        return
+        return False
     ss.pop("brush_out", None)
     ss.pop("brush_spin", None)
+    return True
 
 
 def _watched_job():
@@ -1186,20 +1223,65 @@ def brush_job_panel() -> None:
     st.rerun()
 
 
-def show_brush_result() -> None:
+def carry_on_panel(res: dict, opts: Optional[dict], out_dir: Optional[Path]) -> None:
+    """Train the splat Brush just made for more steps, from where it stopped, instead of starting over."""
+    from src import brush_job as _bj
+    busy = _bj.running() is not None
+    ready = bool(opts and opts.get("exe") and out_dir is not None and out_dir.exists() and "export_zip" in ss
+                 and Path(res.get("raw") or "").exists())
+    st.markdown("**Not sharp enough yet? Carry on training it**",
+                help="Brush picks the splat up at the step it reached and trains it further, with the same photos. "
+                     "Nothing starts over. The settings above are used again (photo size, scoring, cleaning). "
+                     "The splat you have now is kept, so you can compare the two and keep either.")
+    if "brush_more" not in ss:
+        ss["brush_more"] = 5_000
+    c1, c2 = st.columns([2, 1], vertical_alignment="bottom") if _ver >= (1, 36) else st.columns([2, 1])
+    more = int(c1.number_input("More steps", 500, BRUSH_STEPS_MAX, step=500, key="brush_more",
+                               help="How many steps to add to the ones already done."))
+    done = int(res["steps"])
+    go = c2.button(f"▶️ Continue to {done + more:,} steps", key="brush_continue", type="primary",
+                   disabled=busy or not ready, **FULL)
+    if not ready and not busy:
+        st.caption("Prepare the export again to carry on (it was changed or removed since this splat was made).")
+    if go:
+        o = dict(opts, steps=done + more, before={k: res.get(k) for k in
+                                                  ("steps", "raw", "psnr", "splats", "pictures", "seconds",
+                                                   "seconds_total")})
+        if build_in_brush(out_dir, o):
+            st.rerun()
+
+
+def show_brush_result(opts: Optional[dict] = None, out_dir: Optional[Path] = None) -> None:
     res = ss.get("brush_out")
     if not res or not Path(res["ply"]).exists():
         return
-    mins = res["seconds"] / 60
-    st.success(f"Brush made {res['splats']:,} splats in {res['steps']:,} steps ({mins:.0f} min)"
-               + (f" · unseen photos PSNR {res['psnr']:.2f}, SSIM {res['ssim']:.3f}" if res.get("psnr") else ""))
+    secs = res.get("seconds_total") or res["seconds"]
+    mins = secs / 60
+    score = f" · unseen photos PSNR {res['psnr']:.2f}, SSIM {res['ssim']:.3f}" if res.get("psnr") else ""
+    if res.get("stopped_at"):
+        st.warning(f"Stopped at step {res['stopped_at']:,} of {res.get('planned', res['steps']):,}. "
+                   f"This is Brush's last save: {res['splats']:,} splats{score}. You can carry on from here below.")
+    else:
+        st.success(f"Brush made {res['splats']:,} splats in {res['steps']:,} steps ({mins:.0f} min)" + score)
+    b4 = res.get("before")
+    if b4:
+        was = f"PSNR {b4['psnr']:.2f} → {res['psnr']:.2f}" if b4.get("psnr") and res.get("psnr") else ""
+        st.caption(f"Carried on from step {b4['steps']:,} to {res['steps']:,}. " + (was + ". " if was else "")
+                   + "The earlier splat is kept below.")
     if res.get("clean"):
         st.caption(f"Cleaned: {res['clean']}")
     if res["pictures"]:
         st.caption("Your photo │ the splat Brush made, seen from the same camera"
                    + (" (photos Brush never trained on)" if res.get("psnr") else ""))
+        old_pics = dict((n, p_) for p_, n in (b4 or {}).get("pictures") or [] if Path(p_).exists())
         for pic, name in res["pictures"]:
-            st.image(pic, caption=name, **FULL)
+            if name in old_pics:
+                cc_ = st.columns(2)
+                cc_[0].image(old_pics[name], caption=f"{name} · step {b4['steps']:,}", **FULL)
+                cc_[1].image(pic, caption=f"{name} · step {res['steps']:,}", **FULL)
+            else:
+                st.image(pic, caption=name, **FULL)
+    carry_on_panel(res, opts, out_dir)
     rec_ = ss.get("rec")
     if rec_ is not None:
         if st.button("🔄 Spin it round", key="brush_spin_btn"):
@@ -1219,6 +1301,9 @@ def show_brush_result() -> None:
     cc[0].download_button("⬇️ Brush splat (.ply)", data, "brush_splat.ply", type="primary")
     if res.get("clean") and Path(res["raw"]).exists():
         cc[1].download_button("⬇️ Untouched splat (.ply)", Path(res["raw"]).read_bytes(), "brush_splat_raw.ply")
+    if b4 and Path(b4["raw"]).exists():
+        st.download_button(f"⬇️ The earlier splat, step {b4['steps']:,} (.ply)", Path(b4["raw"]).read_bytes(),
+                           f"brush_splat_step{b4['steps']}.ply", key="brush_before_dl")
     if DESKTOP:
         if cc[2].button("📂 Save to folder & open it", key="save_brush"):
             dst = save_folder("brush_splat")
@@ -2072,7 +2157,7 @@ with t_export:
                     f"`{Path(ss['brush_app_zip']).name}` (or the `data` folder next to it) from the folder that just opened "
                     f"({Path(ss['brush_app_zip']).parent}). Brush then shows its settings: set the steps and "
                     "anything else, press Start, and watch it train. Export the splat from Brush when it's done.")
-        show_brush_result()
+        show_brush_result(brush_opts, out_dir)
 
 st.markdown("---")
 st.caption("Alignner · incremental SfM + bundle adjustment · RootSIFT · MAGSAC · Schur-complement LM · COLMAP export")
