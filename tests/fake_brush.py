@@ -4,6 +4,7 @@
 FAKE_BRUSH_STYLE=old   → Brush 0.3 flag names (--total-steps), else newer (--total-train-iters)
 FAKE_BRUSH_FAIL=1      → stops with an error halfway
 FAKE_BRUSH_SLOW=s      → seconds per logged step (to test stopping)
+FAKE_BRUSH_NO_RESUME=1 → a Brush without --start-iter (can't count on from an earlier run)
 Writes what it was given to FAKE_BRUSH_RECORD (json) if set. Exports small but real
 splat .ply files (one splat per starting point) so Alignner can read them back.
 """
@@ -18,6 +19,9 @@ OLD = os.environ.get("FAKE_BRUSH_STYLE") == "old"
 STEPS = "--total-steps" if OLD else "--total-train-iters"
 FLAGS = [STEPS, "--max-resolution", "--eval-split-every", "--eval-every", "--export-every", "--export-path",
          "--export-name", "--with-viewer"]
+RESUME = not os.environ.get("FAKE_BRUSH_NO_RESUME")
+if RESUME:
+    FLAGS.append("--start-iter")
 
 
 def points(data: Path):
@@ -50,7 +54,15 @@ def main(a):
             print(f"      {f} <VALUE>")
         print("\nModel Options:\n      --sh-degree <SH_DEGREE>\n          SH degree of splats\n\n"
               "          [default: 3]\n\nRefine options:\n      --max-splats <MAX_SPLATS>\n"
-              "          Max nr. of splats\n\n          [default: 10000000]\n")
+              "          Max nr. of splats\n\n          [default: 10000000]\n\nTraining options:\n"
+              "      --lr-mean <LR_MEAN>\n          Start learning rate for the mean parameters\n\n"
+              "          [default: 2e-5]\n\n"
+              "      --lr-mean-end <LR_MEAN_END>\n          End learning rate for the mean parameters\n\n"
+              "          [default: 1e-6]\n\n"
+              "      --lr-scale <LR_SCALE>\n          Learning rate for the scale parameters\n\n"
+              "          [default: 1e-2]\n\n"
+              "      --lr-scale-end <LR_SCALE_END>\n          End learning rate for the scale parameters\n\n"
+              "          [default: 6e-3]\n")
         return 0
     if "--version" in a:
         print("brush_app 0.3.0" if OLD else "brush_app 1.0.0")
@@ -75,7 +87,11 @@ def main(a):
     print("[INFO  brush_cli] Completed loading.", flush=True)
     pts = points(data)
     slow = float(os.environ.get("FAKE_BRUSH_SLOW", "0"))
-    for it in range(1, steps + 1):
+    start = int(opt.get("--start-iter", 0))
+    if start and not RESUME:
+        print("error: unexpected argument '--start-iter' found", file=sys.stderr)
+        return 2
+    for it in range(start + 1, steps + 1):
         if it % 200 == 0:
             print(f"[INFO  brush_cli] Refine iter {it}, {len(pts) * (1 + it // 1000)} splats.", flush=True)
             if slow:

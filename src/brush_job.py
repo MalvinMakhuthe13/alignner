@@ -12,6 +12,7 @@ One Brush at a time: they would share the same graphics.
 from __future__ import annotations
 
 import atexit
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -59,17 +60,48 @@ class BrushJob:
         live.reset()
         live.update({"state": "starting", "iter": 0, "steps": o["steps"]})
         out_dir, run_dir = Path(self.export_dir), Path(self.run_dir)
+        before = o.get("before")                  # carrying on: the result the run starts from
+        resume = None
         try:
+            if before:
+                # keep the splat it starts from, so it can be looked at (or kept) after carrying on
+                run_dir.mkdir(parents=True, exist_ok=True)
+                resume = run_dir / f"brush_splat_step{int(before['steps'])}.ply"
+                if Path(before["raw"]).resolve() != resume.resolve():
+                    shutil.copy2(before["raw"], resume)
             own = out_dir / "alignner_splats.ply"
-            r = brush_run.train(str(out_dir), str(run_dir), exe=o["exe"], steps=o["steps"],
-                                max_resolution=o["max_resolution"], hold_out=o["hold_out"],
-                                progress=self._progress, should_stop=self._stop.is_set,
-                                start_ply=str(own) if o.get("own") and own.exists() else None,
-                                viewer=o.get("viewer", False), extra=o.get("extra"), live=live.update)
+            try:
+                r = brush_run.train(str(out_dir), str(run_dir), exe=o["exe"], steps=o["steps"],
+                                    max_resolution=o["max_resolution"], hold_out=o["hold_out"],
+                                    progress=self._progress, should_stop=self._stop.is_set,
+                                    start_ply=str(own) if o.get("own") and own.exists() and not resume else None,
+                                    viewer=o.get("viewer", False), extra=o.get("extra"), live=live.update,
+                                    resume_ply=str(resume) if resume else None,
+                                    start_iter=int(before["steps"]) if before else 0)
+                stopped = None
+            except brush_run.BrushStopped as e:
+                if not e.ply or (before and e.step <= int(before["steps"])):
+                    raise
+                # stopped part way: Brush's last save is kept as the result, so it can be looked at
+                # and carried on from
+                final = run_dir / "brush_splat.ply"
+                shutil.copy2(e.ply, final)
+                r = brush_run.BrushResult(ply=str(final), steps=e.step, seconds=e.seconds,
+                                          splats=brush_run._count(final), version=e.version, log=e.log)
+                stopped = e.step
             res = finish(out_dir, run_dir, r, o, self._progress)
+            res["planned"] = int(o["steps"])
+            if stopped:
+                res["stopped_at"] = stopped
+            if before:
+                res["before"] = {"steps": int(before["steps"]), "raw": str(resume), "psnr": before.get("psnr"),
+                                 "splats": before.get("splats"), "pictures": before.get("pictures") or [],
+                                 "seconds": before.get("seconds", 0)}
+                res["seconds_total"] = float(before.get("seconds_total") or before.get("seconds") or 0) + r.seconds
             live.update({"state": "done", "iter": r.steps, "steps": r.steps, "seconds": r.seconds, "left": 0,
                          "splats": res.get("splats_clean") or r.splats, "psnr": r.psnr,
-                         "label": "cleaned" if res.get("clean") else ""}, ply=res["ply"], force=True)
+                         "label": "stopped" if stopped else ("cleaned" if res.get("clean") else "")},
+                        ply=res["ply"], force=True)
             self.result = res
         except brush_run.BrushError as e:
             self.error = str(e)
@@ -108,7 +140,7 @@ def finish(out_dir: Path, run_dir: Path, r: "brush_run.BrushResult", opts: dict,
             K = scene.K[i].copy(); K[:2] *= 480 / w0
             ren = (np.clip(render(sp, K, scene.R[i], scene.t[i], w, h), 0, 1) * 255).astype(np.uint8)[:, :, ::-1]
             gt = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)
-            pic = run_dir / f"compare_{i:03d}.jpg"
+            pic = run_dir / f"compare_step{r.steps}_{i:03d}.jpg"
             cv2.imwrite(str(pic), np.hstack([gt, ren]))
             out["pictures"].append((str(pic), scene.names[i]))
     except Exception as e:  # noqa: BLE001 — pictures are a bonus; the splat is already made
