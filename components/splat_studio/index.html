@@ -304,16 +304,22 @@
                        : Math.floor(sec / 60) + "m " + (sec % 60 < 10 ? "0" : "") + sec % 60 + "s";
   }
   function num(n) { return n == null ? "—" : Number(n).toLocaleString(); }
+  var speedFrom = null;                                   // {iter, seconds} of the first step seen
   function showStatus(s) {
-    var prev = lastStatus; lastStatus = s;
+    lastStatus = s;
     $("s_splats").textContent = num(s.splats || s.total || 0);
     $("s_shown").textContent = s.shown ? num(s.shown) + (s.total && s.total > s.shown ? " of " + num(s.total) : "") : "—";
     $("s_sh").textContent = A.sh == null ? "—" : A.sh;
     $("s_step").textContent = s.iter ? num(s.iter) + " of " + num(s.steps) : (s.state === "loading" ? "loading photos…" : s.state === "starting" ? "starting…" : "—");
     $("s_time").textContent = fmt(s.seconds);
     $("s_left").textContent = s.state === "done" ? "finished" : fmt(s.left);
+    // Steps per second over the whole run so far, from the first step seen. Brush saves every few
+    // hundred steps, so the step count moves in jumps: two readings a moment apart can show a
+    // hundred steps in two seconds (it once read 49 a second while training ran at 3).
+    if (!s.iter || (speedFrom && s.iter < speedFrom.iter)) speedFrom = null;
+    if (s.iter && !speedFrom) speedFrom = { iter: s.iter, seconds: s.seconds };
     var speed = "—";
-    if (prev && prev.iter && s.iter > prev.iter && s.seconds > prev.seconds) speed = ((s.iter - prev.iter) / (s.seconds - prev.seconds)).toFixed(1);
+    if (speedFrom && s.iter > speedFrom.iter && s.seconds - speedFrom.seconds >= 5) speed = ((s.iter - speedFrom.iter) / (s.seconds - speedFrom.seconds)).toFixed(1);
     else if (s.state === "done" && s.iter && s.seconds) speed = (s.iter / s.seconds).toFixed(1);
     if (speed !== "—" || s.state === "done") $("s_speed").textContent = speed;
     $("s_psnr").textContent = s.psnr ? s.psnr.toFixed(2) + " dB" : "—";
