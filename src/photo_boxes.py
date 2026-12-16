@@ -270,6 +270,17 @@ def on_checks(rgba: np.ndarray, tile: int = 12) -> np.ndarray:
     return (rgba[:, :, :3] * a + board * (1 - a)).astype(np.uint8)
 
 
+def highlight(rgba: np.ndarray, dim: float = 0.3, edge=(255, 200, 0)) -> np.ndarray:
+    """The whole photo with the selection standing out: what is not selected is dimmed and
+    the selection's edge is drawn (RGB). Nothing is cut away."""
+    rgb = rgba[:, :, :3].copy()
+    keep = (rgba[:, :, 3] > 127).astype(np.uint8)
+    rgb[keep == 0] = (rgb[keep == 0] * dim).astype(np.uint8)
+    cs, _ = cv2.findContours(keep, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(rgb, cs, -1, edge, max(1, round(max(rgb.shape[:2]) / 400)))
+    return rgb
+
+
 def png_bytes(rgba: np.ndarray) -> bytes:
     """The cut-out as a PNG with transparency, to download."""
     ok, buf = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA))

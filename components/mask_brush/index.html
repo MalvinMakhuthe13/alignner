@@ -30,16 +30,16 @@
 </head>
 <body>
 <div class="bar">
-  <button id="keep" class="keep on" title="Paint over parts of the object that were left out (K)">🟢 Keep</button>
-  <button id="drop" class="drop" title="Paint over background, floor or anything else that was kept (R)">🔴 Remove</button>
+  <button id="keep" class="keep on" title="Paint over the object (K)">🟢 Object</button>
+  <button id="drop" class="drop" title="Paint over background, floor or anything else that isn't the object (R)">🔴 Not the object</button>
   <label>Brush <input id="size" type="range" min="3" max="80" value="18"></label>
   <button id="undo" title="Take back the last stroke (Ctrl+Z)">↶ Undo</button>
   <button id="clear" title="Take back every stroke not yet applied">Clear</button>
   <span style="flex:1"></span>
-  <button id="apply" class="apply" title="Cut the photo out again with your strokes">✔ Apply</button>
+  <button id="apply" class="apply" title="Select the object with your strokes">✔ Apply</button>
 </div>
 <div class="wrap" id="wrap"><canvas id="base"></canvas><canvas id="paint"></canvas></div>
-<div class="msg" id="msg">Paint green over what belongs to the object and red over what doesn't, then press Apply. A rough stroke is enough: the rest of the area follows its colour.</div>
+<div class="msg" id="msg">Paint green over the object and red over what isn't, then press Apply. The photo stays whole: the dimmed part is just not used.</div>
 
 <script>
 (function () {
@@ -110,7 +110,7 @@
   function end() {
     if (!cur) return;
     strokes.push(cur); cur = null; drawStrokes();
-    say(strokes.length + " stroke" + (strokes.length === 1 ? "" : "s") + " not applied yet. Press <b>Apply</b> to cut it out again.");
+    say(strokes.length + " stroke" + (strokes.length === 1 ? "" : "s") + " not applied yet. Press <b>Apply</b> to update the selection.");
   }
   paint.addEventListener("pointerup", end); paint.addEventListener("pointercancel", end);
 
