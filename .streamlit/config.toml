@@ -8,6 +8,8 @@ font = "sans serif"
 
 [server]
 maxUploadSize = 4096
+# the Brush studio's live splat view reads Brush's saves from static/live/
+enableStaticServing = true
 
 [client]
 toolbarMode = "viewer"

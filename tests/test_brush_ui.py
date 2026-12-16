@@ -52,12 +52,24 @@ def button(at, label):
     return hits[0]
 
 
+def wait_for_splat(at, seconds=300):
+    """Brush trains away from the page; the page picks the splat up when it looks again."""
+    import time
+    t0 = time.time()
+    while "brush_out" not in at.session_state and time.time() - t0 < seconds:
+        time.sleep(0.5)
+        at = at.run()
+        assert not at.exception, at.exception
+    return at
+
+
 def test_build_runs_brush_and_shows_the_splat(tmp_path, rec, monkeypatch):
     at = app(tmp_path, rec, monkeypatch)
     assert not at.exception
     assert not button(at, "🖌️ Build the splat").disabled                      # Brush was found on its own
     at = button(at, "🖌️ Build the splat").click().run()
     assert not at.exception, at.exception
+    at = wait_for_splat(at)
     assert not at.error, [e.value for e in at.error]
     assert "export_zip" in at.session_state                                    # export made on the way
     out = at.session_state["brush_out"]
@@ -65,13 +77,22 @@ def test_build_runs_brush_and_shows_the_splat(tmp_path, rec, monkeypatch):
     assert len(out["pictures"]) == 3 and all(Path(p).exists() for p, _ in out["pictures"])
     assert any("Brush made" in s.value for s in at.success)
     assert "⬇️ Brush splat (.ply)" in [d.label for d in at.get("download_button")]
+    # the studio's live view got the finished splat and the numbers
+    import json
+    live = ROOT / "static" / "live" / at.session_state["live_id"]
+    status = json.loads((live / "status.json").read_text())
+    assert status["state"] == "done" and status["iter"] == 30_000 and (live / status["file"]).exists()
+    assert status["shown"] == status["total"] > 0
     # nothing changed: building again doesn't redo the export
     sig = at.session_state["export_sig"]
     marker = Path(at.session_state["out_dir"]) / "still_here.txt"
     marker.write_text("x")
     at = button(at, "🖌️ Build the splat").click().run()
+    at = wait_for_splat(at)
     assert not at.exception and at.session_state["export_sig"] == sig
     assert marker.exists()
+    import shutil
+    shutil.rmtree(live, ignore_errors=True)
 
 
 def test_prepare_alone_does_not_start_brush(tmp_path, rec, monkeypatch):
@@ -87,3 +108,24 @@ def test_without_brush_the_button_waits(tmp_path, rec, monkeypatch):
     assert not at.exception
     assert button(at, "🖌️ Build the splat").disabled
     assert [b for b in at.button if b.label == "⬇️ Get Brush"]
+
+
+def test_pressing_things_doesnt_stop_brush_and_stop_does(tmp_path, rec, monkeypatch):
+    import time
+    from src import brush_job
+    monkeypatch.setenv("FAKE_BRUSH_SLOW", "0.05")                    # about 7 seconds for 30,000 steps
+    at = app(tmp_path, rec, monkeypatch)
+    at = button(at, "🖌️ Build the splat").click().run()
+    job = brush_job.running()
+    assert job is not None
+    at = button(at, "Prepare export").click().run()                  # something else on the page
+    assert not at.exception
+    time.sleep(1.0)
+    assert job.running and button(at, "🖌️ Build the splat").disabled  # still training, one at a time
+    at = at.run()
+    at = button(at, "⏹ Stop Brush").click().run()
+    job.thread.join(30)
+    assert not job.running
+    at = at.run()
+    assert "brush_out" not in at.session_state
+    assert any("Stopped" in e.value for e in at.error)

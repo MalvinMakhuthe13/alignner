@@ -31,6 +31,7 @@ from src.video import smart_frames
 from src import ignore
 from src.sections import fmt_time
 from src.splat_clean import read_splat_ply, write_splat_ply, clean_splats
+from typing import Optional
 
 st.set_page_config(page_title="Alignner", page_icon="📷", layout="wide", initial_sidebar_state="expanded")
 
@@ -200,6 +201,159 @@ def section_marker(**kw):
         _section_marker = components.declare_component(
             "section_marker", path=str(Path(__file__).parent / "components" / "section_marker"))
     return _section_marker(**kw)
+
+
+_mask_brush = None
+
+
+def mask_brush(**kw):
+    """Paint what stays (green) and what goes (red) on a photo's cut-out (components/mask_brush)."""
+    global _mask_brush
+    if _mask_brush is None:
+        import streamlit.components.v1 as components
+        _mask_brush = components.declare_component(
+            "mask_brush", path=str(Path(__file__).parent / "components" / "mask_brush"))
+    return _mask_brush(**kw)
+
+
+def _data_url(img: np.ndarray, ext: str = ".jpg") -> str:
+    import base64
+    ok, buf = cv2.imencode(ext, img, [cv2.IMWRITE_JPEG_QUALITY, 88] if ext == ".jpg" else [])
+    kind = "jpeg" if ext == ".jpg" else "png"
+    return f"data:image/{kind};base64," + base64.b64encode(buf.tobytes()).decode() if ok else ""
+
+
+def photo_strokes(path: str) -> list:
+    """The brush strokes painted on a photo so far, in the photo's own pixels."""
+    return (ss.get("photo_strokes") or {}).get(path) or []
+
+
+def auto_mask(path: str) -> Optional[np.ndarray]:
+    """The automatic cut-out of a photo (1 = subject), if it has one."""
+    f = (ss.get("photo_auto") or {}).get(path)
+    if not f or not Path(f).exists():
+        return None
+    m = cv2.imread(f, cv2.IMREAD_GRAYSCALE)
+    return None if m is None else (m > 127).astype(np.uint8)
+
+
+def finished_cutouts(paths) -> dict:
+    """The cut-outs you finished (automatic, or touched up with the brush) as masks, for lining
+    up: those photos are used exactly as you see them."""
+    from src import photo_boxes as pb
+    drawn = ss.get("photo_boxes") or {}
+    out = {}
+    for p in paths:
+        base = auto_mask(p)
+        if base is None and not photo_strokes(p):
+            continue
+        rgba = pb.cutout(p, drawn.get(p), side=1600, strokes=photo_strokes(p) or None, base=base)
+        if rgba is not None and (rgba[..., 3] > 127).any():
+            out[p] = (rgba[..., 3] > 127).astype(np.uint8)
+    return out
+
+
+def auto_cut_panel(paths) -> None:
+    """Cut the subject out of every photo by itself: camera stayed put, or walked round it."""
+    from src import auto_cut
+    auto = ss.setdefault("photo_auto", {})
+    drawn = ss.setdefault("photo_boxes", {})
+    with st.expander("✨ Cut out every photo automatically" + (f" ({len(auto)} done)" if auto else ""),
+                     expanded=False):
+        st.caption("No drawing needed. Alignner finds the subject on its own, then you check each photo below "
+                   "and fix what it got wrong with the brush.")
+        still = st.radio(
+            "How was it shot?", ["The camera stayed put and the subject moved", "I walked round the subject"],
+            key="autocut_how",
+            help="Camera stayed put: a car driving past, a turntable, someone walking through. What every "
+                 "photo shares is the background; what changes is the subject, and its shadow is left out.\n\n"
+                 "Walked round: a 360 of a car. The photos are lined up first; the subject is what every "
+                 "camera points at, without the floor under it.").startswith("The camera")
+        bg_file = None
+        if still:
+            bg_file = st.file_uploader(
+                "A photo of the empty scene (optional)", type=["jpg", "jpeg", "png", "webp"], key="autocut_bg",
+                help="Needed for a turntable or anything that never moves out of the middle of the picture. "
+                     "Without it, the subject has to move across the picture between photos.")
+        a1_, a2_ = st.columns(2)
+        if a1_.button(f"✨ Cut out {len(paths)} photo{'s' if len(paths) != 1 else ''}", type="primary",
+                      key="autocut_go", disabled=len(paths) < (1 if bg_file else 3), **FULL):
+            out_dir = Path(ss["workdir"]) / "auto_cut"
+            shutil.rmtree(out_dir, ignore_errors=True); out_dir.mkdir(parents=True)
+            bar = st.progress(0.0)
+            bgp = None
+            if bg_file is not None:
+                bgp = str(out_dir / ("empty_scene" + Path(bg_file.name).suffix.lower()))
+                Path(bgp).write_bytes(bg_file.getvalue())
+            prog = lambda f, m: bar.progress(min(1.0, max(0.0, float(f))), m)
+            try:
+                masks = (auto_cut.still_camera(paths, prog, background=bgp) if still
+                         else auto_cut.walk_around(paths, prog))
+            except (ValueError, RuntimeError) as e:
+                masks = {}
+                st.error(str(e))
+            for p_ in [p_ for p_, v_ in drawn.items() if v_ is None and p_ in auto]:
+                drawn.pop(p_)                    # last run's: replaced below
+            auto.clear()
+            for p_, m_ in masks.items():
+                if m_ is None or not m_.any():
+                    continue
+                f_ = out_dir / f"{zlib.crc32(p_.encode()):08x}.png"
+                cv2.imwrite(str(f_), m_.astype(np.uint8) * 255)
+                auto[p_] = str(f_)
+                drawn.setdefault(p_, None)       # counts as cut out
+            ss.pop("pbox_cuts", None)
+            if masks:
+                miss = len(paths) - len(auto)
+                ss["autocut_note"] = (f"Cut out {len(auto)} of {len(paths)} photos"
+                                      + (f"; {miss} found nothing (draw round those or paint them)" if miss else "")
+                                      + ". Check each one below and fix it with the brush if needed.")
+                st.rerun()
+        if a2_.button("Remove the automatic cut-outs", disabled=not auto, key="autocut_clear", **FULL):
+            for p_ in [p_ for p_, v_ in drawn.items() if v_ is None and p_ in auto and not photo_strokes(p_)]:
+                drawn.pop(p_)
+            auto.clear(); ss.pop("pbox_cuts", None); ss.pop("autocut_note", None)
+            st.rerun()
+        if ss.get("autocut_note") and auto:
+            st.caption(ss["autocut_note"])
+
+
+_splat_studio = None
+
+
+def splat_studio(**kw):
+    """The Scene and Stats panes of the Brush studio: the splat drawn live while Brush trains (components/splat_studio)."""
+    global _splat_studio
+    if _splat_studio is None:
+        import streamlit.components.v1 as components
+        _splat_studio = components.declare_component(
+            "splat_studio", path=str(Path(__file__).parent / "components" / "splat_studio"))
+    return _splat_studio(**kw)
+
+
+def _studio_cameras(out_dir: Optional[Path]) -> list:
+    """The export's cameras for the studio view, read once per prepared export."""
+    if out_dir is None or not (out_dir / "sparse" / "0").is_dir():
+        return []
+    key = (str(out_dir), (out_dir / "sparse" / "0").stat().st_mtime)
+    if ss.get("studio_cams_key") != key:
+        from src.splat_make import load_colmap
+        from src.splat_live import cameras
+        try:
+            ss["studio_cams"] = cameras(load_colmap(str(out_dir)))
+        except Exception:  # noqa: BLE001 — the view then starts from a plain spot
+            ss["studio_cams"] = []
+        ss["studio_cams_key"] = key
+    return ss["studio_cams"]
+
+
+def _live_id() -> str:
+    if "live_id" not in ss:
+        import uuid
+        from src.splat_live import clean_old
+        clean_old()
+        ss["live_id"] = uuid.uuid4().hex[:16]
+    return ss["live_id"]
 
 
 def _video_on_disk(vf) -> Path:
@@ -476,6 +630,7 @@ def photo_box_picker(paths) -> None:
                "a wheel), then press *Cut it out* to see what will be lined up. One photo per setup is often "
                "enough. If a photo comes back *not found*, cut that one out too; when the photos are far "
                "apart (a turntable, a few angles, close-ups), cut out every one.")
+    auto_cut_panel(paths)
     pick = st.selectbox("Photo", names, key="pbox_pick",
                         format_func=lambda n: ("✓ " if paths[names.index(n)] in drawn else "") + n)
     path = paths[names.index(pick)]
@@ -486,7 +641,7 @@ def photo_box_picker(paths) -> None:
     h_, w_ = img.shape[:2]
     full_w, full_h = round(w_ / s), round(h_ / s)
     fig = go.Figure(go.Image(z=img))
-    if path in drawn:
+    if drawn.get(path) is not None:
         from src.masking import is_lasso
         sh_ = drawn[path]
         if is_lasso(sh_):
@@ -518,25 +673,77 @@ def photo_box_picker(paths) -> None:
                   help="Keeps what you drew for this photo and shows the cut-out below"):
         drawn[path] = shape
         st.rerun()
+    strokes_all = ss.setdefault("photo_strokes", {})
     if b2_.button("Remove", disabled=path not in drawn, key="pbox_del"):
         drawn.pop(path, None)
+        strokes_all.pop(path, None)
+        (ss.get("photo_auto") or {}).pop(path, None)
         st.rerun()
     if b3_.button("Clear all", disabled=not drawn, key="pbox_clear"):
         drawn.clear()
+        strokes_all.clear()
+        (ss.get("photo_auto") or {}).clear()
         st.rerun()
-    if path in drawn:
+    crc = zlib.crc32(path.encode())
+    own_alpha = pb._own_alpha(path, 900) is not None
+    auto_ = auto_mask(path)
+    rgba = None
+    if path in drawn or own_alpha or auto_ is not None:
         cache = ss.setdefault("pbox_cuts", {})
-        ck = (path, repr(drawn[path]))
+        strokes = photo_strokes(path)
+        ck = (path, repr(drawn.get(path)), len(strokes), repr(strokes[-1:]), (ss.get("photo_auto") or {}).get(path))
         if ck not in cache:
             with st.spinner("Cutting it out…"):
-                cache[ck] = pb.cutout(path, drawn[path])
+                cache[ck] = pb.cutout(path, drawn.get(path), strokes=strokes or None, base=auto_)
         rgba = cache[ck]
         if rgba is None:
-            st.warning("Nothing could be cut out from that. Draw a little wider round it and try again.")
+            st.warning("Nothing could be cut out from that. Draw a little wider round it, or paint the object "
+                       "green with the brush below, and try again.")
         else:
-            st.image(pb.on_checks(rgba), caption="The cut-out that will be lined up (checks = left out)", **FULL)
+            st.image(pb.on_checks(rgba), caption="The cut-out that will be lined up (checks = left out)"
+                     + (" · found automatically" if auto_ is not None and drawn.get(path) is None else "")
+                     + (f" · {len(strokes)} brush stroke{'s' if len(strokes) != 1 else ''}" if strokes else ""), **FULL)
             st.download_button("⬇️ Download this cut-out (.png)", pb.png_bytes(rgba),
-                               f"{Path(path).stem}_cutout.png", "image/png", key=f"pbox_dl_{zlib.crc32(path.encode())}")
+                               f"{Path(path).stem}_cutout.png", "image/png", key=f"pbox_dl_{crc}")
+            if own_alpha and path not in drawn:
+                drawn[path] = None                   # already a cut-out: counts as cut out
+    with st.expander("🖌️ Fix the cut-out with the brush" + (" (in use)" if photo_strokes(path) else ""),
+                     expanded=bool(photo_strokes(path))):
+        st.caption("Paint green over what must stay and red over what must go (building, floor, people), then "
+                   "press Apply. Alignner cuts the photo out again: your strokes are certain, the rest follows "
+                   "colour and edges, and only the parts your strokes touch change. A few strokes per photo are "
+                   "usually enough; paint again and Apply again to fix what's left. Works without a box too: "
+                   "paint the object green.")
+        mask_img = None
+        if rgba is not None:
+            mask_img = _data_url(np.where(rgba[..., 3] > 127, 255, 0).astype(np.uint8), ".png")
+        ev_ = mask_brush(image=_data_url(img[:, :, ::-1]), mask=mask_img, key=f"brush_{crc}", default=None)
+        seen = ss.setdefault("photo_stroke_ids", set())
+        if ev_ and ev_.get("id") and ev_["id"] not in seen and ev_.get("key") == f"brush_{crc}":
+            seen.add(ev_["id"])
+            new_ = pb.strokes_to_photo(ev_.get("strokes") or [], s)
+            if new_:
+                strokes_all.setdefault(path, []).extend(new_)
+                ss.setdefault("photo_stroke_groups", {}).setdefault(path, []).append(len(new_))
+                if path not in drawn:
+                    drawn[path] = None           # brush alone: the strokes say what the object is
+                st.rerun()
+        u1_, u2_ = st.columns(2)
+        groups = ss.setdefault("photo_stroke_groups", {}).get(path) or []
+        if u1_.button("↶ Undo the last Apply", disabled=not groups, key=f"brush_undo_{crc}"):
+            k_ = groups.pop()
+            del strokes_all[path][-k_:]
+            if not strokes_all[path]:
+                strokes_all.pop(path)
+                if drawn.get(path, 0) is None and not own_alpha and auto_ is None:
+                    drawn.pop(path, None)
+            st.rerun()
+        if u2_.button("Clear the brush strokes", disabled=not photo_strokes(path), key=f"brush_clear_{crc}"):
+            strokes_all.pop(path, None)
+            ss["photo_stroke_groups"].pop(path, None)
+            if drawn.get(path, 0) is None and not own_alpha and auto_ is None:
+                drawn.pop(path, None)
+            st.rerun()
     if drawn:
         st.caption(f"Cut out on {len(drawn)} photo{'s' if len(drawn) != 1 else ''}: "
                    + ", ".join(Path(k_).name for k_ in drawn))
@@ -693,7 +900,8 @@ def shot_angle_panel(paths) -> None:
             cut_paths = []
             for x in full:
                 im = cv2.imread(x)
-                rgba = pb.cutout(x, drawn[x], side=max(im.shape[:2]) if im is not None else 900)
+                rgba = pb.cutout(x, drawn[x], side=max(im.shape[:2]) if im is not None else 900,
+                                 strokes=photo_strokes(x) or None, base=auto_mask(x))
                 if rgba is None:
                     raise ValueError(f"Nothing could be cut out of {Path(x).name}. Draw round it again.")
                 cp_ = work / "cuts" / (Path(x).stem + ".png")
@@ -713,8 +921,9 @@ def shot_angle_panel(paths) -> None:
                     im = cv2.imread(k_)
                     if im is None:
                         continue
-                    if shape_ is not None:                     # its own cut-out keeps only the part
-                        rgba = pb.cutout(k_, shape_, side=max(im.shape[:2]))
+                    if shape_ is not None or photo_strokes(k_) or auto_mask(k_) is not None:  # its own cut-out keeps only the part
+                        rgba = pb.cutout(k_, shape_, side=max(im.shape[:2]), strokes=photo_strokes(k_) or None,
+                                         base=auto_mask(k_))
                         if rgba is not None:
                             im = np.dstack([rgba[..., :3][..., ::-1], rgba[..., 3]])
                     f_ = f"closeups/{Path(k_).stem}.png"
@@ -792,8 +1001,9 @@ BRUSH_LENGTHS = {"Quick look · 5,000 steps": 5_000, "Standard · 30,000 steps (
                  "Long · 50,000 steps": 50_000}
 
 
-def brush_settings() -> dict:
-    """Which Brush to use and how long to train. Brush is found on its own where it can be."""
+def brush_settings(out_dir: Optional[Path] = None) -> dict:
+    """The Brush studio, laid out like the Brush app: the splat (Scene) and Stats on the left, drawn live
+    while Brush trains, and Settings on the right. Brush is found on its own where it can be."""
     from src import brush_run
     if "brush_exe" not in ss:
         ss["brush_exe"] = brush_run.find_brush()
@@ -805,8 +1015,35 @@ def brush_settings() -> dict:
         except brush_run.BrushError as e:
             st.warning(str(e))
             exe = ss["brush_exe"] = None
-    with st.expander(f"🖌️ Brush · {info.version} found" if exe and info else "🖌️ Brush · not found yet",
-                     expanded=not exe):
+    st.markdown("#### 🖌️ Brush studio")
+    scene_col, set_col = st.columns([3, 2], gap="medium")
+    with scene_col:
+        from src import splat_live
+        static_on = bool(st.get_option("server.enableStaticServing"))
+        job_ = _watched_job()
+        lid = job_.live_id if job_ is not None else _live_id()
+        try:
+            sh_ = int(float(ss.get("brush_opt_--sh-degree") or 3))
+        except ValueError:
+            sh_ = 3
+        sp_ = {"base": splat_live.url(lid, "") if static_on else "", "cams": _studio_cameras(out_dir),
+               "height": 480, "sh": sh_, "start": 0}
+        res_ = ss.get("brush_out")
+        if not static_on and res_ and Path(res_["ply"]).exists():
+            # no static serving: the finished splat comes with the page (no live view while training)
+            if ss.get("studio_inline_for") != res_["ply"]:
+                import base64
+                b_ = splat_live.to_splat(res_["ply"])
+                ss["studio_inline"] = {"data": base64.b64encode(b_["bytes"]).decode(),
+                                       "status": {"state": "done", "iter": res_["steps"], "steps": res_["steps"],
+                                                  "seconds": res_["seconds"], "splats": res_["splats"],
+                                                  "shown": b_["shown"], "total": b_["total"], "centre": b_["centre"]}}
+                ss["studio_inline_for"] = res_["ply"]
+            sp_["inline"] = ss["studio_inline"]
+        splat_studio(key="studio", **sp_)
+    set_col.markdown("**Settings**")
+    with set_col.expander(f"Brush · {info.version} found" if exe and info else "Brush · not found yet",
+                          expanded=not exe):
         if exe and info:
             st.caption(f"Using `{exe}`. Brush trains on this computer's graphics, the same as when you open "
                        "the folder in Brush yourself.")
@@ -832,75 +1069,102 @@ def brush_settings() -> dict:
                 st.success("Brush found. Alignner will remember it.")
             except brush_run.BrushError as e:
                 st.error(str(e))
-        c1, c2 = st.columns(2)
-        length = c1.radio("How long to train", list(BRUSH_LENGTHS), index=1, key="brush_len",
+    with set_col:
+        length = st.radio("How long to train", list(BRUSH_LENGTHS) + ["Your own number of steps"], index=1,
+                          key="brush_len",
                           help="More steps give sharper splats and take longer. Brush shows the time left while it runs.")
-        res = c1.select_slider("Photo size Brush trains on", [960, 1280, 1600, 1920, 2560, 3840], 1920, key="brush_res",
+        steps = BRUSH_LENGTHS.get(length) or int(st.number_input(
+            "Steps", 500, 1_000_000, 30_000, 500, key="brush_steps",
+            help="Any number in steps of 500. There is no upper limit in Brush; past about 50,000 the gain is small."))
+        res = st.select_slider("Photo size Brush trains on", [960, 1280, 1600, 1920, 2560, 3840], 1920, key="brush_res",
                                format_func=lambda v: f"up to {v}px",
                                help="Brush shrinks larger photos to this width. Larger keeps more detail and "
                                     "needs more graphics memory.")
-        hold = c2.toggle("Score on unseen photos", False, key="brush_hold",
+        hold = st.toggle("Score on unseen photos", False, key="brush_hold",
                          help="Keeps every 8th photo out of training and checks the splat against it at the end "
                               "(the same photos ⑥ uses). With few photos, leave this off so Brush sees every side.")
-        clean = c2.toggle("Clean the splat afterwards", True, key="brush_clean",
+        clean = st.toggle("Clean the splat afterwards", True, key="brush_clean",
                           help="Runs ⑦ on the result: needles trimmed, halos shrunk, haze and floaters removed. "
                                "The untouched splat is kept too.")
-        own = c2.toggle("Start from Alignner's own splats", True, key="brush_own",
+        own = st.toggle("Start from Alignner's own splats", True, key="brush_own",
                         help="When ⑥ has made splats for this export, Brush starts from them instead of loose points. "
                              "The car keeps its shape and colour, and Brush sharpens it, which matters most with "
                              "few photos. Make them in ⑥ first.")
-    return {"exe": ss.get("brush_exe"), "steps": BRUSH_LENGTHS[length], "max_resolution": res,
-            "hold_out": hold, "clean": clean, "own": own}
+        can_view = bool(info and info.viewer)
+        viewer = st.toggle("Also open Brush's own window while it trains", False, key="brush_viewer",
+                           disabled=not can_view,
+                           help="The studio here already shows the splat forming. This also opens Brush's own window "
+                                "next to Alignner, with its own controls. It stays open when training ends; close it "
+                                "when you're done. Drawing in two places takes a little graphics time from training."
+                                + ("" if can_view else " This Brush version can't show its window from Alignner."))
+        extra = []
+        if info and st.toggle("Set every Brush setting myself", False, key="brush_all",
+                              help="All of Brush's own training settings, read from the Brush you have. Leave a box "
+                                   "as it is to keep Brush's default; only the ones you change are passed on."):
+            from src import brush_run
+            opts_ = brush_run.options(info)
+            vals = {}
+            for grp in dict.fromkeys(o.group for o in opts_):
+                st.markdown(f"**{grp}**")
+                cols = st.columns(2)
+                for k_, o in enumerate([o for o in opts_ if o.group == grp]):
+                    name = o.flag[2:].replace("-", " ").capitalize()
+                    v = cols[k_ % 2].text_input(name, o.default or "", key=f"brush_opt_{o.flag}", help=o.help or None,
+                                                placeholder="not set" if o.default is None else None)
+                    if v.strip() and v.strip() != (o.default or ""):
+                        try:
+                            float(v)
+                            vals[o.flag] = v.strip()
+                        except ValueError:
+                            cols[k_ % 2].caption(f"{name} needs a number; Brush's default is used.")
+            extra = brush_run.changed_args(opts_, vals)
+            if extra:
+                st.caption("Passed to Brush: `" + " ".join(extra) + "`")
+    return {"exe": ss.get("brush_exe"), "steps": steps, "max_resolution": res,
+            "hold_out": hold, "clean": clean, "own": own, "viewer": viewer, "extra": extra}
 
 
 def build_in_brush(out_dir: Path, opts: dict) -> None:
-    """Train the prepared export in Brush and bring the splat back."""
-    from src import brush_run
-    from src.splat_make import load_colmap, split_views
-    from src.splat_eval import load_splats, render
-    run_dir = out_dir.parent / "brush_run"
-    bar = st.progress(0.0, "Starting Brush…")
-    note = st.caption("Brush is training on this computer's graphics. Pressing anything on this page stops it.")
+    """Start Brush on the prepared export. It trains on its own, away from the page, so pressing
+    things here doesn't stop it; brush_job_panel follows it and brings the splat back."""
+    from src import brush_job, brush_run
     try:
-        own = out_dir / "alignner_splats.ply"
-        r = brush_run.train(str(out_dir), str(run_dir), exe=opts["exe"], steps=opts["steps"],
-                            max_resolution=opts["max_resolution"], hold_out=opts["hold_out"],
-                            progress=lambda f, m: bar.progress(min(1.0, f), m),
-                            start_ply=str(own) if opts.get("own") and own.exists() else None)
+        brush_job.start(_live_id(), str(out_dir), str(out_dir.parent / "brush_run"), opts)
     except brush_run.BrushError as e:
-        bar.empty(); note.empty()
         st.error(str(e))
         return
-    out = {"raw": r.ply, "ply": r.ply, "steps": r.steps, "seconds": r.seconds, "splats": r.splats,
-           "psnr": r.psnr, "ssim": r.ssim, "version": r.version, "clean": None, "pictures": []}
-    if opts["clean"]:
-        from src import splat_clean as SC
-        bar.progress(1.0, "Cleaning the splat…")
-        data, head = SC.read_splat_ply(r.ply)
-        cleaned, rep_ = SC.clean_splats(data, strength=70, remove_floaters=True)
-        cp = run_dir / "brush_splat_clean.ply"
-        SC.write_splat_ply(str(cp), cleaned, head)
-        out.update(ply=str(cp), clean=rep_.as_text(), splats_clean=len(cleaned))
-    bar.progress(1.0, "Comparing the splat with your photos…")
-    try:
-        scene = load_colmap(str(out_dir))
-        n = len(scene.names)
-        views = split_views(n, 8)[1] if opts["hold_out"] else sorted({round(k * (n - 1) / 2) for k in range(3)})
-        sp = load_splats(out["ply"])
-        for i in views[:3]:
-            w0, h0 = scene.size[i]
-            w, h = 480, round(h0 * 480 / w0)
-            K = scene.K[i].copy(); K[:2] *= 480 / w0
-            ren = (np.clip(render(sp, K, scene.R[i], scene.t[i], w, h), 0, 1) * 255).astype(np.uint8)[:, :, ::-1]
-            gt = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)
-            pic = run_dir / f"compare_{i:03d}.jpg"
-            cv2.imwrite(str(pic), np.hstack([gt, ren]))
-            out["pictures"].append((str(pic), scene.names[i]))
-    except Exception as e:  # noqa: BLE001 — pictures are a bonus; the splat is already made
-        out["pictures_error"] = str(e)
-    bar.empty(); note.empty()
-    ss["brush_out"] = out
+    ss.pop("brush_out", None)
     ss.pop("brush_spin", None)
+
+
+def _watched_job():
+    from src import brush_job
+    return brush_job.get(_live_id()) or (brush_job.running() if DESKTOP else None)
+
+
+@st.fragment(run_every=2)
+def brush_job_panel() -> None:
+    """Where Brush stands, refreshed every 2 seconds on its own. Only the Stop button ends training."""
+    from src import brush_job
+    job = _watched_job()
+    if job is None:
+        return
+    if job.running:
+        c1, c2 = st.columns([5, 1])
+        c1.progress(job.fraction, job.message)
+        if c2.button("⏹ Stop Brush", key="brush_stop", help="Ends training. The last saved splat is kept."):
+            job.stop()
+        st.caption(("Brush's window shows it too. " if job.opts.get("viewer") else "")
+                   + "Brush keeps training while you use the rest of Alignner; only Stop ends it.")
+        return
+    # finished: bring the result to this page once, then the whole page shows it
+    if job.result is not None:
+        ss["brush_out"] = job.result
+        ss.pop("brush_spin", None)
+    elif job.error:
+        ss["brush_error"] = job.error
+    brush_job.forget(job.live_id)
+    st.rerun()
 
 
 def show_brush_result() -> None:
@@ -1364,6 +1628,7 @@ with t_align:
                 shutil.rmtree(cut_dir, ignore_errors=True)
                 try:
                     of = object_first(paths, str(cut_dir), boxes={k_: v_ for k_, v_ in sec_boxes.items() if k_ in paths} or None,
+                                      fixed=finished_cutouts(paths) or None,
                                       progress=lambda f, m: prog(0.5 * f, "Finding the object: " + m))
                     contact_sheet(of, str(cut_dir / "_cutouts.jpg"))
                     ss["object_first"] = {"summary": of.summary(), "sheet": str(cut_dir / "_cutouts.jpg"),
@@ -1639,17 +1904,24 @@ with t_export:
                                    "from its own 3D shape and adds mirrored cameras looking at the side that was never "
                                    "filmed (each real photo flipped). Real photos always win where they exist. Exports the "
                                    "object only (cut out — found automatically if you didn't mask it).")
-        brush_opts = brush_settings()
+        brush_opts = brush_settings(out_dir)
         export_sig = json.dumps([start, target, add_dense, even_colour, fill_side,
                                  bool(ss.get("object_masks") and ss.get("object_use")),
                                  len(ss.get("scene_log", [])), id(rec), id(dense)])
-        b_ = st.columns([1, 1, 2])
+        b_ = st.columns([1, 1, 1, 1])
         prep = b_[0].button("Prepare export", help="Writes the COLMAP folder to download or open in Brush yourself.")
-        build = b_[1].button("🖌️ Build the splat", type="primary", disabled=not brush_opts["exe"],
+        from src import brush_job as _bj
+        busy_ = _bj.running() is not None
+        build = b_[1].button("🖌️ Build the splat", type="primary", disabled=not brush_opts["exe"] or busy_,
                              help="Prepares the export if anything changed, trains it in Brush on this computer's "
                                   "graphics and brings the splat back here. No exporting or importing in between.")
+        in_app = b_[2].button("🪟 Open in the Brush app", disabled=not (brush_opts["exe"] and DESKTOP),
+                              help="Prepares the export if anything changed and opens the Brush app itself with "
+                                   "its window, so you set up the steps and every setting there and watch it train. "
+                                   "Load the file Alignner shows below. The finished splat stays in Brush; export it "
+                                   "from there.")
         stale = ss.get("export_sig") != export_sig or "export_zip" not in ss or not out_dir.exists()
-        if prep or (build and stale):
+        if prep or ((build or in_app) and stale):
             if out_dir.exists():
                 shutil.rmtree(out_dir)
             with st.spinner("Writing COLMAP model and images…"):
@@ -1762,6 +2034,25 @@ with t_export:
                     st.info(f"Saved to {ss['saved_export']} — open this folder in Brush (it has `images/` and `sparse/0/`).")
         if build and "export_zip" in ss:
             build_in_brush(out_dir, brush_opts)
+        brush_job_panel()
+        if ss.get("brush_error"):
+            st.error(ss.pop("brush_error"))
+        if in_app and "export_zip" in ss:
+            from src import brush_run
+            own_ = out_dir / "alignner_splats.ply"
+            try:
+                with st.spinner("Getting the photos ready and opening Brush…"):
+                    z_ = brush_run.open_app(str(out_dir), str(out_dir.parent / "brush_app_run"), exe=brush_opts["exe"],
+                                            start_ply=str(own_) if brush_opts.get("own") and own_.exists() else None)
+                ss["brush_app_zip"] = str(z_)
+                open_folder(z_.parent)
+            except brush_run.BrushError as e:
+                st.error(str(e))
+        if ss.get("brush_app_zip"):
+            st.info("Brush is opening in its own window. In Brush, load "
+                    f"`{Path(ss['brush_app_zip']).name}` (or the `data` folder next to it) from the folder that just opened "
+                    f"({Path(ss['brush_app_zip']).parent}). Brush then shows its settings: set the steps and "
+                    "anything else, press Start, and watch it train. Export the splat from Brush when it's done.")
         show_brush_result()
 
 st.markdown("---")

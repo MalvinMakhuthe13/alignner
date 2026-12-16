@@ -45,3 +45,4 @@ diagnostics/
 *-backup-*/
 *.empty-before-recovery
 historical_test/
+static/live/

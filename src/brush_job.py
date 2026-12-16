@@ -1,0 +1,146 @@
+"""
+Brush training that keeps going whatever happens on the page.
+
+Streamlit runs the page as a script and stops it each time something on the page is pressed, so
+training can't live inside the script. A BrushJob runs Brush (and the cleaning and comparison
+pictures after it) on a thread of its own in the Alignner server. The page only looks at it: the
+studio's live view reads the files it writes, a small part of the page refreshes the progress every
+couple of seconds, and only the Stop button (or closing Alignner) ends it.
+
+One Brush at a time: they would share the same graphics.
+"""
+from __future__ import annotations
+
+import atexit
+import threading
+import time
+from pathlib import Path
+from typing import Dict, Optional
+
+import cv2
+import numpy as np
+
+from . import brush_run
+from .splat_live import Live
+
+_JOBS: Dict[str, "BrushJob"] = {}
+_LOCK = threading.Lock()
+
+
+class BrushJob:
+    def __init__(self, live_id: str, export_dir: str, run_dir: str, opts: dict):
+        self.live_id, self.export_dir, self.run_dir, self.opts = live_id, export_dir, run_dir, dict(opts)
+        self.fraction, self.message = 0.0, "Starting Brush…"
+        self.result: Optional[dict] = None
+        self.error: Optional[str] = None
+        self.started, self.finished = time.time(), None
+        self._stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, name=f"brush-{live_id}", daemon=True)
+
+    # ── what the page reads
+    @property
+    def running(self) -> bool:
+        return self.thread.is_alive()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ── the work
+    def _progress(self, f: float, m: str) -> None:
+        self.fraction, self.message = min(1.0, max(0.0, f)), m
+
+    def _run(self) -> None:
+        o = self.opts
+        live = Live(self.live_id)
+        live.reset()
+        live.update({"state": "starting", "iter": 0, "steps": o["steps"]})
+        out_dir, run_dir = Path(self.export_dir), Path(self.run_dir)
+        try:
+            own = out_dir / "alignner_splats.ply"
+            r = brush_run.train(str(out_dir), str(run_dir), exe=o["exe"], steps=o["steps"],
+                                max_resolution=o["max_resolution"], hold_out=o["hold_out"],
+                                progress=self._progress, should_stop=self._stop.is_set,
+                                start_ply=str(own) if o.get("own") and own.exists() else None,
+                                viewer=o.get("viewer", False), extra=o.get("extra"), live=live.update)
+            res = finish(out_dir, run_dir, r, o, self._progress)
+            live.update({"state": "done", "iter": r.steps, "steps": r.steps, "seconds": r.seconds, "left": 0,
+                         "splats": res.get("splats_clean") or r.splats, "psnr": r.psnr,
+                         "label": "cleaned" if res.get("clean") else ""}, ply=res["ply"], force=True)
+            self.result = res
+        except brush_run.BrushError as e:
+            self.error = str(e)
+            live.update({"state": "stopped"})
+        except Exception as e:  # noqa: BLE001 — shown on the page, never lost in a thread
+            self.error = f"Something went wrong after Brush: {type(e).__name__}: {e}"
+            live.update({"state": "stopped"})
+        finally:
+            self.finished = time.time()
+
+
+def finish(out_dir: Path, run_dir: Path, r: "brush_run.BrushResult", opts: dict, progress=None) -> dict:
+    """After Brush: clean the splat (when asked) and make side-by-side pictures with the photos."""
+    from .splat_make import load_colmap, split_views
+    from .splat_eval import load_splats, render
+    pr = progress or (lambda f, m: None)
+    out = {"raw": r.ply, "ply": r.ply, "steps": r.steps, "seconds": r.seconds, "splats": r.splats,
+           "psnr": r.psnr, "ssim": r.ssim, "version": r.version, "clean": None, "pictures": []}
+    if opts.get("clean"):
+        from . import splat_clean as SC
+        pr(1.0, "Cleaning the splat…")
+        data, head = SC.read_splat_ply(r.ply)
+        cleaned, rep_ = SC.clean_splats(data, strength=70, remove_floaters=True)
+        cp = run_dir / "brush_splat_clean.ply"
+        SC.write_splat_ply(str(cp), cleaned, head)
+        out.update(ply=str(cp), clean=rep_.as_text(), splats_clean=len(cleaned))
+    pr(1.0, "Comparing the splat with your photos…")
+    try:
+        scene = load_colmap(str(out_dir))
+        n = len(scene.names)
+        views = split_views(n, 8)[1] if opts.get("hold_out") else sorted({round(k * (n - 1) / 2) for k in range(3)})
+        sp = load_splats(out["ply"])
+        for i in views[:3]:
+            w0, h0 = scene.size[i]
+            w, h = 480, round(h0 * 480 / w0)
+            K = scene.K[i].copy(); K[:2] *= 480 / w0
+            ren = (np.clip(render(sp, K, scene.R[i], scene.t[i], w, h), 0, 1) * 255).astype(np.uint8)[:, :, ::-1]
+            gt = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)
+            pic = run_dir / f"compare_{i:03d}.jpg"
+            cv2.imwrite(str(pic), np.hstack([gt, ren]))
+            out["pictures"].append((str(pic), scene.names[i]))
+    except Exception as e:  # noqa: BLE001 — pictures are a bonus; the splat is already made
+        out["pictures_error"] = str(e)
+    return out
+
+
+def start(live_id: str, export_dir: str, run_dir: str, opts: dict) -> BrushJob:
+    with _LOCK:
+        busy = running()
+        if busy is not None:
+            raise brush_run.BrushError("Brush is already training. Stop it first, or wait for it to finish.")
+        job = _JOBS[live_id] = BrushJob(live_id, export_dir, run_dir, opts)
+        job.thread.start()
+        return job
+
+
+def get(live_id: str) -> Optional[BrushJob]:
+    return _JOBS.get(live_id)
+
+
+def running() -> Optional[BrushJob]:
+    """The Brush training now, from any page (Alignner runs on one computer for one person)."""
+    return next((j for j in _JOBS.values() if j.running), None)
+
+
+def forget(live_id: str) -> None:
+    with _LOCK:
+        j = _JOBS.get(live_id)
+        if j is not None and not j.running:
+            _JOBS.pop(live_id, None)
+
+
+@atexit.register
+def _stop_all() -> None:                          # closing Alignner ends Brush with it
+    for j in list(_JOBS.values()):
+        j.stop()
+    for j in list(_JOBS.values()):
+        j.thread.join(15)

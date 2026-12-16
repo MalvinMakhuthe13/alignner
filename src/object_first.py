@@ -456,16 +456,26 @@ class ObjectFirstResult:
 def object_first(paths: Sequence[str], out_dir: str, *,
                  boxes: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
                  setups: Optional[Dict[str, str]] = None, use_3d: bool = True,
+                 fixed: Optional[Dict[str, np.ndarray]] = None,
                  progress: Progress = None) -> ObjectFirstResult:
     """Cut the object out of every photo before alignment. boxes: {photo: (x0, y0, x1, y1)}
     drawn by you (one per setup is best); without boxes the object is found automatically:
     what the cameras of each setup look at, or, for setups too short for that (the shots of
-    a review video), what matches across setups."""
+    a review video), what matches across setups.
+    fixed: {photo: mask} cut-outs you finished (with the brush, or the automatic cut-out): used
+    exactly as they are, and the object is followed from them into the other photos."""
     pr = progress or (lambda f, m: None)
     paths = list(paths)
     if len(paths) < 2:
         raise ValueError("Need at least two photos.")
     st = setups or setups_of(paths)
+    fixed = {p: (np.asarray(m) > 0).astype(np.uint8) for p, m in (fixed or {}).items() if p in set(paths) and np.any(m)}
+    if fixed and all(p in fixed for p in paths):
+        cut = write_cutouts(fixed, out_dir)
+        pr(1.0, "Cut-outs ready")
+        return ObjectFirstResult(paths=[cut[p] for p in paths if p in cut], cutout_of=cut, setups=st,
+                                 seeds=sorted(fixed), missing=[p for p in paths if p not in cut],
+                                 how="your finished cut-outs", masks=fixed)
     feats = {}
     for k, p in enumerate(paths):
         feats[p] = _features(p)
@@ -492,6 +502,11 @@ def object_first(paths: Sequence[str], out_dir: str, *,
         except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error):
             pass
     refs = {**seeds, **found3d}
+    for p, m in fixed.items():                   # yours are certain: follow the object from them too
+        wh = feats[p].img.shape[1::-1]
+        refs[p] = (cv2.resize(m * 255, wh, interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8)
+    if fixed:
+        how += f", {len(fixed)} finished by you"
     if not boxes and len(set(st.values())) >= 2 and not {st[p] for p in found3d} >= set(st.values()):
         # setups 3D couldn't settle (too few photos, tracking shots): what matches across setups
         refs = {**auto_seeds(paths, st, feats, progress=lambda f, m: pr(0.75 + 0.1 * f, m)), **refs}
@@ -502,6 +517,7 @@ def object_first(paths: Sequence[str], out_dir: str, *,
     masks, _, fgs = follow(paths, refs, feats, st, progress=lambda f, m: pr(0.85 + 0.13 * f, m))
     full = {p: (_generous(m, np.zeros((0, 2)), grow=0.012) if p in found3d
                 else _generous(m, fgs.get(p, np.zeros((0, 2))))) for p, m in masks.items()}
+    full.update(fixed)                           # yours are used exactly as they are
     cut = write_cutouts(full, out_dir)
     pr(1.0, "Cut-outs ready")
     kept = [cut[p] for p in paths if p in cut]
