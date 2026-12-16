@@ -579,6 +579,51 @@ def build_from_angles(cutouts: Sequence[str], angles: Sequence[float], out_dir: 
     return AngleBuild(str(out), [c.th for c in cams], [c.el for c in cams], score, int(len(V)), n_m)
 
 
+def keep_whole_photos(out_dir: str, photos: Sequence[str]) -> int:
+    """Swap the cut-outs in a shot-angle export for the whole photos they came from.
+
+    The cameras were placed from the object's outline; this keeps every photo whole in
+    images/ (and its mirrored copy flipped), and writes masks/ (white = the object, as you
+    selected it, black = the rest) so splats and Brush still use only the object. Anything
+    you marked to leave out stays black. `photos` are the whole photos in the order they
+    were given to build_from_angles. Returns how many photos were swapped."""
+    out = Path(out_dir)
+    info = out / "shot_angles.json"
+    given = json.loads(info.read_text()).get("photos") if info.exists() else None
+    if given is not None and len(given) != len(photos):
+        raise ValueError("Give one whole photo for every photo that was placed.")
+    n = 0
+    for i, p in enumerate(photos):
+        name = f"{i:02d}_{Path(given[i] if given else p).stem}.png"   # named after the cut-out it replaces
+        cut = cv2.imread(str(out / "images" / name), cv2.IMREAD_UNCHANGED)
+        whole = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        if cut is None or whole is None or cut.ndim != 3 or cut.shape[2] != 4:
+            continue
+        h, w = cut.shape[:2]
+        if whole.shape[:2] != (h, w):               # the cameras belong to the cut-out's size
+            whole = cv2.resize(whole, (w, h), interpolation=cv2.INTER_AREA)
+        keep = cut[..., 3] > 127
+        old = out / "masks" / name
+        if old.exists():                             # parts you marked to leave out stay out
+            k_ = cv2.imread(str(old), cv2.IMREAD_GRAYSCALE)
+            if k_ is not None and k_.shape == keep.shape:
+                keep &= k_ > 127
+        (out / "masks").mkdir(exist_ok=True)
+        km = np.where(keep, 255, 0).astype(np.uint8)
+        cv2.imwrite(str(out / "masks" / name), km)
+        cv2.imwrite(str(out / "images" / name), whole)
+        mir = out / "images" / ("mirror_" + name)
+        if mir.exists():
+            cv2.imwrite(str(mir), whole[:, ::-1])
+            cv2.imwrite(str(out / "masks" / ("mirror_" + name)), km[:, ::-1])
+        n += 1
+    if info.exists() and n:
+        d = json.loads(info.read_text())
+        d["whole_photos"] = n
+        info.write_text(json.dumps(d, indent=2))
+    return n
+
+
 def preview(out_dir: str, path: str, side: int = 700) -> str:
     """From above: the shape's points, real cameras (green) and mirrored ones (magenta), with their angles."""
     from .complete import load_model

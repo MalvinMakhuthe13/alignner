@@ -16,6 +16,10 @@ A bench file (JSON) lists the sets. Three kinds:
                cameras placed from your cut-outs are from the ones placed from clean ones.
                "mirror": false turns off the mirrored copies (for a car that isn't the same on
                both sides, or one that moved between photos); it is on when left out.
+               Instead of "cutouts", "photos" (the whole photos) + "strokes" (a JSON of brush
+               strokes per photo, as painted in the app) selects the object with the brush,
+               with no cut-out drawn first. "keep_whole": true exports the whole photos
+               (with masks/ saying which part is the object) instead of cut-outs.
   cutouts      photos or frames + true masks → automatic cut-outs (see src/auto_cut.py).
                Measures: overlap with the truth (IoU) per photo, time.
 
@@ -169,6 +173,8 @@ def run_shot_angles(spec: dict, root: Path, work: Path, base: Optional[Path], pr
     ang = json.loads((root / spec["angles"]).read_text())
     names, angles = ang["photos"], ang["angles"]
 
+    whole = [str(root / spec["photos"] / n) for n in names] if spec.get("photos") else None
+
     def build(folder: str, tag: str):
         t0 = time.time()
         b = build_from_angles([str(root / folder / n) for n in names], angles, str(work / tag),
@@ -176,7 +182,28 @@ def run_shot_angles(spec: dict, root: Path, work: Path, base: Optional[Path], pr
                               progress=lambda f, m: pr(0.5 * f if tag == "yours" else 0.5 + 0.5 * f, m))
         return b, time.time() - t0
 
-    b, secs = build(spec["cutouts"], "yours")
+    if spec.get("strokes"):
+        # brush strokes painted on the whole photos select the object (no cut-out drawn first)
+        from .photo_boxes import cutout
+        strokes = json.loads((root / spec["strokes"]).read_text())
+        sel = work / "selected"
+        sel.mkdir(parents=True, exist_ok=True)
+        for n, w_ in zip(names, whole):
+            rgba = cutout(w_, None, side=100_000, strokes=strokes.get(n) or None,
+                          exact=bool(spec.get("exact", False)))
+            if rgba is None:
+                raise ValueError(f"The brush strokes on {n} select nothing.")
+            cv2.imwrite(str(sel / n), cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA))
+        t0 = time.time()
+        b = build_from_angles([str(sel / n) for n in names], angles, str(work / "yours"),
+                              symmetric=bool(spec.get("mirror", True)),
+                              progress=lambda f, m: pr(0.5 * f, m))
+        secs = time.time() - t0
+    else:
+        b, secs = build(spec["cutouts"], "yours")
+    if spec.get("keep_whole") and whole:
+        from .shot_angles import keep_whole_photos
+        keep_whole_photos(str(work / "yours"), whole)
     res = {"photos": len(names), "seconds": round(secs, 1),
            "outline_match": [round(float(m), 3) for m in b.match],
            "outline_match_mean": round(float(np.mean(b.match)), 3),
@@ -184,6 +211,13 @@ def run_shot_angles(spec: dict, root: Path, work: Path, base: Optional[Path], pr
            "angles": [round(float(a) % 360, 1) for a in b.angles],
            "heights": [round(float(h), 1) for h in b.heights]}
     _camera_picture(work / "yours", work / "pictures" / "cameras_from_above.jpg")
+    if spec.get("strokes") and spec.get("reference"):
+        ious = []
+        for n in names:
+            a, t = _alpha(str(work / "selected" / n)), _alpha(str(root / spec["reference"] / n))
+            ious.append(None if a is None or t is None or a.shape != t.shape
+                        else round(float((a & t).sum() / max((a | t).sum(), 1)), 3))
+        res["brush_selection_vs_reference"] = ious
     if spec.get("reference"):
         r, _ = build(spec["reference"], "clean")
         da = [abs((float(x) - float(y) + 180) % 360 - 180) for x, y in zip(b.angles, r.angles)]

@@ -23,6 +23,8 @@ import numpy as np
 from . import brush_run
 from .splat_live import Live
 
+CLEAN_STRENGTH = 70          # how hard "Clean the splat afterwards" cleans (0–100, see splat_clean)
+
 _JOBS: Dict[str, "BrushJob"] = {}
 _LOCK = threading.Lock()
 
@@ -51,7 +53,9 @@ class BrushJob:
 
     def _run(self) -> None:
         o = self.opts
-        live = Live(self.live_id)
+        from .splat_clean import _settings as clean_settings
+        # with Clean on, the view trims spikes as the clean step will, so what you watch is what you get
+        live = Live(self.live_id, needle_ratio=clean_settings(CLEAN_STRENGTH)["needle_ratio"] if o.get("clean") else None)
         live.reset()
         live.update({"state": "starting", "iter": 0, "steps": o["steps"]})
         out_dir, run_dir = Path(self.export_dir), Path(self.run_dir)
@@ -88,7 +92,7 @@ def finish(out_dir: Path, run_dir: Path, r: "brush_run.BrushResult", opts: dict,
         from . import splat_clean as SC
         pr(1.0, "Cleaning the splat…")
         data, head = SC.read_splat_ply(r.ply)
-        cleaned, rep_ = SC.clean_splats(data, strength=70, remove_floaters=True)
+        cleaned, rep_ = SC.clean_splats(data, strength=CLEAN_STRENGTH, remove_floaters=True)
         cp = run_dir / "brush_splat_clean.ply"
         SC.write_splat_ply(str(cp), cleaned, head)
         out.update(ply=str(cp), clean=rep_.as_text(), splats_clean=len(cleaned))

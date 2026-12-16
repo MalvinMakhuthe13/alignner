@@ -107,3 +107,32 @@ def test_shapes_mask_box_and_lasso():
     assert shapes_mask([], (50, 40)) is None
     m = shapes_mask([(5, 5, 15, 25), [(30, 5), (45, 5), (45, 30)]], (50, 40))
     assert m.shape == (40, 50) and m[10, 10] and m[8, 42] and not m[35, 2]
+
+
+def test_keep_whole_photos_swaps_cutouts_for_the_whole_photos(tmp_path):
+    from src.shot_angles import keep_whole_photos
+    from src.complete import _alpha_masks, load_model
+    angles = [0, 45, 90, 135, 180]
+    cuts = _write(tmp_path, angles)
+    wholes = []
+    for k, c in enumerate(cuts):                     # the "whole photos": the same pixels, a background added
+        im = cv2.imread(c, cv2.IMREAD_UNCHANGED)
+        rgb = im[..., :3].copy(); rgb[im[..., 3] == 0] = (10, 200, 30)
+        p = tmp_path / f"whole_{k}.png"; cv2.imwrite(str(p), rgb); wholes.append(str(p))
+    out = tmp_path / "colmap"
+    build_from_angles(cuts, angles, str(out), symmetric=True, refine=False, detail=120)
+    assert keep_whole_photos(str(out), wholes) == len(cuts)
+    names = sorted(x.name for x in (out / "images").iterdir())
+    for i in range(len(cuts)):
+        n = f"{i:02d}_shot_{i}.png"
+        im = cv2.imread(str(out / "images" / n), cv2.IMREAD_UNCHANGED)
+        assert im.ndim == 3 and im.shape[2] == 3                       # whole, nothing see-through
+        assert (im == (10, 200, 30)).all(-1).mean() > 0.1             # the background is still there
+        m = cv2.imread(str(out / "masks" / n), cv2.IMREAD_GRAYSCALE) > 127
+        sil = _silhouette(angles[i]) > 0
+        assert (m & sil).sum() / (m | sil).sum() > 0.9              # the mask is the object
+    mir = [n for n in names if n.startswith("mirror_")]
+    assert mir and all((out / "masks" / n).exists() for n in mir)
+    root, views, _, _ = load_model(str(out))
+    assert _alpha_masks(root, views) is not None                    # the object is still known downstream
+    assert json.loads((out / "shot_angles.json").read_text())["whole_photos"] == len(cuts)

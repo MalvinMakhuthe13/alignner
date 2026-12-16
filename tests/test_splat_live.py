@@ -79,3 +79,17 @@ def test_cameras_for_the_view():
         R = [np.eye(3)] * 2; t = [np.zeros(3), np.ones(3)]
     c = splat_live.cameras(S())
     assert [x["name"] for x in c] == ["p1.jpg", "p2.jpg"] and c[1]["t"] == [1.0, 1.0, 1.0] and c[0]["f"] == [700, 700]
+
+
+def test_spikes_are_trimmed_in_the_view_when_clean_is_on(tmp_path):
+    p = tmp_path / "spiky.ply"
+    write_ply(p, n=50)
+    d = np.fromfile(p, dtype=np.float32, offset=len(open(p, "rb").read()) - 50 * 14 * 4).reshape(50, 14)
+    d[:10, 7] = np.log(2.0)                  # 10 spikes: 40× longer than wide
+    raw = open(p, "rb").read()
+    open(p, "wb").write(raw[:len(raw) - d.nbytes] + d.tobytes())
+    plain = splat_live.to_splat(str(p))
+    tidy = splat_live.to_splat(str(p), needle_ratio=5.0)
+    assert plain["trimmed"] == 0 and tidy["trimmed"] == 10
+    longest = np.frombuffer(tidy["bytes"], dtype=[("p", "<f4", 3), ("s", "<f4", 3), ("c", "u1", 4), ("r", "u1", 4)])["s"].max()
+    assert longest <= 5.0 * 0.05 + 1e-6      # no splat in the view is longer than 5× its width

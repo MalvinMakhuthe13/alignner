@@ -319,7 +319,8 @@
     $("s_psnr").textContent = s.psnr ? s.psnr.toFixed(2) + " dB" : "—";
     $("prog").style.width = (s.steps ? Math.min(100, 100 * (s.iter || 0) / s.steps) : 0) + "%";
     $("what").textContent = s.state === "done" ? "Finished splat" + (s.label ? " · " + s.label : "")
-      : s.splat_step ? "Splat at step " + num(s.splat_step) : (s.state ? "Brush is " + s.state + "…" : "");
+      : s.splat_step ? "Splat at step " + num(s.splat_step) + (s.trimmed ? " · " + num(s.trimmed) + " spikes trimmed" : "")
+      : (s.state ? "Brush is " + s.state + "…" : "");
     if (s.centre && !centreKnown) { target = s.centre; centreKnown = true; }
   }
   function poll() {

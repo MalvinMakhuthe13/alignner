@@ -37,8 +37,21 @@ def url(live_id: str, name: str) -> str:
     return f"/app/static/live/{live_id}/{name}"
 
 
-def to_splat(ply: str, limit: int = LIMIT) -> Dict[str, object]:
-    """A Brush/3DGS .ply → (.splat bytes, counts, a centre to turn round)."""
+def trim_needles(scale: np.ndarray, ratio: float) -> int:
+    """Cut each splat's longest axis back to `ratio` × its middle axis (in place), as the clean step does:
+    the thin spikes Brush grows where only one or two photos see a spot become short, soft splats in the
+    same place and colour. Returns how many were trimmed."""
+    order = np.argsort(scale, axis=1)
+    rows = np.arange(len(scale))
+    mid, lng = scale[rows, order[:, 1]], scale[rows, order[:, 2]]
+    spike = lng > ratio * mid
+    scale[rows[spike], order[spike, 2]] = ratio * mid[spike]
+    return int(spike.sum())
+
+
+def to_splat(ply: str, limit: int = LIMIT, needle_ratio: Optional[float] = None) -> Dict[str, object]:
+    """A Brush/3DGS .ply → (.splat bytes, counts, a centre to turn round). With `needle_ratio`, spikes are
+    trimmed in the view the way the clean step will trim them in the result."""
     d, _ = read_splat_ply(ply)
     n = len(d)
     xyz = np.stack([d["x"], d["y"], d["z"]], 1).astype(np.float32)
@@ -50,6 +63,7 @@ def to_splat(ply: str, limit: int = LIMIT) -> Dict[str, object]:
         rgb = np.stack([d["red"], d["green"], d["blue"]], 1).astype(np.float32) / 255.0
     q = np.stack([d["rot_0"], d["rot_1"], d["rot_2"], d["rot_3"]], 1).astype(np.float32)
     q /= np.linalg.norm(q, axis=1, keepdims=True) + 1e-12
+    trimmed = trim_needles(scale, needle_ratio) if needle_ratio else 0
     ok = np.isfinite(xyz).all(1) & np.isfinite(scale).all(1) & (alpha > 0.02)
     idx = np.flatnonzero(ok)
     if len(idx) > limit:                          # keep what shows most: opaque and large
@@ -62,7 +76,8 @@ def to_splat(ply: str, limit: int = LIMIT) -> Dict[str, object]:
     rec["r"] = np.clip(q[idx] * 128 + 128, 0, 255).astype(np.uint8)
     keep = idx[alpha[idx] > 0.3] if (alpha[idx] > 0.3).sum() > 20 else idx
     centre = np.median(xyz[keep], 0) if len(keep) else np.zeros(3, np.float32)
-    return {"bytes": rec.tobytes(), "shown": int(len(idx)), "total": int(n), "centre": [float(v) for v in centre]}
+    return {"bytes": rec.tobytes(), "shown": int(len(idx)), "total": int(n), "centre": [float(v) for v in centre],
+            "trimmed": trimmed}
 
 
 def cameras(scene, max_views: int = 60) -> List[dict]:
@@ -81,9 +96,9 @@ def cameras(scene, max_views: int = 60) -> List[dict]:
 class Live:
     """Writes the live view's files for one person's session (one studio)."""
 
-    def __init__(self, live_id: str, limit: int = LIMIT, every: float = 3.0):
+    def __init__(self, live_id: str, limit: int = LIMIT, every: float = 3.0, needle_ratio: Optional[float] = None):
         self.dir = folder(live_id)
-        self.limit, self.every = limit, every
+        self.limit, self.every, self.needle_ratio = limit, every, needle_ratio
         self.version = 0
         self.last = 0.0
         self.shown_from: Optional[str] = None
@@ -112,7 +127,7 @@ class Live:
         now = time.time()
         if ply and ply != self.shown_from and (force or now - self.last >= self.every):
             try:
-                sp = to_splat(ply, self.limit)
+                sp = to_splat(ply, self.limit, self.needle_ratio)
             except (OSError, ValueError):
                 sp = None                         # Brush may still be writing it: the next one will do
             if sp is not None:
@@ -125,7 +140,7 @@ class Live:
                     if old.name != name:
                         old.unlink(missing_ok=True)
                 self.status.update(file=name, shown=sp["shown"], total=sp["total"], centre=sp["centre"],
-                                   splat_step=state.get("iter"))
+                                   splat_step=state.get("iter"), trimmed=sp["trimmed"])
                 self.shown_from, self.last = ply, now
         self._write()
 
