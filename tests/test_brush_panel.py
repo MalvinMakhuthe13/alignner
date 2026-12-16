@@ -1,4 +1,4 @@
-"""The brush on the cut-out panel: painting what stays and what goes on a photo in the app."""
+"""The brush beside the box and lasso: painting what is the object on a whole photo in the app."""
 import sys
 import zlib
 from pathlib import Path
@@ -33,6 +33,10 @@ def test_painting_cuts_the_photo_out_and_undo_takes_it_back(tmp_path, monkeypatc
     at.session_state["thumbs"] = {}
     at = at.run()
     assert not at.exception, at.exception
+    draw = [r for r in at.radio if r.label == "Draw with"][0]
+    assert draw.options == ["Box", "Lasso", "Brush"]                  # the brush sits beside the box and lasso
+    at = draw.set_value("Brush").run()
+    assert not at.exception, at.exception
     key = f"brush_{zlib.crc32(p.encode())}"
     # what the brush sends on Apply: green over the circle, in shown pixels (the photo is shown as it is)
     at.session_state[key] = {"key": key, "id": "a1",
@@ -40,7 +44,7 @@ def test_painting_cuts_the_photo_out_and_undo_takes_it_back(tmp_path, monkeypatc
     at = at.run()
     assert not at.exception, at.exception
     assert at.session_state["photo_strokes"][p][0]["keep"]
-    assert p in at.session_state["photo_boxes"]                       # counts as cut out
+    assert p in at.session_state["photo_boxes"]                       # counts as selected
     tg = [t for t in at.toggle if t.label == "Keep exactly what I paint"][0]
     assert tg.value
     at = tg.set_value(False).run()                                    # turn it off: the edges are followed again
@@ -68,15 +72,15 @@ def test_automatic_cutout_from_a_still_camera_in_the_app(tmp_path, monkeypatch):
     at.session_state["thumbs"] = {}
     at = at.run()
     assert not at.exception, at.exception
-    go = [b for b in at.button if b.label.startswith("✨ Cut out 5 photos")][0]
+    go = [b for b in at.button if b.label.startswith("✨ Select on 5 photos")][0]
     at = go.click().run()
     assert not at.exception, at.exception
     auto = at.session_state["photo_auto"]
     assert set(auto) == set(paths)
-    assert all(p in at.session_state["photo_boxes"] for p in paths)    # all count as cut out
+    assert all(p in at.session_state["photo_boxes"] for p in paths)    # all count as selected
     m = cv2.imread(auto[paths[2]], cv2.IMREAD_GRAYSCALE) > 127
     assert m[170, 190] and not m[20, 20]
-    clear = [b for b in at.button if b.label == "Remove the automatic cut-outs"][0]
+    clear = [b for b in at.button if b.label == "Remove the automatic selections"][0]
     at = clear.click().run()
     assert not at.exception
     assert not at.session_state["photo_auto"] and not at.session_state["photo_boxes"]

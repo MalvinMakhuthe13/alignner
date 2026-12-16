@@ -326,10 +326,19 @@ def azimuth_coverage(views: List[View], c: np.ndarray, up: np.ndarray, bins: int
 def _alpha_masks(root: Path, views: List[View]) -> Optional[Dict[str, np.ndarray]]:
     out = {}
     for v in views:
-        img = cv2.imread(str(_image_path(root, v.name)), cv2.IMREAD_UNCHANGED)
-        if img is None or img.ndim < 3 or img.shape[2] != 4:
+        ip = _image_path(root, v.name)
+        img = cv2.imread(str(ip), cv2.IMREAD_UNCHANGED)
+        if img is not None and img.ndim == 3 and img.shape[2] == 4:
+            out[v.name] = (img[:, :, 3] > 127).astype(np.uint8)
+            continue
+        # a whole photo with its selection in masks/ (white = the object) counts the same
+        mp = root / "masks" / (Path(v.name).stem + ".png")
+        m = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE) if mp.exists() else None
+        if img is None or m is None:
             return None
-        out[v.name] = (img[:, :, 3] > 127).astype(np.uint8)
+        if m.shape != img.shape[:2]:
+            m = cv2.resize(m, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
+        out[v.name] = (m > 127).astype(np.uint8)
     # PNG screenshots often carry an alpha channel that is solid everywhere: that is a
     # photo, not a cut-out, and taking it as one makes the whole scene "the object"
     if not any(m.mean() < 0.99 for m in out.values()):

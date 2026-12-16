@@ -264,7 +264,7 @@ def auto_cut_panel(paths) -> None:
     from src import auto_cut
     auto = ss.setdefault("photo_auto", {})
     drawn = ss.setdefault("photo_boxes", {})
-    with st.expander("✨ Cut out every photo automatically" + (f" ({len(auto)} done)" if auto else ""),
+    with st.expander("✨ Select the object on every photo automatically" + (f" ({len(auto)} done)" if auto else ""),
                      expanded=False):
         st.caption("No drawing needed. Alignner finds the subject on its own, then you check each photo below "
                    "and fix what it got wrong with the brush.")
@@ -282,7 +282,7 @@ def auto_cut_panel(paths) -> None:
                 help="Needed for a turntable or anything that never moves out of the middle of the picture. "
                      "Without it, the subject has to move across the picture between photos.")
         a1_, a2_ = st.columns(2)
-        if a1_.button(f"✨ Cut out {len(paths)} photo{'s' if len(paths) != 1 else ''}", type="primary",
+        if a1_.button(f"✨ Select on {len(paths)} photo{'s' if len(paths) != 1 else ''}", type="primary",
                       key="autocut_go", disabled=len(paths) < (1 if bg_file else 3), **FULL):
             out_dir = Path(ss["workdir"]) / "auto_cut"
             shutil.rmtree(out_dir, ignore_errors=True); out_dir.mkdir(parents=True)
@@ -311,11 +311,11 @@ def auto_cut_panel(paths) -> None:
             ss.pop("pbox_cuts", None)
             if masks:
                 miss = len(paths) - len(auto)
-                ss["autocut_note"] = (f"Cut out {len(auto)} of {len(paths)} photos"
+                ss["autocut_note"] = (f"Selected the object on {len(auto)} of {len(paths)} photos"
                                       + (f"; {miss} found nothing (draw round those or paint them)" if miss else "")
                                       + ". Check each one below and fix it with the brush if needed.")
                 st.rerun()
-        if a2_.button("Remove the automatic cut-outs", disabled=not auto, key="autocut_clear", **FULL):
+        if a2_.button("Remove the automatic selections", disabled=not auto, key="autocut_clear", **FULL):
             for p_ in [p_ for p_, v_ in drawn.items() if v_ is None and p_ in auto and not photo_strokes(p_)]:
                 drawn.pop(p_)
             auto.clear(); ss.pop("pbox_cuts", None); ss.pop("autocut_note", None)
@@ -631,11 +631,12 @@ def photo_box_picker(paths) -> None:
     names = [Path(x).name for x in paths]
     if not names:
         return
-    st.markdown("**Cut out the object** on your photos")
-    st.caption("Drag a box or draw a lasso round the object, or round the part on a close-up (a headlight, "
-               "a wheel), then press *Cut it out* to see what will be lined up. One photo per setup is often "
-               "enough. If a photo comes back *not found*, cut that one out too; when the photos are far "
-               "apart (a turntable, a few angles, close-ups), cut out every one.")
+    st.markdown("**Select the object** on your photos")
+    st.caption("Drag a box, draw a lasso or paint with the brush over the object, or over the part on a "
+               "close-up (a headlight, a wheel). The photo stays whole: your selection only tells Alignner "
+               "what to line up. One photo per setup is often enough. If a photo comes back *not found*, "
+               "select on that one too; when the photos are far apart (a turntable, a few angles, "
+               "close-ups), select on every one.")
     auto_cut_panel(paths)
     pick = st.selectbox("Photo", names, key="pbox_pick",
                         format_func=lambda n: ("✓ " if paths[names.index(n)] in drawn else "") + n)
@@ -656,27 +657,32 @@ def photo_box_picker(paths) -> None:
         else:
             x0, y0, x1, y1 = (v * s for v in sh_)
             fig.add_shape(type="rect", x0=x0, y0=y0, x1=x1, y1=y1, line=dict(color="#ffa500", width=3))
-    lasso_on = st.radio("Draw with", ["Box", "Lasso"], horizontal=True, key="pbox_draw",
-                        help="Lasso: draw freehand close round the object or the part (a headlight, a "
-                             "wheel); only what is inside your line is kept.") == "Lasso"
-    fig.update_layout(dragmode="lasso" if lasso_on else "select", margin=dict(l=0, r=0, t=0, b=0),
-                      height=int(min(620, h_ * 0.9)), xaxis=dict(visible=False), yaxis=dict(visible=False))
-    ev = st.plotly_chart(fig, key=f"pbox_{zlib.crc32(path.encode())}_{int(lasso_on)}", on_select="rerun",
-                         selection_mode=("box", "lasso"), **FULL)
+    tool = st.radio("Draw with", ["Box", "Lasso", "Brush"], horizontal=True, key="pbox_draw",
+                    help="Box: drag round the object. Lasso: draw freehand close round it; only what is "
+                         "inside your line is kept. Brush: paint green over the object and red over what "
+                         "isn't (floor, building, people); a few rough strokes are enough, and you can "
+                         "paint over a box or lasso to fix it.")
+    lasso_on = tool == "Lasso"
     shape = None
-    try:
-        sel_ = ev.selection if ev else None
-        la = sel_.lasso[-1] if sel_ and sel_.lasso else None
-        bx = sel_.box[-1] if sel_ and sel_.box else None
-        if la:
-            shape = pb.lasso_from_selection(la.get("x", []), la.get("y", []), s, (full_w, full_h))
-        elif bx:
-            shape = pb.from_selection(bx["x"], bx["y"], s, (full_w, full_h))
-    except (AttributeError, KeyError, IndexError, TypeError):
-        shape = None
+    if tool != "Brush":
+        fig.update_layout(dragmode="lasso" if lasso_on else "select", margin=dict(l=0, r=0, t=0, b=0),
+                          height=int(min(620, h_ * 0.9)), xaxis=dict(visible=False), yaxis=dict(visible=False))
+        ev = st.plotly_chart(fig, key=f"pbox_{zlib.crc32(path.encode())}_{int(lasso_on)}", on_select="rerun",
+                             selection_mode=("box", "lasso"), **FULL)
+        try:
+            sel_ = ev.selection if ev else None
+            la = sel_.lasso[-1] if sel_ and sel_.lasso else None
+            bx = sel_.box[-1] if sel_ and sel_.box else None
+            if la:
+                shape = pb.lasso_from_selection(la.get("x", []), la.get("y", []), s, (full_w, full_h))
+            elif bx:
+                shape = pb.from_selection(bx["x"], bx["y"], s, (full_w, full_h))
+        except (AttributeError, KeyError, IndexError, TypeError):
+            shape = None
     b1_, b2_, b3_ = st.columns(3)
-    if b1_.button("✂️ Cut it out", type="primary", disabled=shape is None, key="pbox_use",
-                  help="Keeps what you drew for this photo and shows the cut-out below"):
+    if tool != "Brush" and b1_.button("✅ Use this selection", type="primary", disabled=shape is None,
+                                      key="pbox_use", help="Keeps what you drew for this photo and shows below "
+                                                           "what will be lined up"):
         drawn[path] = shape
         st.rerun()
     strokes_all = ss.setdefault("photo_strokes", {})
@@ -705,34 +711,35 @@ def photo_box_picker(paths) -> None:
                                       exact=brush_exact())
         rgba = cache[ck]
         if rgba is None:
-            st.warning("Nothing could be cut out from that. Draw a little wider round it, or paint the object "
-                       "green with the brush below, and try again.")
+            st.warning("Nothing could be selected from that. Draw a little wider round it, or paint the object "
+                       "green with the brush, and try again.")
         else:
-            st.image(pb.on_checks(rgba), caption="The cut-out that will be lined up (checks = left out)"
-                     + (" · found automatically" if auto_ is not None and drawn.get(path) is None else "")
-                     + (f" · {len(strokes)} brush stroke{'s' if len(strokes) != 1 else ''}" if strokes else ""), **FULL)
-            st.download_button("⬇️ Download this cut-out (.png)", pb.png_bytes(rgba),
+            if tool != "Brush":                      # the brush shows the selection on its own picture
+                st.image(pb.highlight(rgba), caption="What will be lined up (the photo stays whole; dimmed = "
+                         "not used)"
+                         + (" · found automatically" if auto_ is not None and drawn.get(path) is None else "")
+                         + (f" · {len(strokes)} brush stroke{'s' if len(strokes) != 1 else ''}" if strokes else ""),
+                         **FULL)
+            st.download_button("⬇️ Download the selection as a cut-out (.png)", pb.png_bytes(rgba),
                                f"{Path(path).stem}_cutout.png", "image/png", key=f"pbox_dl_{crc}")
             if own_alpha and path not in drawn:
-                drawn[path] = None                   # already a cut-out: counts as cut out
-    with st.expander("🖌️ Fix the cut-out with the brush" + (" (in use)" if photo_strokes(path) else ""),
-                     expanded=bool(photo_strokes(path))):
+                drawn[path] = None                   # already a cut-out: counts as selected
+    if tool == "Brush":
         st.toggle("Keep exactly what I paint", value=brush_exact(), key=f"brush_exact_w_{crc}",
                   on_change=lambda k_=f"brush_exact_w_{crc}": ss.__setitem__("brush_exact", bool(ss[k_])),
                   help="On: whatever you paint green stays and whatever you paint red goes, and nothing else "
                        "is trimmed or added by itself. A spot you ring with green is kept inside too. "
                        "Off: Alignner also follows the photo's colours and edges round your strokes.")
         if brush_exact():
-            st.caption("Paint green over what must stay and red over what must go (building, floor, people), then "
-                       "press Apply. Only your paint changes the cut-out: green always stays, red always goes, "
-                       "nothing is trimmed by itself. Ring a part with green to keep everything inside it. "
-                       "Works without a box too: paint the object green, or ring it.")
+            st.caption("Paint green over the object and red over what isn't (building, floor, people), then "
+                       "press Apply. Only your paint decides: green is always selected, red never is, nothing "
+                       "is trimmed by itself. Ring a part with green to select everything inside it. Turn this "
+                       "off to select with a few rough strokes.")
         else:
-            st.caption("Paint green over what must stay and red over what must go (building, floor, people), then "
-                       "press Apply. Alignner cuts the photo out again: your strokes are certain, the rest follows "
-                       "colour and edges, and only the parts your strokes touch change. A few strokes per photo are "
-                       "usually enough; paint again and Apply again to fix what's left. Works without a box too: "
-                       "paint the object green.")
+            st.caption("Paint a few rough strokes: green over the object and red over what isn't (building, "
+                       "floor, people), then press Apply. Alignner follows the photo's colours and edges from "
+                       "your strokes; the dimmed part is not used. Paint again and Apply again to fix what's "
+                       "left.")
         mask_img = None
         if rgba is not None:
             mask_img = _data_url(np.where(rgba[..., 3] > 127, 255, 0).astype(np.uint8), ".png")
@@ -764,7 +771,7 @@ def photo_box_picker(paths) -> None:
                 drawn.pop(path, None)
             st.rerun()
     if drawn:
-        st.caption(f"Cut out on {len(drawn)} photo{'s' if len(drawn) != 1 else ''}: "
+        st.caption(f"Selected on {len(drawn)} photo{'s' if len(drawn) != 1 else ''}: "
                    + ", ".join(Path(k_).name for k_ in drawn))
 
 
@@ -779,7 +786,8 @@ def shot_angle_panel(paths) -> None:
     close-ups on a full shot with a box. Builds an export folder straight away (for ⑥ / Brush)."""
     from src import photo_boxes as pb
     st.caption("For a few photos far apart (a turntable, a car turning in front of a fixed camera, studio "
-               "shots): cut the object out of each photo below, then say where each one was shot from. "
+               "shots): select the object on each photo below (box, lasso or brush), then say where each one "
+               "was shot from. "
                "Alignner fits each camera to the object's outline, builds the shape from the outlines and "
                "fills the side nobody shot with the mirror.")
     photo_box_picker(paths)
@@ -791,11 +799,11 @@ def shot_angle_panel(paths) -> None:
     st.caption(ANGLE_HELP)
     rows = []
     for x, n in zip(paths, names):
-        rows.append({"Photo": n, "Cut out": "✓" if x in drawn else "—",
+        rows.append({"Photo": n, "Selected": "✓" if x in drawn else "—",
                      "Kind": kinds.get(x, "Full shot"), "Angle (°)": angs.get(x)})
     ed = st.data_editor(
         rows, key="angle_table", hide_index=True, **FULL,
-        disabled=["Photo", "Cut out"],
+        disabled=["Photo", "Selected"],
         column_config={
             "Kind": st.column_config.SelectboxColumn(options=["Full shot", "Close-up", "Leave out"], required=True,
                                                      help="Full shot: the whole object. Close-up: a part (a "
@@ -903,11 +911,15 @@ def shot_angle_panel(paths) -> None:
     missing_cut = [Path(x).name for x in full if x not in drawn]
     missing_ang = [Path(x).name for x in full if x not in angs]
     if missing_cut:
-        st.caption("Cut out every full shot first: " + ", ".join(missing_cut))
+        st.caption("Select the object on every full shot first: " + ", ".join(missing_cut))
     if missing_ang:
         st.caption("Give every full shot its angle: " + ", ".join(missing_ang))
     mirror = st.toggle("Fill the side nobody shot (mirror)", True, key="angle_mirror",
                        help="For symmetric things (cars, bottles, most products).")
+    whole = st.toggle("Keep the whole photos", True, key="angle_whole",
+                      help="On: the export keeps every photo whole, with a mask (masks/) that says which part "
+                           "is the object, so nothing is cut out of your photos. Off: the export holds the "
+                           "cut-outs. Either way the cameras are placed from the object you selected.")
     ready = len(full) >= 2 and not missing_cut and not missing_ang
     if st.button(f"🧭 Build from {len(full)} shot angle{'s' if len(full) != 1 else ''}", type="primary",
                  disabled=not ready, key="angle_go"):
@@ -922,7 +934,7 @@ def shot_angle_panel(paths) -> None:
                 rgba = pb.cutout(x, drawn[x], side=max(im.shape[:2]) if im is not None else 900,
                                  strokes=photo_strokes(x) or None, base=auto_mask(x), exact=brush_exact())
                 if rgba is None:
-                    raise ValueError(f"Nothing could be cut out of {Path(x).name}. Draw round it again.")
+                    raise ValueError(f"Nothing could be selected on {Path(x).name}. Draw round it again.")
                 cp_ = work / "cuts" / (Path(x).stem + ".png")
                 cv2.imwrite(str(cp_), np.dstack([rgba[..., :3][..., ::-1], rgba[..., 3]]))
                 cut_paths.append(str(cp_))
@@ -954,6 +966,9 @@ def shot_angle_panel(paths) -> None:
                 cu_rep = pose_closeups(str(out), progress=lambda f, m: bar.progress(min(1.0, f), m))
             else:
                 cu_rep = []
+            if whole:
+                from src.shot_angles import keep_whole_photos
+                keep_whole_photos(str(out), full)
             report = {"images": len(full) + b.mirrored + sum(1 for r_ in cu_rep if r_.get("camera")), "points": b.points, "undistorted": False,
                       "shot_angles": json.loads((out / "shot_angles.json").read_text())}
             (out / "alignner_report.json").write_text(json.dumps(report, indent=2))
@@ -1035,6 +1050,12 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
             st.warning(str(e))
             exe = ss["brush_exe"] = None
     st.markdown("#### 🖌️ Brush studio")
+    if (out_dir is not None and not ss.get("by_angle") and not (ss.get("object_masks") and ss.get("object_use"))
+            and not (Path(out_dir) / "masks").is_dir()):
+        st.caption("Brush trains the background too. Thin spikes grow where only one or two photos see a spot, "
+                   "and that is mostly the background. For a clean object, mark it in *🎯 Mask the main object* "
+                   "first: Brush then keeps the background clear and puts every splat on the object. "
+                   "*Start from Alignner's own splats* also gives Brush a start with no spikes.")
     scene_col, set_col = st.columns([3, 2], gap="medium")
     with scene_col:
         from src import splat_live
@@ -1104,6 +1125,7 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
                               "(the same photos ⑥ uses). With few photos, leave this off so Brush sees every side.")
         clean = st.toggle("Clean the splat afterwards", True, key="brush_clean",
                           help="Runs ⑦ on the result: needles trimmed, halos shrunk, haze and floaters removed. "
+                               "The view above trims the spikes while Brush trains too, so you watch what you'll get. "
                                "The untouched splat is kept too.")
         own = st.toggle("Start from Alignner's own splats", True, key="brush_own",
                         help="When ⑥ has made splats for this export, Brush starts from them instead of loose points. "
@@ -1611,7 +1633,7 @@ with t_align:
         by_angle = st.toggle(
             "Place photos by their shot angle (turntable, studio shots)", ss.get("by_angle", False), key="by_angle",
             help="For a few photos far apart that don't line up from their features: a turntable, a car turning "
-                 "in front of a camera that stays put, glossy studio shots. You cut the object out and say where "
+                 "in front of a camera that stays put, glossy studio shots. You select the object and say where "
                  "each photo was shot from; Alignner fits the cameras to the outlines and builds the shape.")
         if by_angle:
             shot_angle_panel(use_paths)
@@ -1622,7 +1644,7 @@ with t_align:
         if vid_boxes:
             st.caption(f"{len(vid_boxes)} box{'es' if len(vid_boxes) != 1 else ''} round the subject from your video "
                        "sections: " + ("the object is cut out starting from them." if obj_first else
-                                       "turn on *Line up the object only* to cut it out starting from them."))
+                                       "turn on *Line up the object only* to select it starting from them."))
         go_btn = (not by_angle) and st.button(f"🚀 Align {len(inputs) - len(exclude)} images", type="primary")
         if ss.pop("auto_align", False):
             go_btn = True                    # capture finished on the phone: align straight away
@@ -1686,7 +1708,10 @@ with t_align:
             unplaced = [Path(v.path).name for v in rec.views if not v.registered]
             if unplaced:
                 st.warning(f"{len(unplaced)} image(s) not placed: {', '.join(unplaced[:12])}{'…' if len(unplaced) > 12 else ''}. "
-                           "Add photos in between, or leave them out and align again.")
+                           "Add photos in between, or leave them out and align again. For a few photos far apart "
+                           "(a walk round a car, a turntable), turn on *Place photos by their shot angle*, select "
+                           "the object on each photo with the box, lasso or brush, and every photo is placed; the "
+                           "photos stay whole.")
             with st.expander("Alignment log"):
                 st.code("\n".join(rec.log) or "—")
             diag_dir = Path(ss["workdir"]) / "diagnostics"

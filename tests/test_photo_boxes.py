@@ -155,3 +155,24 @@ def test_cutout_exact_keeps_green_that_grabcut_would_drop(tmp_path):
     keep, _ = pb.paint(strokes, (300, 200))
     assert a[keep].all() and a[base > 0].all()
     assert a.sum() <= (base.astype(bool) | keep).sum() + 5
+
+
+def test_highlight_keeps_the_whole_photo():
+    from src.photo_boxes import highlight
+    rgba = np.zeros((60, 80, 4), np.uint8); rgba[..., :3] = 200; rgba[20:40, 20:60, 3] = 255
+    out = highlight(rgba)
+    assert out.shape == (60, 80, 3)
+    assert out[30, 40].tolist() == [200, 200, 200]                  # the selection as it was
+    assert 0 < out[5, 5].max() < 200                                 # the rest dimmed, not cut away
+
+
+def test_brush_strokes_alone_select_the_object():
+    from src.photo_boxes import refine_with_strokes
+    img = np.full((120, 160, 3), (60, 140, 200), np.uint8)
+    img[40:90, 40:120] = (150, 40, 20)                               # the object
+    strokes = [{"keep": True, "r": 4, "pts": [[50, 46], [110, 46]]},     # rough strokes, top and bottom
+               {"keep": True, "r": 4, "pts": [[50, 84], [110, 84]]},
+               {"keep": False, "r": 4, "pts": [[10, 10], [150, 10]]}]
+    m = refine_with_strokes(img, None, strokes) > 0
+    truth = np.zeros((120, 160), bool); truth[40:90, 40:120] = True
+    assert (m & truth).sum() / (m | truth).sum() > 0.9
