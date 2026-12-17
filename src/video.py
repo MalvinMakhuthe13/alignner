@@ -33,6 +33,7 @@ import cv2
 import numpy as np
 
 from . import ignore
+from .safe_names import short_stem
 from .sections import Section, clean_sections
 
 
@@ -409,7 +410,7 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
                 picked.append(k)
     want = {idx[k]: k for k in picked}
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
-    stem = Path(video_path).stem
+    stem = short_stem(Path(video_path).name)       # frame names stay short whatever the video is called
     for old in (out / ignore.DIR).glob(f"{stem}_*.png"):
         old.unlink()                                  # what an earlier run left out
     cap = cv2.VideoCapture(video_path)

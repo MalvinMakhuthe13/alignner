@@ -212,8 +212,9 @@ def cut_clips(video_path: str, sections: Sequence[Section], out_dir: str, *,
     import subprocess
     from pathlib import Path
     pr = progress or (lambda f, m: None)
+    from .safe_names import short_stem
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
-    stem = Path(video_path).stem
+    stem = short_stem(Path(video_path).name)       # a long web-download name made Windows refuse the zip
     secs = clean_sections(sections, video_info(video_path)["duration"] or None)
     ff = shutil.which("ffmpeg")
     paths = []
@@ -233,6 +234,20 @@ def cut_clips(video_path: str, sections: Sequence[Section], out_dir: str, *,
         paths.append(str(dst))
     pr(1.0, f"{len(paths)} clips ready")
     return paths
+
+
+def clips_zip(paths: Sequence[str], folder: str) -> bytes:
+    """The clips in one zip, inside one folder called ``folder`` (kept short, so Windows'
+    own zip opener can open it from the Downloads folder)."""
+    import io
+    import zipfile
+    from pathlib import Path
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:   # mp4 is already packed
+        for p in paths:
+            if Path(p).is_file():
+                z.write(p, f"{folder}/{Path(p).name}")
+    return buf.getvalue()
 
 
 def _cut_cv2(video_path: str, sc: Section, dst: str) -> None:
