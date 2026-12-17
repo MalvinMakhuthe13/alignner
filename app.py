@@ -30,6 +30,7 @@ from src.dense import densify, write_ply, brush_cloud, DenseCloud
 from src.video import smart_frames
 from src import ignore
 from src.sections import fmt_time
+from src.safe_names import short_stem
 from src.splat_clean import read_splat_ply, write_splat_ply, clean_splats
 from typing import Optional
 
@@ -153,7 +154,8 @@ FULL = {"width": "stretch"} if _ver >= (1, 50) else {"use_container_width": True
 # ─────────────────────────────────────────── helpers
 def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=None, subject=True, sections=None,
                    removals=None):
-    vp = tmpdir.parent / Path(filename).name
+    stem_ = short_stem(filename)                    # long web-download names pass Windows' path limit
+    vp = tmpdir.parent / (stem_ + Path(filename).suffix)
     vp.write_bytes(video_bytes)
     try:
         if sections:
@@ -161,13 +163,13 @@ def extract_frames(video_bytes, filename, target, mode, tmpdir: Path, progress=N
             return smart_frames(str(vp), str(tmpdir), target=target, mode=mode, sections=sections, removals=removals,
                                 progress=progress)
         if mode in ("auto", "footage") and subject:
-            look = tmpdir.parent / f"_look_{Path(filename).stem}"
+            look = tmpdir.parent / f"_look_{stem_}"
             vf = smart_frames(str(vp), str(look), target=target, mode=mode, removals=removals,
                               progress=(lambda f, m: progress(0.25 * f, m)) if progress else None)
             if vf.info.get("mode") == "footage":
                 # edited video: keep only the main subject (what matches across shots), with many frames
                 from src.subject import subject_frames
-                r = subject_frames(str(vp), str(tmpdir.parent / f"_subject_{Path(filename).stem}"), first_look=vf,
+                r = subject_frames(str(vp), str(tmpdir.parent / f"_subject_{stem_}"), first_look=vf,
                                    removals=removals, progress=(lambda f, m: progress(0.25 + 0.75 * f, m)) if progress else None)
                 if r.get("subject_shots"):
                     for p_ in r["paths"]:
@@ -369,7 +371,7 @@ def _video_on_disk(vf) -> Path:
     p_ = cache.get(key)
     if not p_ or not Path(p_).exists():
         d = Path(tempfile.mkdtemp(prefix="alignner_vid_"))
-        p_ = str(d / Path(vf.name).name)
+        p_ = str(d / (short_stem(vf.name) + Path(vf.name).suffix))
         Path(p_).write_bytes(vf.getvalue())
         cache[key] = p_
     return Path(p_)
@@ -598,27 +600,43 @@ def section_picker(vf) -> None:
             if made is None:
                 if st.button(f"🎞️ Make {len(secs)} clip{'s' if len(secs) != 1 else ''} of these sections",
                              key=f"sec_mkclips_{key}"):
-                    from src.sections import cut_clips
-                    out_ = Path(tempfile.mkdtemp(prefix="alignner_clips_")) / f"{Path(vf.name).stem}_sections"
+                    from src.sections import clips_zip, cut_clips
+                    folder_ = f"{short_stem(vf.name)}_sections"
+                    out_ = Path(tempfile.mkdtemp(prefix="alignner_clips_")) / folder_
                     with st.spinner("Cutting the sections out of the video…"):
                         try:
-                            cut_clips(str(vp), secs, str(out_))
+                            clips_ = cut_clips(str(vp), secs, str(out_))
                         except (ValueError, OSError) as e:
                             st.error(f"Couldn't cut the clips: {e}")
                         else:
-                            ss[clip_key] = (sig_, zip_folder(out_), str(out_))
+                            ss[clip_key] = (sig_, clips_zip(clips_, folder_), str(out_), clips_)
                             st.rerun()
             else:
+                clips_ = [c_ for c_ in (made[3] if len(made) > 3 else sorted(map(str, Path(made[2]).glob("*.mp4"))))
+                          if Path(c_).is_file()]
+                if not clips_:                        # the temporary clips are gone: cut them again
+                    ss.pop(clip_key, None)
+                    st.rerun()
                 d1_, d2_ = st.columns(2)
-                d1_.download_button(f"⬇️ Download the {len(secs)} section clip{'s' if len(secs) != 1 else ''} (.zip)",
-                                    made[1], f"{Path(vf.name).stem}_sections.zip", "application/zip",
-                                    key=f"sec_dlclips_{key}", **FULL)
+                if len(clips_) == 1:
+                    # one clip: hand back the video itself, ready to play (no zip to open first)
+                    d1_.download_button("⬇️ Download the section clip (.mp4)", Path(clips_[0]).read_bytes(),
+                                        Path(clips_[0]).name, "video/mp4", key=f"sec_dlclip1_{key}", **FULL)
+                else:
+                    d1_.download_button(f"⬇️ Download the {len(clips_)} section clips (.zip)", made[1],
+                                        f"{short_stem(vf.name)}_sections.zip", "application/zip",
+                                        key=f"sec_dlclips_{key}", **FULL)
                 if DESKTOP and d2_.button("📂 Save the clips in a folder", key=f"sec_saveclips_{key}", **FULL):
-                    dst_ = save_folder(f"{Path(vf.name).stem}_sections")
+                    dst_ = save_folder(f"{short_stem(vf.name)}_sections")
                     for f_ in Path(made[2]).glob("*"):
                         shutil.copy2(f_, dst_ / f_.name)
                     open_folder(dst_)
                     st.caption(f"Saved in {dst_}")
+                if st.toggle(f"▶️ Watch the clip{'s' if len(clips_) != 1 else ''} here", value=len(clips_) == 1,
+                             key=f"sec_watch_{key}"):           # (already inside an expander: no expander here)
+                    for c_ in clips_:
+                        st.caption(Path(c_).name)
+                        st.video(c_)
 
 
 def photo_box_picker(paths) -> None:
