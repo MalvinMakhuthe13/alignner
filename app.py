@@ -621,6 +621,742 @@ def section_picker(vf) -> None:
                     st.caption(f"Saved in {dst_}")
 
 
+# ─────────────────────────────────────────── 🎛️ Video tools: FFmpeg with buttons, and video → splat
+VT_CSS = f"""<style>
+  .vt-chips {{ display:flex; flex-wrap:wrap; gap:6px; margin:.1rem 0 .6rem }}
+  .vt-chips span {{ font:500 12px/1 system-ui; padding:6px 9px; border-radius:999px; background:#15181d;
+                   border:1px solid #23272e; color:#c9ced6 }}
+  .vt-chips span b {{ color:#fff }}
+  .vt-chips span.ok {{ border-color:#3a5a00; color:{ACCENT} }}
+  .vt-chips span.warn {{ border-color:#6b4a00; color:#ffc46b }}
+  .vt-big {{ display:flex; gap:10px; flex-wrap:wrap; margin:.3rem 0 .5rem }}
+  .vt-big div {{ background:#15181d; border:1px solid #23272e; border-radius:10px; padding:8px 12px; min-width:110px }}
+  .vt-big div small {{ display:block; color:#8a919b; font-size:11px }}
+  .vt-big div b {{ font-size:1.15rem; color:#fff }}
+  .vt-stages {{ display:flex; gap:6px; flex-wrap:wrap; margin:.4rem 0 }}
+  .vt-stages span {{ font:600 12px/1 system-ui; padding:7px 11px; border-radius:8px; background:#15181d;
+                    border:1px solid #23272e; color:#6b727c }}
+  .vt-stages span.done {{ color:{ACCENT}; border-color:#3a5a00 }}
+  .vt-stages span.running {{ color:#0b0d10; background:{ACCENT}; border-color:{ACCENT}; animation:vtpulse 1.4s infinite }}
+  .vt-stages span.failed {{ color:#ff8a8a; border-color:#6b1d1d }}
+  .vt-stages span.stopped {{ color:#ffc46b; border-color:#6b4a00 }}
+  .vt-stages span.skipped {{ opacity:.45; text-decoration:line-through }}
+  @keyframes vtpulse {{ 0%,100% {{ opacity:1 }} 50% {{ opacity:.65 }} }}
+</style>"""
+
+VT_SIZES = [0, 3840, 2560, 1920, 1600, 1280, 960, 640, 480]
+VT_TURNS = [0, 90, 180, 270]
+
+
+def _vt_size_label(v: int) -> str:
+    return "As filmed" if not v else f"{v}px"
+
+
+def _vt_turn_label(v: int) -> str:
+    return {0: "Upright", 90: "↻ 90°", 180: "↻ 180°", 270: "↺ 90°"}[v]
+
+
+def _choice(label, options, key, default=None, fmt=None, help=None, disabled=False):
+    """One-tap choice: a row of buttons where Streamlit has them, round buttons otherwise.
+    Always gives one of the options (tapping the chosen one again keeps it)."""
+    fmt = fmt or str
+    default = default if default in options else options[0]
+    if hasattr(st, "segmented_control"):
+        last = ss.get(f"{key}__last", default)
+        v = st.segmented_control(label, options, default=default, key=key, format_func=fmt, help=help,
+                                 disabled=disabled)
+        if v is None:
+            v = last if last in options else default
+        ss[f"{key}__last"] = v
+        return v
+    return st.radio(label, options, index=options.index(default), key=key, format_func=fmt, horizontal=True,
+                    help=help, disabled=disabled)
+
+
+def _pop(label: str):
+    """A small pop-out (or a bordered box on an older Streamlit) — expanders can't sit inside expanders."""
+    if hasattr(st, "popover"):
+        return st.popover(label)
+    box = st.container(border=True)
+    box.markdown(f"**{label}**")
+    return box
+
+
+def _ff() -> str:
+    """The FFmpeg this computer has ("" = none: the built-in reader is used instead)."""
+    from src import ffmpeg_tools as F
+    if "ff_exe" not in ss:
+        ss["ff_exe"] = F.find_ffmpeg() or ""
+    return ss["ff_exe"]
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _vt_probe(path: str, ff: str):
+    from src import ffmpeg_tools as F
+    return F.probe(path, ff)
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _vt_cuts(path: str, a: float, b: float, sens: float, ff: str) -> list:
+    from src import ffmpeg_tools as F
+    return [float(x) for x in F.find_cuts(path, start=a, end=b, sensitivity=sens, ff=ff)]
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _vt_strip(path: str, a: float, b: float, dur: float, cuts: tuple, marks: tuple) -> bytes:
+    from src import ffmpeg_tools as F
+    img = F.filmstrip(path, n=14, thumb_h=80, start=a, end=b, duration=dur, cuts=cuts, marks=marks)
+    if img is None:
+        return b""
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return buf.tobytes() if ok else b""
+
+
+def ffmpeg_connect_panel() -> None:
+    """Find FFmpeg, get it, or point to it — and see what it can do."""
+    from src import ffmpeg_tools as F
+    ff = _ff()
+    if ff:
+        cap = F.capabilities(ff)
+        st.markdown(f"**FFmpeg {cap.get('version') or ''} is connected**")
+        st.caption(f"`{ff}`")
+        bits = [("Cut finder", cap.get("scdet")), ("MP4 (H.264)", cap.get("libx264")),
+                ("WebM (VP9)", cap.get("libvpx-vp9")), ("Opus sound", cap.get("libopus"))]
+        st.markdown('<div class="vt-chips">' + "".join(
+            f'<span class="{"ok" if on else "warn"}">{"✓" if on else "–"} {n}</span>' for n, on in bits) + "</div>",
+            unsafe_allow_html=True)
+    else:
+        st.markdown("**FFmpeg isn't connected yet**")
+        st.caption("Everything still works with Alignner's built-in video reader, but FFmpeg is much faster, keeps "
+                   "the sound in clips, and makes WebM and GIF. It's free and open source.")
+    c1, c2 = st.columns(2)
+    if c1.button("🔍 Look again", key="ff_find", **FULL):
+        ss["ff_exe"] = F.find_ffmpeg(refresh=True) or ""
+        st.cache_data.clear()
+        st.rerun()
+    if c2.button("⬇️ Get FFmpeg", key="ff_get", disabled=bool(ff), **FULL,
+                 help="Downloads the official free build (from the FFmpeg-Builds project on GitHub) into "
+                      "Alignner's own folder. Nothing is installed on the system."):
+        bar = st.progress(0.0, "Getting FFmpeg…")
+        try:
+            ss["ff_exe"] = F.download_ffmpeg(progress=lambda f, m: bar.progress(min(1.0, f), m))
+            st.cache_data.clear()
+            st.rerun()
+        except (F.FFmpegError, OSError) as e:
+            st.error(f"Couldn't get FFmpeg: {e}")
+    typed = st.text_input("Or where ffmpeg is", "", key="ff_path_in",
+                          placeholder=r"C:\ffmpeg\bin\ffmpeg.exe")
+    if typed.strip():
+        p_ = typed.strip().strip('"')
+        if p_ != ff:
+            if Path(p_).is_file() and F.capabilities(p_).get("version"):
+                F.remember(p_)
+                ss["ff_exe"] = p_
+                st.cache_data.clear()
+                st.rerun()
+            else:
+                st.error("That isn't an FFmpeg Alignner can run.")
+
+
+def _vt_parts(vf, info, k: str):
+    """Which part of the video to use: the whole of it, your subject sections, or a start and an end.
+    Returns (mode, [(start, end), …])."""
+    from src import ffmpeg_tools as F
+    secs = video_sections(vf)
+    opts = ["all"] + (["sections"] if secs else []) + ["range"]
+    labels = {"all": "Whole video", "sections": f"My {len(secs)} subject section{'s' if len(secs) != 1 else ''}",
+              "range": "Set a start and an end"}
+    mode = _choice("Part of the video to use", opts, f"{k}_use", default="sections" if secs else "all",
+                   fmt=labels.get)
+    dur = float(info.duration)
+    if mode == "sections":
+        parts = [(s_.start, s_.end) for s_ in secs]
+    elif mode == "range":
+        a, b = st.slider("Start and end", 0.0, dur, (0.0, dur), step=0.1, key=f"{k}_range",
+                         format="%.1f s", label_visibility="collapsed")
+        parts = [(a, b)]
+        st.caption(f"From {F.clock(a)} to {F.clock(b)} · {F.clock(b - a)} long")
+    else:
+        parts = [(0.0, dur)]
+    return mode, parts
+
+
+def video_tools_panel(vf) -> None:
+    """🎛️ Everything FFmpeg can do with this video, as buttons: pull frames the way you want, cut it into
+    clips you can watch and download, or make a splat straight from it."""
+    from src import ffmpeg_tools as F
+    key = _video_key(vf)
+    k = f"vt{zlib.crc32(key.encode()) & 0xFFFFFFFF:08x}"
+    vp = str(_video_on_disk(vf))
+    ff = _ff()
+    try:
+        info = _vt_probe(vp, ff)
+    except Exception as e:  # noqa: BLE001
+        st.warning(f"{vf.name}: couldn't read this video ({e}).")
+        return
+    if info.duration <= 0:
+        st.warning(f"{vf.name}: couldn't read how long this video is.")
+        return
+    st.markdown(VT_CSS, unsafe_allow_html=True)
+    with st.expander(f"🎛️ Video tools · {F.short_name(Path(vf.name).stem, 40)} · frames, clips, and a splat "
+                     "straight from the video", expanded=bool(ss.get(f"{k}_open"))):
+        chips = [f"⏱ <b>{F.clock(info.duration)}</b>", f"<b>{info.fps:.0f}</b> fps", f"<b>{info.frames:,}</b> frames",
+                 f"<b>{info.width}×{info.height}</b>", "🔊 sound" if info.has_audio else "🔇 no sound",
+                 f"{info.size_mb:.0f} MB" if info.size_mb else "", (info.codec or "").upper()]
+        ff_chip = ('<span class="ok">⚡ FFmpeg connected</span>' if ff
+                   else '<span class="warn">FFmpeg not connected · built-in reader</span>')
+        st.markdown('<div class="vt-chips">' + "".join(f"<span>{c_}</span>" for c_ in chips if c_) + ff_chip
+                    + "</div>", unsafe_allow_html=True)
+        with _pop("🔌 FFmpeg: connected" if ff else "🔌 Connect FFmpeg"):
+            ffmpeg_connect_panel()
+
+        mode, parts = _vt_parts(vf, info, k)
+        a0, b0 = min(x for x, _ in parts), max(y for _, y in parts)
+        cuts = ss.get(f"{k}_cuts")
+        strip = _vt_strip(vp, a0 if mode == "range" else 0.0, b0 if mode == "range" else info.duration,
+                          float(info.duration), tuple(cuts or ()),
+                          tuple(parts) if mode == "sections" else ())
+        if strip:
+            st.image(strip, **FULL)
+        c1, c2, c3 = st.columns([1.3, 2, 3], vertical_alignment="bottom") if _ver >= (1, 36) else st.columns([1.3, 2, 3])
+        sens = c2.slider("Cut finder sensitivity", 0, 100, 50, key=f"{k}_sens",
+                         help="Higher finds softer cuts (fades, quick dissolves); lower finds only hard cuts.")
+        if c1.button("✂️ Find the cuts", key=f"{k}_findcuts", **FULL,
+                     help="Looks for where the video cuts from one shot to another (red ticks on the strip)."):
+            with st.spinner("Looking for cuts…"):
+                ss[f"{k}_cuts"] = _vt_cuts(vp, 0.0, float(info.duration), float(sens), ff)
+            ss[f"{k}_open"] = True
+            st.rerun()
+        if cuts is not None:
+            c3.caption(("No cuts: it's one continuous shot." if not cuts else
+                        f"{len(cuts)} cut{'s' if len(cuts) != 1 else ''} at " + ", ".join(F.clock(c_) for c_ in cuts[:12])
+                        + (" …" if len(cuts) > 12 else "")))
+
+        t_fr, t_cl, t_sp = st.tabs(["🖼️ Frames", "✂️ Clips", "🧊 Video → splat"])
+        with t_fr:
+            _vt_frames_tab(vf, vp, info, ff, k, mode, parts)
+        with t_cl:
+            _vt_clips_tab(vf, vp, info, ff, k, mode, parts)
+        with t_sp:
+            video_splat_tab(vf, vp, info, ff, k, mode, parts)
+
+
+def _vt_look(k: str, info, gif: bool = False):
+    """Size, turn, mirror and trimmed edges: the same row for frames and clips."""
+    from src import ffmpeg_tools as F
+    l1, l2, l3 = st.columns([1.2, 2.2, 1])
+    size = l1.selectbox("Size (longest side)", VT_SIZES, index=0 if not gif else VT_SIZES.index(480),
+                        key=f"{k}_size", format_func=_vt_size_label,
+                        help="Only ever makes the picture smaller, never blows it up.")
+    with l2:
+        turn = _choice("Turn", VT_TURNS, f"{k}_turn", fmt=_vt_turn_label,
+                       help="For a phone video that comes out on its side.")
+    mirror = l3.toggle("Mirror", False, key=f"{k}_mirror")
+    with _pop("✂ Trim the edges"):
+        st.caption("Cut a strip off each side, in % of the picture (black bars, a logo in a corner, a dashboard).")
+        e1, e2, e3, e4 = st.columns(4)
+        crop = (e1.number_input("Left %", 0, 45, 0, key=f"{k}_cl"), e2.number_input("Top %", 0, 45, 0, key=f"{k}_ct"),
+                e3.number_input("Right %", 0, 45, 0, key=f"{k}_cr"), e4.number_input("Bottom %", 0, 45, 0, key=f"{k}_cb"))
+    return int(size), int(turn), bool(mirror), tuple(float(x) for x in crop), F.output_size(info, crop, turn, size)
+
+
+def _vt_frames_tab(vf, vp, info, ff, k, mode, parts) -> None:
+    from src import ffmpeg_tools as F
+    st.caption("Pull still frames the way you want them. Use them as Alignner's photos, or download them.")
+    pick = _choice("How to pick frames", list(F.PICKS), f"{k}_pick", fmt=F.PICKS.get)
+    r = F.FrameRecipe(pick=pick, name=F.short_name(Path(vf.name).stem, 24))
+    p1, p2 = st.columns(2)
+    if pick == "per_second":
+        r.per_second = p1.select_slider("Frames per second", [0.25, 0.5, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 24, 30, 60],
+                                        2, key=f"{k}_ps", format_func=lambda v: f"{v:g} a second")
+    elif pick == "every":
+        r.every = int(p1.number_input("Every Nth frame", 1, 1000, max(1, int(round(info.fps / 2))), key=f"{k}_every",
+                                      help=f"This video has {info.fps:.0f} frames a second."))
+    elif pick == "total":
+        r.total = int(p1.number_input("How many frames", 3, 5000, 80, step=10, key=f"{k}_total"))
+    elif pick == "per_shot":
+        r.cut_sensitivity = float(ss.get(f"{k}_sens", 50))
+        if ss.get(f"{k}_cuts") is None:
+            p1.caption("Press ✂️ *Find the cuts* above first, or the cuts are found when you pull the frames.")
+    elif pick == "all":
+        n_all = sum(info.frames_between(a, b) for a, b in parts)
+        p1.caption(f"Every single frame: {n_all:,} of them.")
+    if pick != "all":
+        r.best_of = p2.toggle("Sharpest frame of each stretch", True, key=f"{k}_best",
+                              help="Instead of the exact frame on the beat, takes the sharpest frame near it. "
+                                   "Best for photogrammetry.")
+    s1, s2 = st.columns(2)
+    r.skip_blurry = int(s1.slider("Skip blurry frames", 0, 100, 0, 5, key=f"{k}_blur",
+                                  format="%d", help="0 = keep them all. Higher drops more of the blurry ones "
+                                                    "(compared with the rest of this video)."))
+    r.skip_repeats = int(s2.slider("Skip repeats (camera standing still)", 0, 100, 0, 5, key=f"{k}_rep",
+                                   help="0 = keep them all. Higher drops frames that look almost the same as the "
+                                        "one before."))
+    r.size, r.turn, r.mirror, r.crop, (ow, oh) = _vt_look(k, info)
+    f1, f2, f3 = st.columns([1, 1.5, 2])
+    with f1:
+        r.fmt = _choice("Format", ["jpg", "png"], f"{k}_fmt", fmt=str.upper)
+    if r.fmt == "jpg":
+        r.quality = int(f2.slider("JPG quality", 60, 100, 95, key=f"{k}_q"))
+    r.name = F.short_name(f3.text_input("File names start with", r.name, key=f"{k}_name"), 24)
+    cuts = ss.get(f"{k}_cuts")
+    est = sum(F.estimate(info, F.FrameRecipe.from_dict({**r.to_dict(), "start": a, "end": b}),
+                         [c_ for c_ in (cuts or ()) if a < c_ < b]) for a, b in parts)
+    if pick == "per_shot" and cuts is None:
+        est = len(parts)
+    if pick == "total":
+        est = min(est, r.total)
+    per = (ow * oh * (0.45 if r.fmt == "png" else 0.12 + 0.25 * (r.quality - 60) / 40))
+    st.markdown('<div class="vt-big">'
+                f'<div><small>Frames</small><b>≈ {est:,}</b></div>'
+                f'<div><small>Each picture</small><b>{ow}×{oh}</b></div>'
+                f'<div><small>All together</small><b>≈ {max(0.1, est * per / 1e6):,.0f} MB</b></div>'
+                f'<div><small>Engine</small><b>{"FFmpeg" if ff else "Built-in"}</b></div></div>',
+                unsafe_allow_html=True)
+    if est > 3000:
+        st.warning(f"That's {est:,} frames. Alignner works best with 40–300 per object.")
+    sig = json.dumps([r.to_dict(), parts, cuts, ff])
+    made = ss.get(f"{k}_frames")
+    if st.button(f"▶️ Pull {est:,} frames", type="primary", key=f"{k}_pull", disabled=est <= 0):
+        out_ = Path(tempfile.mkdtemp(prefix="alignner_frames_")) / r.name
+        bar = st.progress(0.0, "Starting…")
+        t0 = time.time()
+        try:
+            got = F.pull_parts(vp, r, parts, str(out_), info=info, cuts=cuts, ff=ff,
+                               progress=lambda f, m: bar.progress(min(1.0, max(0.0, f)), m))
+        except F.FFmpegError as e:
+            st.error(str(e))
+        else:
+            got["seconds"], got["dir"], got["sig"] = time.time() - t0, str(out_), sig
+            ss[f"{k}_frames"] = made = got
+            ss.pop(f"{k}_frames_zip", None)
+            ss[f"{k}_open"] = True
+        bar.empty()
+    if made and Path(made["dir"]).exists():
+        paths = [p_ for p_ in made["paths"] if Path(p_).exists()]
+        skipped = []
+        if made["blurry"]:
+            skipped.append(f"{made['blurry']} blurry")
+        if made["repeats"]:
+            skipped.append(f"{made['repeats']} repeats")
+        st.success(f"{len(paths)} frames in {made['seconds']:.1f} s" + (f" · skipped {', '.join(skipped)}" if skipped else "")
+                   + ("" if made.get("sig") == sig else " · *the settings changed since; pull again to use them*"))
+        show = paths if len(paths) <= 24 else [paths[int(i * (len(paths) - 1) / 23)] for i in range(24)]
+        cols = st.columns(8)
+        for i, p_ in enumerate(show):
+            cols[i % 8].markdown(f'<div class="thumb"><img src="data:image/jpeg;base64,{thumb_b64(p_, 200)}">'
+                                 f'<div class="name">{Path(p_).name.split("_")[-1].rsplit(".", 1)[0]}</div></div>',
+                                 unsafe_allow_html=True)
+        if len(paths) > 24:
+            st.caption(f"24 of the {len(paths)} frames, spread through them.")
+        u1, u2, u3, u4 = st.columns(4)
+        if u1.button("➕ Use as Alignner's photos", type="primary", key=f"{k}_use_new", **FULL,
+                     help="Replaces what's in ① Inputs with these frames. Then go to ② Align."):
+            _vt_to_inputs(paths, replace=True)
+            st.rerun()
+        if u2.button("➕ Add to the photos", key=f"{k}_use_add", disabled=not ss.get("inputs"), **FULL,
+                     help="Keeps the photos already loaded and adds these."):
+            _vt_to_inputs(paths, replace=False)
+            st.rerun()
+        if f"{k}_frames_zip" in ss:
+            u3.download_button("⬇️ Download (.zip)", ss[f"{k}_frames_zip"], f"{r.name}_frames.zip", "application/zip",
+                               key=f"{k}_frames_dl", **FULL)
+        elif u3.button("📦 Make a .zip", key=f"{k}_frames_mkzip", **FULL):
+            buf_ = io.BytesIO()
+            with zipfile.ZipFile(buf_, "w", zipfile.ZIP_STORED) as z_:
+                for p_ in paths:
+                    z_.write(p_, Path(p_).name)          # no folders inside: short paths that Windows opens
+            ss[f"{k}_frames_zip"] = buf_.getvalue()
+            st.rerun()
+        if DESKTOP and u4.button("📂 Save to a folder", key=f"{k}_frames_save", **FULL):
+            dst_ = save_folder(f"{r.name}_frames")
+            for p_ in paths:
+                shutil.copy2(p_, dst_ / Path(p_).name)
+            open_folder(dst_)
+            st.caption(f"Saved in {dst_}")
+        if made.get("command"):
+            if st.toggle("Show the FFmpeg command", False, key=f"{k}_showcmd"):
+                st.code(made["command"], language="bash")
+
+
+def _vt_to_inputs(paths, replace: bool) -> None:
+    """Frames from the video tools become ① Inputs, as if they had been loaded there."""
+    if replace or not ss.get("workdir") or not ss.get("inputs"):
+        tmp = Path(tempfile.mkdtemp(prefix="alignner_"))
+        ss["workdir"] = str(tmp)
+        old = []
+        ss["section_boxes"] = {}
+    else:
+        tmp = Path(ss["workdir"])
+        old = list(ss.get("inputs", []))
+    src = tmp / "input"
+    src.mkdir(parents=True, exist_ok=True)
+    new = []
+    for p_ in paths:
+        dst = src / Path(p_).name
+        if dst.exists() and str(dst) not in old:
+            dst = src / f"{dst.stem}_{len(old) + len(new)}{dst.suffix}"
+        if not dst.exists():
+            shutil.copy2(p_, dst)
+        if str(dst) not in old:
+            new.append(str(dst))
+    ss["inputs"] = old + new
+    thumbs = dict(ss.get("thumbs", {})) if old else {}
+    thumbs.update({p_: thumb_b64(p_) for p_ in new})
+    ss["thumbs"] = thumbs
+    ss.pop("photo_boxes", None); ss.pop("pbox_cuts", None); ss.pop("frames_zip", None)
+    for k_ in ("rec", "rec_aligned", "out_dir"):
+        ss.pop(k_, None)
+    ss["vt_note"] = f"{len(new)} frames {'are now' if replace else 'added to'} Alignner's photos. Go to ② Align."
+
+
+def _vt_clips_tab(vf, vp, info, ff, k, mode, parts) -> None:
+    from src import ffmpeg_tools as F
+    st.caption("Cut the video into clips you can watch here and download, with short names Windows opens.")
+    cuts = ss.get(f"{k}_cuts")
+    if mode == "sections":
+        split = "sections"
+        st.caption(f"One clip for each of your {len(parts)} subject sections.")
+    else:
+        split = _choice("Split it", ["one", "cuts", "every"], f"{k}_split", fmt=F.SPLITS.get)
+    r = F.ClipRecipe(split=split, name=F.short_name(Path(vf.name).stem, 24),
+                     start=parts[0][0] if mode != "sections" else 0.0,
+                     end=parts[0][1] if mode != "sections" else 0.0,
+                     sections=list(parts) if mode == "sections" else [],
+                     cut_sensitivity=float(ss.get(f"{k}_sens", 50)))
+    if split == "every":
+        r.every_s = float(st.select_slider("Clip length", [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120], 10,
+                                           key=f"{k}_every_s", format_func=lambda v: f"{v} s"))
+    g1, g2 = st.columns([2, 1])
+    with g1:
+        r.fmt = _choice("Format", list(F.FORMATS), f"{k}_cfmt", fmt=F.FORMATS.get)
+    with g2:
+        r.speed = float(_choice("Speed", [0.25, 0.5, 1.0, 1.5, 2.0, 4.0], f"{k}_speed", default=1.0,
+                                fmt=lambda v: f"{v:g}×", disabled=r.fmt == "m4a" and not info.has_audio))
+    if r.fmt != "m4a":
+        r.size, r.turn, r.mirror, r.crop, (ow, oh) = _vt_look(f"{k}_c", info, gif=r.fmt == "gif")
+        h1, h2, h3 = st.columns(3)
+        r.sound = h1.toggle("Keep the sound", info.has_audio and r.fmt != "gif", key=f"{k}_sound",
+                            disabled=not info.has_audio or r.fmt == "gif" or not ff,
+                            help="Needs FFmpeg." if not ff else ("This video has no sound." if not info.has_audio else None))
+        r.quality = int(h2.slider("Quality (smaller file ↔ better picture)", 0, 100, 70, 5, key=f"{k}_cq"))
+        fps_opts = [0, 60, 30, 24, 15, 12, 10] if r.fmt != "gif" else [12, 15, 10, 8, 20, 24]
+        r.fps_cap = int(h3.selectbox("Frame rate", fps_opts, key=f"{k}_cfps",
+                                     format_func=lambda v: "As filmed" if not v else f"{v} fps"))
+    elif not info.has_audio:
+        st.warning("This video has no sound.")
+    r.name = F.short_name(st.text_input("File names start with", r.name, key=f"{k}_cname"), 24)
+    try:
+        want = F.clip_parts(info, r, [c_ for c_ in (cuts or ()) if r.start < c_ < (r.end or info.duration)])
+    except F.FFmpegError as e:
+        st.warning(str(e))
+        return
+    if split == "cuts" and cuts is None:
+        st.caption("The cuts are found when you press the button (or press ✂️ *Find the cuts* above to see them first).")
+    elif want:
+        st.markdown('<div class="vt-chips">' + "".join(
+            f"<span>{i + 1} · {F.clock(a)}–{F.clock(b)}</span>" for i, (a, b) in enumerate(want[:16]))
+            + (f"<span>+{len(want) - 16} more</span>" if len(want) > 16 else "") + "</div>", unsafe_allow_html=True)
+    if not ff and r.fmt in ("webm", "gif", "m4a"):
+        st.info("WebM, GIF and sound-only need FFmpeg: connect it with 🔌 FFmpeg above. MP4 works without it.")
+    label = (f"✂️ Cut {len(want)} clip{'s' if len(want) != 1 else ''}" if not (split == "cuts" and cuts is None)
+             else "✂️ Find the cuts and cut the clips")
+    if st.button(label, type="primary", key=f"{k}_cut", disabled=(not ff and r.fmt in ("webm", "gif", "m4a"))):
+        out_ = Path(tempfile.mkdtemp(prefix="alignner_clips_")) / r.name
+        bar = st.progress(0.0, "Starting…")
+        t0 = time.time()
+        try:
+            got = F.make_clips(vp, r, str(out_), info=info, cuts=cuts, ff=ff,
+                               progress=lambda f, m: bar.progress(min(1.0, max(0.0, f)), m))
+        except F.FFmpegError as e:
+            st.error(str(e))
+        else:
+            cmd = ""
+            if ff and want:
+                try:
+                    cmd = F.describe(F.clip_command(ff, info, want[0][0], want[0][1], r, str(Path(got[0]).name)))
+                except F.FFmpegError:
+                    pass
+            ss[f"{k}_clips"] = {"paths": got, "seconds": time.time() - t0, "fmt": r.fmt, "name": r.name,
+                                "command": cmd}
+            ss.pop(f"{k}_clips_zip", None)
+            ss[f"{k}_open"] = True
+        bar.empty()
+    made = ss.get(f"{k}_clips")
+    if made:
+        paths = [p_ for p_ in made["paths"] if Path(p_).exists()]
+        if not paths:
+            return
+        mb = sum(Path(p_).stat().st_size for p_ in paths) / 1e6
+        st.success(f"{len(paths)} clip{'s' if len(paths) != 1 else ''} · {mb:.1f} MB · made in {made['seconds']:.1f} s. "
+                   + ("Play them right here." if len(paths) > 1 else "Play it right here."))
+        cols = st.columns(2 if len(paths) > 1 else 1)
+        for i, p_ in enumerate(paths[:12]):
+            with cols[i % len(cols)]:
+                ext = Path(p_).suffix.lower()
+                if ext == ".gif":
+                    st.image(p_, **FULL)
+                elif ext == ".m4a":
+                    st.audio(p_)
+                else:
+                    st.video(p_)
+                d1, d2 = st.columns([3, 1])
+                d1.caption(f"`{Path(p_).name}` · {Path(p_).stat().st_size / 1e6:.1f} MB")
+                d2.download_button("⬇️", Path(p_).read_bytes(), Path(p_).name, key=f"{k}_clipdl_{i}",
+                                   help=f"Download {Path(p_).name}")
+        if len(paths) > 12:
+            st.caption(f"The first 12 of {len(paths)} play here; the .zip has them all.")
+        z1, z2 = st.columns(2)
+        if f"{k}_clips_zip" in ss:
+            z1.download_button(f"⬇️ All {len(paths)} clips (.zip)", ss[f"{k}_clips_zip"], f"{made['name']}_clips.zip",
+                               "application/zip", key=f"{k}_clips_dl", type="primary", **FULL)
+        elif z1.button("📦 Make a .zip of them all", key=f"{k}_clips_mkzip", **FULL):
+            buf_ = io.BytesIO()
+            with zipfile.ZipFile(buf_, "w", zipfile.ZIP_STORED) as z_:
+                for p_ in paths:
+                    z_.write(p_, Path(p_).name)
+            ss[f"{k}_clips_zip"] = buf_.getvalue()
+            st.rerun()
+        if DESKTOP and z2.button("📂 Save to a folder", key=f"{k}_clips_save", **FULL):
+            dst_ = save_folder(f"{made['name']}_clips")
+            for p_ in paths:
+                shutil.copy2(p_, dst_ / Path(p_).name)
+            open_folder(dst_)
+            st.caption(f"Saved in {dst_}")
+        if made.get("command") and st.toggle("Show the FFmpeg command", False, key=f"{k}_cshowcmd"):
+            st.code(made["command"], language="bash")
+
+
+VS_STEPS = {"Quick look · 5,000": 5_000, "Standard · 30,000": 30_000, "Long · 50,000": 50_000}
+
+
+def video_splat_tab(vf, vp, info, ff, k, mode, parts) -> None:
+    """Throw the video in, get a splat: frames → line up → Brush-ready folder → Brush → clean."""
+    from src import video_splat as VS, brush_run
+    from src.sections import Section
+    st.caption("One button from video to splat: Alignner pulls the frames, lines them up, writes the folder Brush "
+               "reads and trains the splat in Brush on this computer. It works when the camera moves round the "
+               "subject; a video that only walks past it gives a splat of the side it saw.")
+    job = VS.get(_live_id())
+    other = VS.running()
+    mine = job is not None and job.video_path == vp
+    if job is not None and not mine and not job.running:
+        job = None
+    if mine or (job is not None and job.running):
+        if not mine:
+            st.info(f"Another video is being made into a splat ({Path(job.video_path).name}). Its progress shows "
+                    "under that video.")
+            return
+        video_splat_progress(vp)
+        return
+    w1, w2 = st.columns(2)
+    with w1:
+        how = _choice("Frames", ["smart", "recipe"], f"{k}_vs_how",
+                      fmt={"smart": "Alignner picks (best)", "recipe": "My 🖼️ Frames settings"}.get,
+                      help="Alignner picks by how far the camera moved, sharpest first, and skips pauses. "
+                           "Or use exactly what you set in the 🖼️ Frames tab.")
+    with w2:
+        q = _choice("Line-up quality", list(PRESETS), f"{k}_vs_q", default=preset)
+    if how == "smart":
+        target = st.slider("Frames to use", 12, 300, int(max_frames), key=f"{k}_vs_n",
+                           help="36–80 is plenty for a walk round one object; more for a big scene.")
+    if "brush_exe" not in ss:
+        ss["brush_exe"] = brush_run.find_brush()
+    exe = ss.get("brush_exe")
+    b1, b2 = st.columns([2, 1])
+    with b1:
+        steps_label = _choice("Brush training", list(VS_STEPS), f"{k}_vs_steps", default="Standard · 30,000",
+                              help="More steps give a sharper splat and take longer. Without a graphics card, "
+                                   "start with Quick look.")
+    with b2:
+        res_px = st.selectbox("Photo size for Brush", [960, 1280, 1600, 1920], index=3, key=f"{k}_vs_res",
+                              format_func=lambda v: f"up to {v}px")
+    o1, o2 = st.columns(2)
+    clean = o1.toggle("Clean the splat afterwards", True, key=f"{k}_vs_clean",
+                      help="Needles trimmed, haze and floaters removed (like ⑦). The untouched one is kept too.")
+    use_brush = o2.toggle("Train in Brush", bool(exe), key=f"{k}_vs_brush", disabled=not exe,
+                          help="Off: stop at the Brush-ready folder (download it, or train it later in ⑤).")
+    if not exe:
+        st.info("Brush isn't found on this computer yet, so this stops at the Brush-ready folder. Get it here, "
+                "or point to it in ⑤ Export.")
+        if st.button("⬇️ Get Brush", key=f"{k}_vs_getbrush"):
+            bar = st.progress(0.0, "Downloading Brush…")
+            try:
+                ss["brush_exe"] = brush_run.download_brush(progress=lambda f, m: bar.progress(min(1.0, f), m))
+                ss.pop("brush_info", None)
+                st.rerun()
+            except brush_run.BrushError as e:
+                st.error(str(e))
+    from src import brush_job
+    busy = brush_job.running() is not None and use_brush
+    if busy:
+        st.warning("Brush is training something else right now. Stop it in ⑤ first, or turn off *Train in Brush*.")
+    if st.button("🚀 Make a splat from this video", type="primary", key=f"{k}_vs_go", disabled=busy or other is not None,
+                 **FULL):
+        frames = ({"how": "smart", "target": int(target),
+                   "mode": {"Auto-detect": "auto", "Camera moves round it": "orbit", "Object spins (turntable)": "turntable",
+                            "Edited video (reviews, ads)": "footage"}[video_mode],
+                   "subject": bool(keep_subject),
+                   "sections": [Section(a, b).to_dict() for a, b in parts] if mode != "all" else [],
+                   "removals": [x.to_dict() for x in video_removals(vf)]}
+                  if how == "smart" else
+                  {"how": "recipe", "recipe": _vt_frames_recipe(k, vf, info).to_dict(), "parts": parts,
+                   "cuts": ss.get(f"{k}_cuts")})
+        al = dict(PRESETS[q])
+        al.update(exhaustive_limit=exhaustive_limit, sequential_window=window, focal_px=focal or None,
+                  affine={"Auto": "auto", "On": True, "Off": False}[wide],
+                  per_image_lens={"Auto": "auto", "On": True, "Off": False}[mixed])
+        opts = {"frames": frames, "align": al, "export": {"brush_points": 300_000, "even_colour": True},
+                "brush": ({"exe": exe, "steps": VS_STEPS[steps_label], "max_resolution": int(res_px), "clean": clean}
+                          if use_brush and exe else None)}
+        work = Path(tempfile.mkdtemp(prefix="alignner_vsplat_"))
+        try:
+            VS.start(_live_id(), vp, str(work), opts)
+            ss[f"{k}_open"] = True
+            ss.pop("vs_adopted", None)
+            st.rerun()
+        except RuntimeError as e:
+            st.error(str(e))
+    done = ss.get("vs_done")
+    if done and done.get("video") == vp:
+        video_splat_result(done, k)
+
+
+def _vt_frames_recipe(k: str, vf, info):
+    """The Frames tab's settings as they stand (for Video → splat)."""
+    from src import ffmpeg_tools as F
+    g = lambda n, d: ss.get(f"{k}_{n}", d)  # noqa: E731
+    pick = g("pick__last", None) or g("pick", "per_second") or "per_second"
+    return F.FrameRecipe(pick=pick, per_second=float(g("ps", 2)), every=int(g("every", 15)), total=int(g("total", 80)),
+                         best_of=bool(g("best", True)), skip_blurry=int(g("blur", 0)), skip_repeats=int(g("rep", 0)),
+                         size=int(g("size", 0)), turn=int(g("turn__last", 0) or 0), mirror=bool(g("mirror", False)),
+                         crop=(float(g("cl", 0)), float(g("ct", 0)), float(g("cr", 0)), float(g("cb", 0))),
+                         fmt="jpg", quality=95, name=F.short_name(Path(vf.name).stem, 24),
+                         cut_sensitivity=float(g("sens", 50)))
+
+
+def _vs_stage_html(job) -> str:
+    from src.video_splat import STAGES
+    out = []
+    for key_, label in STAGES:
+        s_ = job.state.get(key_, "waiting")
+        mark = {"done": "✓ ", "running": "● ", "failed": "✕ ", "stopped": "■ "}.get(s_, "")
+        secs = job.seconds.get(key_)
+        tail = f" · {secs:.0f}s" if secs and s_ == "done" else ""
+        out.append(f'<span class="{s_}">{mark}{label}{tail}</span>')
+    return '<div class="vt-stages">' + "".join(out) + "</div>"
+
+
+@st.fragment(run_every=2)
+def video_splat_progress(vp: str) -> None:
+    """Where the video → splat run stands, refreshed on its own; only Stop ends it."""
+    from src import video_splat as VS
+    job = VS.get(_live_id())
+    if job is None or job.video_path != vp:
+        return
+    st.markdown(_vs_stage_html(job), unsafe_allow_html=True)
+    if job.running:
+        c1, c2 = st.columns([5, 1])
+        el = time.time() - job.started
+        c1.progress(job.fraction, f"{job.message} · {int(el // 60)}:{int(el % 60):02d}")
+        if c2.button("⏹ Stop", key="vs_stop", help="Stops after the current step. What's made so far is kept.", **FULL):
+            job.stop()
+        if job.stage == "brush" and bool(st.get_option("server.enableStaticServing")):
+            from src import splat_live
+            splat_studio(key="vs_studio", base=splat_live.url(job.live_id, ""), cams=[], height=420, sh=3, start=0)
+        st.caption("This keeps going while you use the rest of Alignner; only Stop ends it.")
+        return
+    if not ss.get("vs_adopted"):
+        _adopt_video_splat(job)
+        ss["vs_adopted"] = True
+        VS.forget(job.live_id)
+        st.rerun()
+
+
+def _adopt_video_splat(job) -> None:
+    """Bring a finished run into the rest of Alignner: its frames in ①, the line-up in ②–④, the export
+    in ⑤ and Brush's splat, so you can carry on from any step."""
+    res = job.result or {}
+    done = {"video": job.video_path, "error": job.error, "seconds": dict(job.seconds), "state": dict(job.state),
+            "frames": res.get("frames_info"), "stats": {}, "brush": None, "out_dir": res.get("out_dir")}
+    paths = res.get("paths") or []
+    if paths:
+        ss["inputs"] = paths
+        ss["section_boxes"] = res.get("boxes") or {}
+        ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
+        ss["workdir"] = res["work_dir"]
+        ss.pop("photo_boxes", None); ss.pop("pbox_cuts", None); ss.pop("frames_zip", None)
+        for k_ in ("rec", "rec_aligned", "out_dir"):
+            ss.pop(k_, None)
+    rec = res.get("rec")
+    if rec is not None:
+        set_rec(rec, str(Path(res["work_dir"]) / "colmap"))
+        s_ = res.get("stats") or {}
+        done["stats"] = {"placed": s_.get("registered"), "of": len(paths), "points": s_.get("points"),
+                         "error": s_.get("mean_reproj_error")}
+    out = res.get("out_dir")
+    if out and Path(out).exists():
+        out = Path(out)
+        ss["export_zip"] = zip_folder(out)
+        ss["export_ply"] = (out / "sparse_points.ply").read_bytes()
+        ss["export_info"] = res.get("export_info") or {}
+        if (out / "brush_points.ply").exists():
+            ss["export_brush"] = (out / "brush_points.ply").read_bytes()
+        ss.pop("export_sig", None)
+    b = res.get("brush")
+    if b and Path(b.get("ply", "")).exists():
+        ss["brush_out"] = b
+        done["brush"] = b
+    ss["vs_done"] = done
+
+
+def video_splat_result(done: dict, k: str) -> None:
+    from src.video_splat import STAGES
+    if done.get("error"):
+        (st.warning if done["error"] == "Stopped." else st.error)(
+            "Stopped. What was made before is kept below." if done["error"] == "Stopped." else done["error"])
+    st.markdown('<div class="vt-stages">' + "".join(
+        f'<span class="{done["state"].get(k_, "waiting")}">'
+        f'{"✓ " if done["state"].get(k_) == "done" else ""}{lab}'
+        f'{" · %.0fs" % done["seconds"][k_] if done["seconds"].get(k_) and done["state"].get(k_) == "done" else ""}</span>'
+        for k_, lab in STAGES) + "</div>", unsafe_allow_html=True)
+    fr, s_, b = done.get("frames") or {}, done.get("stats") or {}, done.get("brush")
+    tiles = [("Frames", f"{fr.get('kept', 0):,}" if fr else "–"),
+             ("Placed", f"{s_.get('placed') or 0} of {s_.get('of') or 0}" if s_ else "–"),
+             ("3D points", f"{s_.get('points') or 0:,}" if s_ else "–")]
+    if b:
+        tiles.append(("Splats", f"{(b.get('splats_clean') or b.get('splats') or 0):,}"))
+    tot = done["seconds"].get("total")
+    if tot:
+        tiles.append(("Took", f"{int(tot // 60)} min {int(tot % 60)} s"))
+    st.markdown('<div class="vt-big">' + "".join(f"<div><small>{a}</small><b>{v}</b></div>" for a, v in tiles)
+                + "</div>", unsafe_allow_html=True)
+    if b:
+        if b.get("stopped"):
+            st.warning(f"Stopped at step {b['steps']:,}. This is Brush's last save; train it longer from ⑤.")
+        pics = [(p_, n_) for p_, n_ in (b.get("pictures") or []) if Path(p_).exists()]
+        if pics:
+            st.caption("The frame │ the splat Brush made, seen from the same camera")
+            for p_, n_ in pics[:3]:
+                st.image(p_, caption=n_, **FULL)
+        d1, d2, d3 = st.columns(3)
+        d1.download_button("⬇️ The splat (.ply)", Path(b["ply"]).read_bytes(), "video_splat.ply", type="primary",
+                           key=f"{k}_vs_dl", **FULL)
+        if b.get("clean") and Path(b.get("raw", "")).exists() and b["raw"] != b["ply"]:
+            d2.download_button("⬇️ Untouched splat (.ply)", Path(b["raw"]).read_bytes(), "video_splat_raw.ply",
+                               key=f"{k}_vs_dlraw", **FULL)
+        if DESKTOP and d3.button("📂 Save to a folder", key=f"{k}_vs_save", **FULL):
+            dst_ = save_folder("video_splat")
+            shutil.copy2(b["ply"], dst_ / "video_splat.ply")
+            open_folder(dst_)
+            st.caption(f"Saved in {dst_}")
+    if done.get("out_dir") and ss.get("export_zip"):
+        st.download_button("⬇️ Brush-ready folder (.zip)", ss["export_zip"], "alignner_colmap.zip", "application/zip",
+                           key=f"{k}_vs_dlcolmap")
+    st.caption("Everything is carried into the other tabs: the frames in ①, the line-up in ②–④, the folder and "
+               "the splat in ⑤, so you can look, fix and train it longer from there.")
+
+
 def photo_box_picker(paths) -> None:
     """Draw a box (or a lasso) round the object on plain photos, for *Line up the object only*.
     Kept in ss["photo_boxes"] as {photo: (x0, y0, x1, y1) in its own pixels}."""
@@ -1613,6 +2349,9 @@ with t_in:
         st.markdown("**Subject sections** (optional): the parts of each video that really show the subject")
         for vf_ in video_files:
             section_picker(vf_)
+            video_tools_panel(vf_)
+    if ss.get("vt_note"):
+        st.success(ss.pop("vt_note"))
     if st.button("Load inputs", type="primary", disabled=not (image_files or video_files)):
         tmp = Path(tempfile.mkdtemp(prefix="alignner_"))
         src = tmp / "input"; src.mkdir()
