@@ -1551,13 +1551,50 @@ def shot_angle_panel(paths) -> None:
     angs = ss.setdefault("angle_deg", {})
     st.markdown("**Where was each photo shot from?**")
     st.caption(ANGLE_HELP)
+    from src.line_up_groups import fill_angles, line_up_groups
+    groups = [g for g in (ss.get("angle_groups") or []) if set(g.paths) <= set(paths)]
+    auto = ss.setdefault("angle_auto", {})
+    g1_, g2_ = st.columns([1, 3])
+    if g1_.button("🔗 Fill in from the line-up", key="angle_groups_go",
+                  help="Lines up the photos that can be lined up, in groups. Give one photo in each group its "
+                       "angle and the rest of that group get theirs from the line-up."):
+        bar_ = st.progress(0.0)
+        rec_ = ss.get("rec")
+
+        def make_sfm():
+            return IncrementalSfM(detector=p["detector"], max_features=p["max_features"], ratio=p["ratio"],
+                                  min_inliers=p["min_inliers"], exhaustive_limit=exhaustive_limit,
+                                  sequential_window=window, focal_px=focal or None,
+                                  affine={"Auto": "auto", "On": True, "Off": False}[wide],
+                                  per_image_lens={"Auto": "auto", "On": True, "Off": False}[mixed])
+        groups = line_up_groups(paths, make_sfm, progress=lambda f, m: bar_.progress(min(1.0, f), m), first=rec_)
+        ss["angle_groups"] = groups
+        for x in list(auto):                       # angles filled from an earlier line-up go
+            if angs.get(x) == auto[x]:
+                angs.pop(x, None)
+        auto.clear()
+        st.rerun()
+    if groups:
+        grouped = {x for g in groups for x in g.paths}
+        alone = [Path(x).name for x in paths if x not in grouped]
+        g2_.caption("The photos line up in " + (f"{len(groups)} groups" if len(groups) > 1 else "one group") + ": "
+                    + " · ".join(f"**{k + 1}** " + ", ".join(Path(x).name for x in g.paths) for k, g in enumerate(groups))
+                    + ". Give one photo in each group its angle (the front, the side or the rear) and the rest "
+                      "of that group are filled in. Check them below."
+                    + (f" In no group, so give it its angle yourself: {', '.join(alone)}." if alone else ""))
+    else:
+        g2_.caption("Lining the photos up finds groups that go together (the front in one, the side and rear in "
+                    "another). Then you give one photo per group its angle and Alignner fills in the rest.")
+    group_of = {x: k + 1 for k, g in enumerate(groups) for x in g.paths}
     rows = []
     for x, n in zip(paths, names):
         rows.append({"Photo": n, "Selected": "✓" if x in drawn else "—",
-                     "Kind": kinds.get(x, "Full shot"), "Angle (°)": angs.get(x)})
+                     "Kind": kinds.get(x, "Full shot"), "Angle (°)": angs.get(x),
+                     "Angle from": (f"line-up, group {group_of[x]}" if x in auto and angs.get(x) == auto[x]
+                                    else "you" if x in angs else "") if groups else ("you" if x in angs else "")})
     ed = st.data_editor(
         rows, key="angle_table", hide_index=True, **FULL,
-        disabled=["Photo", "Selected"],
+        disabled=["Photo", "Selected", "Angle from"],
         column_config={
             "Kind": st.column_config.SelectboxColumn(options=["Full shot", "Close-up", "Leave out"], required=True,
                                                      help="Full shot: the whole object. Close-up: a part (a "
@@ -1569,6 +1606,17 @@ def shot_angle_panel(paths) -> None:
             angs[x] = float(r["Angle (°)"])
         else:
             angs.pop(x, None)
+    if groups:                                     # one given angle per group places the rest
+        given = {x: a_ for x, a_ in angs.items() if x in set(paths) and not (x in auto and a_ == auto[x])}
+        filled = fill_angles(groups, given)
+        new_auto = {x: a_ for x, a_ in filled.items() if x not in given}
+        if new_auto != {x: a_ for x, a_ in auto.items() if x not in given}:
+            for x in auto:
+                if x not in given:
+                    angs.pop(x, None)
+            angs.update(new_auto)
+            auto.clear(); auto.update(new_auto)
+            st.rerun()
     full = [x for x in paths if kinds.get(x) == "Full shot"]
     close = [x for x in paths if kinds.get(x) == "Close-up"]
     cboxes = ss.setdefault("closeup_boxes", {})
@@ -2553,7 +2601,8 @@ with t_align:
                            "Add photos in between, or leave them out and align again. For a few photos far apart "
                            "(a walk round a car, a turntable), turn on *Place photos by their shot angle*, select "
                            "the object on each photo with the box, lasso or brush, and every photo is placed; the "
-                           "photos stay whole.")
+                           "photos stay whole. There, *Fill in from the line-up* splits the photos into the groups "
+                           "that line up, so you give one angle per group, not one per photo.")
             with st.expander("Alignment log"):
                 st.code("\n".join(rec.log) or "—")
             diag_dir = Path(ss["workdir"]) / "diagnostics"
