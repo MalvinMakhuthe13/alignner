@@ -1795,30 +1795,67 @@ class IncrementalSfM:
         # most cameras in the wrong spot; they stay as the retry when too few get placed.
         footage = len({self._shot_of(p_) for p_ in paths} - {None}) >= 2
         retry_max = 160 if footage else 120
+        # The retry is a second full line-up. Shown as one: the first try never says "Done"
+        # (the bar used to reach 100 % and then start again from 0 with no word why), the
+        # second is labelled, and "Done" comes once, for the result that is kept.
+        report = self._progress
+        first_end: List[Tuple[float, str]] = []
+
+        def first_try(f, m):
+            if f >= 1.0:
+                first_end.append((f, m))         # held back: there may be a second try
+            else:
+                report(f, m)
         self.affine = False
+        self._progress = first_try if report else None
         first, err = None, None
         try:
             first = self._run(paths)
             if len(first.registered_views) >= 0.95 * len(first.views) or len(paths) > retry_max:
+                if report and first_end:
+                    report(*first_end[-1])
                 return first
         except ValueError as e:
             err = e
+        finally:
+            self._progress = report
         if len(paths) > retry_max:
             raise err
         self.affine = True
         note = (f"only {len(first.registered_views)}/{len(first.views)} photos placed" if first else "no start pair")
+        if report:
+            report(0.0, (f"Only {len(first.registered_views)} of {len(first.views)} photos placed" if first
+                         else "No pair of photos to start from")
+                   + ", so lining up once more with wide-angle features (try 2 of 2, slower)…")
+            self._progress = lambda f, m: (report(f, "Try 2 of 2 · " + m) if f < 1.0 else None)
         try:
             second = self._run(paths)
         except ValueError:
             if first is None:
                 raise
+            first.log.insert(0, f"{note} — retried with wide-angle features, which placed none: kept the first try")
+            if report:
+                report(1.0, self._done_message(first) + " · kept the first try")
             return first
         finally:
             self.affine = False
+            self._progress = report
         second.log.insert(0, f"{note} — retried with wide-angle features")
         if first is None or len(second.registered_views) > len(first.registered_views):
+            if report:
+                report(1.0, self._done_message(second) + " · from the wide-angle try")
             return second
+        first.log.insert(0, f"{note} — retried with wide-angle features ({len(second.registered_views)} placed): "
+                            "kept the first try")
+        if report:
+            report(1.0, self._done_message(first) + " · kept the first try")
         return first
+
+    @staticmethod
+    def _done_message(rec: "Reconstruction") -> str:
+        st = rec.stats()
+        return (f"Done: {st['registered']}/{st['images']} images, {st['points']} points, "
+                f"{st['mean_reprojection_error_px'] or 0:.2f}px mean error")
 
     def _run(self, paths: List[str]) -> Reconstruction:
         # OpenCV's random numbers (FLANN trees, RANSAC) are per thread and carry over from
@@ -1893,8 +1930,7 @@ class IncrementalSfM:
         unreg = [Path(v.path).name for v in views if not v.registered]
         if unreg:
             self._note(f"{len(unreg)} image(s) could not be placed: {', '.join(unreg[:10])}{'…' if len(unreg) > 10 else ''}")
-        self._p(1.0, f"Done: {st['registered']}/{st['images']} images, {st['points']} points, "
-                     f"{st['mean_reprojection_error_px'] or 0:.2f}px mean error")
+        self._p(1.0, self._done_message(rec))
         if self._diagnostics is not None:
             self._diagnostics.finalize(tracks, views, cams, pairs, self.log)
         return rec
