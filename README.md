@@ -129,6 +129,35 @@ python -m src.sections review.mp4 frames --sections "0:12-0:30, 1:05-1:20, 3:40-
 python -m src.sections review.mp4 frames --sections "0:12-0:30, 1:05-1:20" --clips clips   # + one clip per section
 ```
 
+### Video tools: frames, clips and video → splat
+
+Under the subject sections in *① Inputs*, **🎛️ Video tools** breaks a video apart with buttons
+instead of a terminal. It works without FFmpeg, but is faster and keeps the sound with it.
+
+- **🔌 FFmpeg** — shows whether FFmpeg is connected and what it can do (H.264, VP9, GIF, cut
+  finding). **🔍 Look again** finds it on this computer, **⬇️ Get FFmpeg** downloads a build
+  (BtbN FFmpeg-Builds on GitHub), or paste where `ffmpeg` is. It's remembered.
+- **Part of the video** — the whole video, your subject sections, or a start and end on a slider. A
+  filmstrip shows the part, with the cuts marked in red. **✂️ Find the cuts** finds the shot changes
+  (a sensitivity slider decides how small a change counts).
+- **🖼️ Frames** — frames per second, every Nth frame, a set number spread out, one per shot, or every
+  frame, keeping the sharpest near each pick if you like. Skip blurry frames and near-repeats, resize, turn, mirror and trim the edges, JPG or PNG.
+  The tiles show how many frames, their size and the space before you press **▶️ Pull frames**. Then
+  use them as Alignner's photos in one press, add them to the photos you have, download a .zip or
+  save them to a folder.
+- **✂️ Clips** — one clip, split at the cuts, split every N seconds, or one per section. MP4,
+  WebM, GIF or sound only, at ¼× to 4× speed, with the same size and turn options. The clips play
+  right in the page, each with its own download, plus a .zip of all of them.
+- **🧊 Video → splat** — one press goes from the video to a cleaned splat: pick the frames (Alignner's
+  own pick, or your Frames settings), line them up, write the Brush-ready folder, train in Brush and
+  clean the result. The steps light up as it goes, Brush's live view shows while it trains, and
+  **⏹ Stop** keeps Brush's last save. The result comes back into the Export tab with the
+  comparison pictures and downloads, and the frames become your inputs. A video that walks past
+  the subject (a review that never goes round it) lines up poorly; a walk-round works best.
+
+File names stay short (`hilux_01_0m00.00s-0m02.00s.mp4`) so Windows can open every file in the .zip.
+Each tab can show the FFmpeg command it ran.
+
 ## Capture tips
 
 - 60–80 % overlap between neighbouring photos; walk around the object instead of rotating in place
@@ -145,6 +174,8 @@ python -m pytest -q tests/test_image_selector.py
 python -m pytest -q tests/test_object_first.py   # two setups of a moved box join on the box
 python -m pytest -q tests/test_sections.py       # frames only from the video sections you marked
 python -m pytest -q tests/test_section_marker.py # the buttons under the playing video (needs Node + jsdom)
+python -m pytest -q tests/test_ffmpeg_tools.py   # frames, cuts and clips, with and without FFmpeg
+python -m pytest -q tests/test_video_splat.py    # video to a cleaned splat, Stop keeps Brush's last save
 ```
 
 ## Current limitations

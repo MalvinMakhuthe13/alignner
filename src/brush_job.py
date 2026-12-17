@@ -151,7 +151,8 @@ def finish(out_dir: Path, run_dir: Path, r: "brush_run.BrushResult", opts: dict,
 def start(live_id: str, export_dir: str, run_dir: str, opts: dict) -> BrushJob:
     with _LOCK:
         busy = running()
-        if busy is not None:
+        from . import video_splat
+        if busy is not None or video_splat.in_brush():
             raise brush_run.BrushError("Brush is already training. Stop it first, or wait for it to finish.")
         job = _JOBS[live_id] = BrushJob(live_id, export_dir, run_dir, opts)
         job.thread.start()
