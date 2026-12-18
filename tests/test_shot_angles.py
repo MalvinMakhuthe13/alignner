@@ -136,3 +136,60 @@ def test_keep_whole_photos_swaps_cutouts_for_the_whole_photos(tmp_path):
     root, views, _, _ = load_model(str(out))
     assert _alpha_masks(root, views) is not None                    # the object is still known downstream
     assert json.loads((out / "shot_angles.json").read_text())["whole_photos"] == len(cuts)
+
+
+def _painted(th, flip=False, lens=8.0, dist=40.0, w=400, h=260):
+    """A two-box car with a yellow front, a red rear and a blue side, drawn by the painter's rule."""
+    m = np.zeros((h, w, 4), np.uint8)
+    c = Cam(th, 8.0, dist, 0.0, 0.4, lens * w, w, h)
+    R, t = c.Rt(); C = -R.T @ t
+    red, yellow, blue, grey = (40, 40, 220), (40, 220, 240), (200, 90, 30), (150, 150, 150)
+    faces = []
+    for lo, hi in BOXES:
+        P = _corners(lo, hi)
+        for ax in range(3):
+            for s, v in ((-1, lo[ax]), (1, hi[ax])):
+                q = P[P[:, ax] == v]; n = np.zeros(3); n[ax] = s
+                if (C - q.mean(0)) @ n <= 0:
+                    continue
+                col = (yellow if s > 0 else red) if ax == 0 else (blue if ax == 1 else grey)
+                faces.append((np.linalg.norm(C - q.mean(0)), q, col))
+    for _, q, col in sorted(faces, key=lambda f: -f[0]):
+        u, v, _ = c.project(q)
+        cv2.fillConvexPoly(m, cv2.convexHull(np.stack([u, v], 1).astype(np.float32)).astype(np.int32), (*col, 255))
+    return m
+
+
+def test_surface_faces_outward():
+    from src.shot_angles import surface
+    angles = [0, 45, 90, 135, 180, 225, 270, 315]
+    cams = [Cam(a, 8.0, 40.0, 0.0, 0.4, 3200.0, 400, 260) for a in angles]
+    masks = [_painted(a)[..., 3] > 0 for a in angles]
+    V, N, _ = surface(cams, masks, np.array([-3.0, -2, -1]), np.array([3.0, 2, 2]), n=90, keep=5000)
+    assert ((V - V.mean(0)) * N).sum(1).mean() > 0
+
+
+def test_side_gets_the_colour_of_the_side(tmp_path):
+    angles = [0, 45, 90, 135, 180]
+    paths = []
+    for k, a in enumerate(angles):
+        paths.append(str(tmp_path / f"s{k}.png")); cv2.imwrite(paths[-1], _painted(a, lens=1.0 * 8))
+    b = build_from_angles(paths, angles, str(tmp_path / "out"), detail=120)
+    from src.complete import load_model
+    _, _, P, col = load_model(b.out)
+    side = (P[:, 1] > 0.85 * P[:, 1].max()) & (np.abs(P[:, 0]) < 0.4 * np.ptp(P[:, 0]) / 2)
+    assert side.sum() > 20
+    blue = (col[side][:, 2] > 150) & (col[side][:, 0] < 90)                    # RGB
+    assert blue.mean() > 0.8, col[side].mean(0)
+
+
+def test_colours_tell_which_way_it_turned():
+    from src.shot_angles import colours_agree, surface
+    angles = [0, 45, 135, 180, 225, 315]
+    ims = [_painted(a) for a in angles]; masks = [i[..., 3] > 0 for i in ims]
+    score = []
+    for sign in (1, -1):
+        cams = [Cam(sign * a, 8.0, 40.0, 0.0, 0.4, 3200.0, 400, 260) for a in angles]
+        V, N, _ = surface(cams, masks, np.array([-3.5, -3, -1]), np.array([3.5, 3, 2.5]), n=90, keep=8000)
+        score.append(colours_agree(cams, ims, masks, V, N))
+    assert score[0] >= score[1], score
