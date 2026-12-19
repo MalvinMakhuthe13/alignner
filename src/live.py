@@ -304,13 +304,13 @@ def _frame(views) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
     (average camera up) and a horizontal reference direction."""
     if len(views) < 2:
         return None
-    A = np.zeros((3, 3)); b = np.zeros(3); ups = []
+    A = np.zeros((3, 3)); b = np.zeros(3); ups = []; sides = []
     for v in views:
         R = cv2.Rodrigues(v.rvec)[0]
         c = camera_center(v); d = R[2]                   # viewing direction in world
         M = np.eye(3) - np.outer(d, d)
         A += M; b += M @ c
-        ups.append(-R[1])
+        ups.append(-R[1]); sides.append(R[0])
     try:
         centre = np.linalg.solve(A + 1e-9 * np.eye(3), b)
     except np.linalg.LinAlgError:
@@ -319,13 +319,30 @@ def _frame(views) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
     spread = float(np.median(np.linalg.norm(cams - np.median(cams, axis=0), axis=1))) + 1e-9
     if np.linalg.norm(centre - np.median(cams, axis=0)) > 3 * spread:
         return None                     # lines of sight nearly parallel: no reliable centre yet
-    up = np.mean(ups, axis=0); up /= np.linalg.norm(up) + 1e-12
+    up = _up_direction(np.array(ups), np.array(sides))
     first = camera_center(views[0]) - centre
     ref = first - up * (first @ up)
     if np.linalg.norm(ref) < 1e-9:
         ref = np.cross(up, [1, 0, 0])
     ref /= np.linalg.norm(ref)
     return centre, up, ref, np.cross(up, ref)
+
+
+def _up_direction(ups: np.ndarray, sides: np.ndarray) -> np.ndarray:
+    """Which way is up. A photo's own up tilts back by however far it looks down, so on
+    photos taken from one side (the start of every capture, a part view) the average leans
+    over and high photos read as low ones. Each photo's sideways direction stays level
+    however it is tilted, so up is the direction square to all of them; the average up
+    only picks which end, and stands in when the sideways directions are too alike
+    (photos all facing the same way) to pin it down."""
+    up = ups.mean(axis=0); up /= np.linalg.norm(up) + 1e-12
+    if len(sides) >= 3:
+        w, e = np.linalg.eigh(sides.T @ sides)
+        if w[1] > 0.02 * len(sides) and w[0] < 0.25 * w[1]:
+            level = e[:, 0] if e[:, 0] @ up >= 0 else -e[:, 0]
+            if level @ up > 0.5:                    # within 60° of the photos' own up: trust it
+                return level
+    return up
 
 
 def _angles(c, centre, up, ref, side):
