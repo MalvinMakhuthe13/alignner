@@ -395,7 +395,8 @@ def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool,
             last = max(placed_views, key=lambda v: v.path)
         if last is not None:
             az, el, _ = _angles(camera_center(last), centre, up, ref, side)
-            out["last"] = {"az": az, "el": el}
+            idx = next((k for k, sh in enumerate(shots) if sh.path == last.path), None)
+            out["last"] = {"az": az, "el": el, "i": idx}       # i: which photo, so the phone can track from it
 
     # ---- score
     n = len(shots)
@@ -446,7 +447,39 @@ def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool,
     out["placed"] = placed
     out["under_unplaced"] = under_left
     out["next"] = _next_step(shots, out, band_cov, close, has_inside, rec is not None, span, has_under, under_left)
+    out["path"] = _path(out, band_cov, span, has_under)
     return out
+
+
+RING_NAMES = {0: "Low ring", 1: "Middle ring", 2: "Top ring", 3: "Underneath"}
+
+
+def _ring_order(span: float, has_under: bool) -> tuple:
+    order = (1, 0, 2) if span >= 359 else (1, 0)
+    return order + (3,) if has_under else order
+
+
+def _path(cov: dict, band_cov: List[float], span: float, has_under: bool) -> dict:
+    """The path the phone draws over the camera view: every ring with its sectors and
+    percentage, the ring to work on now (the same one the next-step text is about) and the
+    middle of the nearest gap in it, as an azimuth on the same scale as cov["last"]["az"]."""
+    rings = []
+    for b, band in enumerate(cov["dome"]):
+        rings.append({"band": b, "name": RING_NAMES.get(b, f"Ring {b}"), "lo": band["lo"], "hi": band["hi"],
+                      "sectors": band["sectors"], "active": band.get("active"), "under": bool(band.get("under")),
+                      "pct": round(100 * band_cov[b])})
+    target = next((b for b in _ring_order(span, has_under) if band_cov[b] < 0.8), None)
+    next_az = None
+    if target is not None:
+        sectors = cov["dome"][target]["sectors"]
+        n = len(sectors)
+        act = cov["dome"][target].get("active") or [True] * n
+        gaps = [k for k in range(n) if not sectors[k] and act[k]]
+        if gaps:
+            here = int(cov["last"]["az"] // (360 / n)) % n if cov.get("last") else gaps[0]
+            k = min(gaps, key=lambda g: min((g - here) % n, (here - g) % n))
+            next_az = (k + 0.5) * 360 / n
+    return {"rings": rings, "target": target, "next_az": next_az}
 
 
 def _next_step(shots, cov, band_cov, close, has_inside, solved, span: float = 360, has_under: bool = False,
@@ -466,10 +499,7 @@ def _next_step(shots, cov, band_cov, close, has_inside, solved, span: float = 36
                 "move down in small steps, keeping part of the side in view, until you're looking up at the base.")
     names = {0: "low (camera near the object's base)", 1: "middle height", 2: "high (looking down)",
              3: "underneath (looking up at the base)"}
-    order = (1, 0, 2) if span >= 359 else (1, 0)
-    if has_under:
-        order = order + (3,)
-    for b in order:
+    for b in _ring_order(span, has_under):
         if band_cov[b] < 0.8:
             sectors = cov["dome"][b]["sectors"]
             n = len(sectors)
