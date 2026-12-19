@@ -2215,18 +2215,24 @@ t_live, t_in, t_align, t_inspect, t_scene, t_export, t_splat, t_clean = st.tabs(
 
 def _dome_figure(stt):
     fig = go.Figure()
-    radii = [(0.62, 1.0), (0.3, 0.6), (0.0, 0.28)]
+    under = len(stt["dome"]) > 3                    # outer blue ring: underneath, looking up at the base
+    radii = [(0.62, 1.0), (0.3, 0.6), (0.0, 0.28), (1.04, 1.24)]
+    top = 1.24 if under else 1.0
     for (r0, r1), band in zip(radii, stt["dome"]):
         n = len(band["sectors"])
+        on, half, off = ("#4fb3ff", "#2f6fa8", "#1d2a3a") if band.get("under") else ("#c8ff00", "#7a9a00", "#2a2f37")
         fig.add_trace(go.Barpolar(
-            r=[r1 - r0] * n, base=[r0] * n, theta=[(k + 0.5) * 360 / n for k in range(n)], width=[360 / n - 2] * n,
-            marker_color=["#121418" if not a else "#c8ff00" if c >= 2 else "#7a9a00" if c == 1 else "#2a2f37"
+            r=[(r1 - r0) / top] * n, base=[r0 / top] * n, theta=[(k + 0.5) * 360 / n for k in range(n)],
+            width=[360 / n - 2] * n,
+            marker_color=["#121418" if not a else on if c >= 2 else half if c == 1 else off
                           for c, a in zip(band["sectors"], band.get("active") or [True] * n)],
-            hovertext=[f"{band['lo']:.0f}–{band['hi']:.0f}° up · {c} photo(s)" for c in band["sectors"]],
+            hovertext=[("underneath" if band.get("under") else f"{band['lo']:.0f}–{band['hi']:.0f}° up")
+                       + f" · {c} photo(s)" for c in band["sectors"]],
             hoverinfo="text", showlegend=False))
     if stt.get("last"):
         el = stt["last"]["el"]
-        fig.add_trace(go.Scatterpolar(r=[0.81 if el < 25 else 0.45 if el < 55 else 0.14], theta=[stt["last"]["az"]],
+        r = 1.14 if (under and el < -10) else 0.81 if el < 25 else 0.45 if el < 55 else 0.14
+        fig.add_trace(go.Scatterpolar(r=[r / top], theta=[stt["last"]["az"]],
                                       mode="markers", marker=dict(size=13, color="white", line=dict(color="#111", width=2)),
                                       hoverinfo="skip", showlegend=False))
     fig.update_layout(polar=dict(bgcolor="rgba(0,0,0,0)", radialaxis=dict(visible=False, range=[0, 1]),
@@ -2250,6 +2256,10 @@ with t_live:
                              "on the phone too.")
         has_inside = c1.toggle("Object has an inside to capture", False,
                                help="Bags, caps, cups, boxes, car interiors: adds an Inside pass to the score.")
+        has_under = c1.toggle("Object has an underside to capture", False,
+                              help="Shoes, products, anything whose base should show: adds an Underneath ring to "
+                                   "the dome and the score. Prop the object up (a glass or a stand) rather than "
+                                   "turning it over, so the background still matches.")
         reach = c1.radio("Phone connects over", ["Same Wi-Fi", "Anywhere (mobile data)"], horizontal=True,
                          help="Anywhere: the phone reaches this computer over the internet through a free, "
                               "temporary Cloudflare link (no account). Photos go straight to this computer; "
@@ -2258,7 +2268,7 @@ with t_live:
             from src.live import LiveCapture
             from src.capture_server import CaptureServer
             tmp = Path(tempfile.mkdtemp(prefix="alignner_live_"))
-            sess = LiveCapture(str(tmp / "input"), has_inside=has_inside,
+            sess = LiveCapture(str(tmp / "input"), has_inside=has_inside, has_under=has_under,
                                span={"All": 360, "Hal": 180, "Fro": 90}[goal[:3]])
             anywhere = reach.startswith("Anywhere")
             host = "127.0.0.1" if anywhere else "0.0.0.0"     # anywhere: only the tunnel can reach it
@@ -2278,7 +2288,8 @@ with t_live:
             ss["live_server"] = srv; ss["live_dir"] = str(tmp); ss.pop("live_msg", None)
             st.rerun()
         c2.caption("Tip: walk round the object in small steps (about 15° each), keep it centred, then do a "
-                   "lower and a higher ring. Use Close-up for dark or plain parts and Inside for openings.")
+                   "lower and a higher ring. Use Close-up for dark or plain parts, Inside for openings and "
+                   "Underneath for the base.")
     else:
         sess = srv.session
         c1, c2 = st.columns([1, 2])
@@ -2319,7 +2330,8 @@ with t_live:
             d1, d2 = st.columns([1, 1.4])
             with d1:
                 st.plotly_chart(_dome_figure(stt), key="live_dome", **FULL)
-                st.caption("Seen from above: outer ring low, centre top. Bright = 2+ sharp photos, white dot = last photo.")
+                st.caption("Seen from above: outer ring low, centre top, blue outer ring underneath (if asked for). "
+                           "Bright = 2+ sharp photos, white dot = last photo.")
                 st.dataframe([{"Part": k.capitalize(), "Done": f"{v['value']:.0%}", "Weight": v["weight"]}
                               for k, v in stt["parts"].items()], hide_index=True, **FULL)
             with d2:
