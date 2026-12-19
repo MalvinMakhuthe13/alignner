@@ -2699,6 +2699,34 @@ with t_scene:
                     log.append(f"Georeferenced from {info['images_with_gps']} GPS photos · fit {info['rms_m']:.2f} m RMS")
                 except ValueError as e:
                     st.error(str(e))
+            st.markdown("**Real size from the scale sheet**")
+            st.caption("Print the sheet at 100% (check its line measures 100 mm), lay it flat next to the object "
+                       "on the same surface, and shoot so it shows in several photos. Alignner finds its markers, "
+                       "puts the model in metres standing on that surface, and measures the object.")
+            from src import measure as MS
+            st.download_button("⬇️ Scale sheet (A4 PDF)", MS.sheet_pdf(), "alignner_scale_sheet.pdf",
+                               "application/pdf", key="scale_sheet_pdf")
+            if st.button("📏 Find the sheet and measure", key="measure_sheet"):
+                bar = st.progress(0.0)
+                try:
+                    m = MS.scale_from_sheet(rec, progress=lambda f, msg: bar.progress(min(1.0, f), msg))
+                    ss["measurement"] = m
+                    log.append(m.summary())
+                except MS.SheetNotFound as e:
+                    st.error(str(e))
+                bar.empty()
+            m = ss.get("measurement")
+            if m is not None and any(m.summary() in x for x in log):
+                if m.length_cm is not None:
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Length", f"{m.length_cm:.1f} cm"); c2.metric("Width", f"{m.width_cm:.1f} cm")
+                    c3.metric("Height", f"{m.height_cm:.1f} cm")
+                else:
+                    st.info("The model is now in metres, but too few points stand above the sheet's surface to "
+                            "measure the object. Build the dense cloud, or add photos of the object.")
+                st.caption(f"Sheet seen in {m.photos_with_sheet} photos, {m.markers} of 4 markers, fit error "
+                           f"{m.error_mm:.1f} mm. Sizes come from the sparse points, from the 1st to the 99th "
+                           "percentile, so very thin parts can come out slightly short.")
         with b:
             st.markdown("**Define distance**")
             reg = rec.registered_views
