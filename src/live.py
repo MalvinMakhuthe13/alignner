@@ -20,10 +20,13 @@ import numpy as np
 
 from .sfm import IncrementalSfM, TwoViewGeometry, camera_center, Reconstruction
 
-MODES = ("outside", "inside", "detail")
+MODES = ("outside", "inside", "detail", "under")
 
 # dome: elevation bands (degrees above the object's horizon) and how many sectors each has
 BANDS = [(-10.0, 25.0, 12), (25.0, 55.0, 12), (55.0, 90.1, 6)]
+# underneath: camera below the object's horizon, looking up at the base (shoe soles,
+# the bottom of a product). Only judged when the object has an underside to capture.
+UNDER_BAND = (-90.0, -10.0, 6)
 INSIDE_SECTORS = 8
 
 
@@ -116,10 +119,11 @@ class Shot:
 class LiveCapture:
     """One capture session. Thread-safe: add() from any thread, a worker re-solves."""
 
-    def __init__(self, folder: str, *, has_inside: bool = False, span: float = 360, max_features: int = 6000,
-                 feature_max_side: int = 1600, min_new: int = 1):
+    def __init__(self, folder: str, *, has_inside: bool = False, has_under: bool = False, span: float = 360,
+                 max_features: int = 6000, feature_max_side: int = 1600, min_new: int = 1):
         self.folder = Path(folder); self.folder.mkdir(parents=True, exist_ok=True)
         self.has_inside = has_inside
+        self.has_under = has_under
         self.span = span
         self.shots: List[Shot] = []
         self.rec: Optional[Reconstruction] = None
@@ -278,10 +282,10 @@ class LiveCapture:
             rec = self.rec
             st = {"photos": len(shots), "solving": self.solving, "finished": self.finished, "solves": self.solves,
                   "solve_seconds": round(self.last_solve_s, 1), "error": self.error,
-                  "has_inside": self.has_inside,
+                  "has_inside": self.has_inside, "has_under": self.has_under,
                   "shots": [{"i": k, "mode": s.mode, "ok": s.check["ok"], "issues": s.check["issues"],
                              "placed": s.placed, "sharpness": round(s.check["sharpness"])} for k, s in enumerate(shots)]}
-        st.update(coverage(shots, rec, self.has_inside, self.span))
+        st.update(coverage(shots, rec, self.has_inside, self.span, self.has_under))
         if points and rec is not None:
             P = np.array([t.xyz for t in rec.points]) if rec.points else np.zeros((0, 3))
             C = np.array([t.color for t in rec.points]) if rec.points else np.zeros((0, 3))
@@ -344,11 +348,19 @@ def _active(n: int, centre_az: float, span: float) -> List[bool]:
     return out
 
 
-def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool, span: float = 360) -> dict:
+def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool, span: float = 360,
+             has_under: bool = False) -> dict:
     """Dome coverage, capture score (0–100) and the next thing to do. span: the arc you
-    mean to cover (360 = all round; 180 = half; 90 = front only, e.g. a TV on a wall)."""
+    mean to cover (360 = all round; 180 = half; 90 = front only, e.g. a TV on a wall).
+    has_under: the object has an underside to capture (a shoe's sole): adds a fourth,
+    "underneath" ring to the dome, to the score and to the guidance. It turns on by
+    itself once a photo is taken in Underneath mode."""
     by_path = {s.path: s for s in shots}
+    has_under = has_under or any(s.mode == "under" for s in shots)
     dome = [{"lo": lo, "hi": hi, "sectors": [0] * n} for lo, hi, n in BANDS]
+    if has_under:
+        lo, hi, n = UNDER_BAND
+        dome.append({"lo": lo, "hi": hi, "sectors": [0] * n, "under": True})
     inside = [0] * INSIDE_SECTORS
     out = {"dome": dome, "inside": inside, "last": None}
     placed_views = [v for v in (rec.registered_views if rec else []) if v.path in by_path]
@@ -371,7 +383,7 @@ def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool,
                     n = len(band["sectors"])
                     band["sectors"][int(az // (360 / n)) % n] += 1
                     break
-            if el < BANDS[0][0]:
+            if el < BANDS[0][0] and not has_under:      # no underside asked for: counts as the low ring
                 dome[0]["sectors"][int(az // 30) % 12] += 1
         # the arc to cover is centred on where the photos actually are
         azs = [_angles(camera_center(v), centre, up, ref, side)[0] for v in outside_views or placed_views]
@@ -394,6 +406,8 @@ def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool,
         b["active"] = _active(len(b["sectors"]), cz, span)
     if span < 359:
         dome[2]["active"] = [False] * len(dome[2]["sectors"])        # no top ring for a part view
+    if has_under:
+        dome[3]["active"] = [True] * len(dome[3]["sectors"])         # the base is one face: judged whole
     band_cov = []
     for b in dome:
         act = [c for c, a in zip(b["sectors"], b["active"]) if a]
@@ -416,6 +430,11 @@ def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool,
     if has_inside or any(s.mode == "inside" for s in shots):
         has_inside = True
         parts["inside"] = (sum(1 for c in inside if c) / INSIDE_SECTORS, 10)
+    under_left = 0
+    if has_under:
+        parts["underside"] = (band_cov[3], 15)
+        under_left = sum(1 for s in shots if s.mode == "under" and s.path not in {v.path for v in placed_views})
+    out["has_under"] = has_under
     total_w = sum(w for _, w in parts.values())
     score = round(100 * sum(v * w for v, w in parts.values()) / total_w)
     if n < 3:
@@ -425,11 +444,13 @@ def coverage(shots: List[Shot], rec: Optional[Reconstruction], has_inside: bool,
     out["grade"] = ("Ready — capture is complete" if score >= 85 else "Good — fill the last gaps" if score >= 70
                     else "Getting there" if score >= 40 else "Keep going")
     out["placed"] = placed
-    out["next"] = _next_step(shots, out, band_cov, close, has_inside, rec is not None, span)
+    out["under_unplaced"] = under_left
+    out["next"] = _next_step(shots, out, band_cov, close, has_inside, rec is not None, span, has_under, under_left)
     return out
 
 
-def _next_step(shots, cov, band_cov, close, has_inside, solved, span: float = 360) -> str:
+def _next_step(shots, cov, band_cov, close, has_inside, solved, span: float = 360, has_under: bool = False,
+               under_unplaced: int = 0) -> str:
     if not shots:
         return "Start anywhere: put the object in the middle and take the first photo."
     last = shots[-1]
@@ -439,8 +460,16 @@ def _next_step(shots, cov, band_cov, close, has_inside, solved, span: float = 36
         return "Step about 15° to the side, keep the object centred, and take the next photo."
     if not solved:
         return "Keep going in small steps around the object."
-    names = {0: "low (camera near the object's base)", 1: "middle height", 2: "high (looking down)"}
-    for b in ((1, 0, 2) if span >= 359 else (1, 0)):
+    if under_unplaced >= 2:
+        # the usual way a base goes missing: photos of the base that don't link to the sides
+        return (f"{under_unplaced} underneath photos don't connect to the rest yet. Go back to the low ring and "
+                "move down in small steps, keeping part of the side in view, until you're looking up at the base.")
+    names = {0: "low (camera near the object's base)", 1: "middle height", 2: "high (looking down)",
+             3: "underneath (looking up at the base)"}
+    order = (1, 0, 2) if span >= 359 else (1, 0)
+    if has_under:
+        order = order + (3,)
+    for b in order:
         if band_cov[b] < 0.8:
             sectors = cov["dome"][b]["sectors"]
             n = len(sectors)
@@ -449,6 +478,10 @@ def _next_step(shots, cov, band_cov, close, has_inside, solved, span: float = 36
                 gaps = [k for k in range(n) if not sectors[k]]
                 lvl = cov["last"]["el"]
                 lo, hi = cov["dome"][b]["lo"], cov["dome"][b]["hi"]
+                if b == 3 and not (lo <= lvl < hi):
+                    return ("Now the underneath: prop the object up (on a glass or a stand) without turning it "
+                            "over, start at the low ring and move down in small steps until you look up at the "
+                            "base, then go round it. Use Underneath mode.")
                 if not (lo <= lvl < hi):
                     return (f"Go {'lower' if lvl >= hi else 'higher'} ({names[b]}) and "
                             + ("walk round at that height in small steps." if span >= 359 else
@@ -461,6 +494,8 @@ def _next_step(shots, cov, band_cov, close, has_inside, solved, span: float = 36
                     turn = "right" if steps <= n // 2 else "left"
                     deg = round(min(steps, n - steps) * 360 / n)
                     return f"Move {turn} about {deg}°: the {names[b]} ring has a gap there."
+            if b == 3:
+                return "Fill the underneath: go round below the object, looking up at the base, in small steps."
             return (f"Fill the {names[b]} ring: walk round at that height." if span >= 359 else
                     f"Fill the {names[b]} row: sweep across the front at that height.")
     if close < 4:
