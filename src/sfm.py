@@ -306,13 +306,13 @@ class IncrementalSfM:
             return kps, desc
         return all_k, np.vstack(all_d)
 
-    def _spread(self, kps, desc, w: int, h: int):
+    def _spread(self, kps, desc, w: int, h: int, wide: Optional[bool] = None):
         """Keep `max_features`, spread evenly over the photo: each cell of a grid
         gets an equal share (half the budget) of its strongest features, the rest go to the
         strongest overall. Plain "strongest N" clusters on busy texture and
         leaves plain areas empty — uneven, gappy sparse clouds."""
         n = len(kps)
-        budget = self.max_features * (2 if self.affine else 1)
+        budget = self.max_features * (2 if (self.affine if wide is None else wide) else 1)
         if n <= budget:
             return kps, desc
         gx, gy = 16, max(4, round(16 * h / max(1, w)))
@@ -334,9 +334,11 @@ class IncrementalSfM:
         return [kps[i] for i in idx], desc[idx]
 
     # -- 1+2 features & cameras ---------------------------------------------
-    def _features_one(self, path):
+    def _features_one(self, path, wide: Optional[bool] = None):
         """Read one photo and find its features (runs in a worker thread).
-        Returns a dict, or a string saying why the photo was skipped."""
+        Returns a dict, or a string saying why the photo was skipped.
+        wide: wide-angle features for this photo (default: the run's setting)."""
+        wide = self.affine if wide is None else wide
         det = self._detector()                       # one detector per call: thread-safe
         img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if img is None:
@@ -369,10 +371,10 @@ class IncrementalSfM:
             km = keep.astype(np.uint8) * 255
             fmask = km if fmask is None else cv2.bitwise_and(fmask, km)
         kps, desc = det.detectAndCompute(gray, fmask)
-        if self.affine and self.detector_name != "orb":
+        if wide and self.detector_name != "orb":
             kps, desc = self._affine_features(det, gray, fmask, list(kps or []), desc)
         if desc is not None and len(kps):
-            kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0])
+            kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0], wide)
         if desc is None or len(kps) < 50:
             return f"skipped {Path(path).name}: only {0 if kps is None else len(kps)} features"
         if self.detector_name != "orb":
@@ -394,11 +396,21 @@ class IncrementalSfM:
         # photos in parallel (OpenCV releases the GIL); results and progress in order, on this thread
         workers = max(1, min(6, (os.cpu_count() or 2)))
         results = []
+        # The wide-angle retry only redoes the photos the first try left out (and their
+        # neighbours); every other photo keeps the features it already has.
+        reuse = getattr(self, "_reuse_features", None) or {}
+        wide_only = getattr(self, "_wide_only", None)
+
+        def one(path):
+            if path in reuse:
+                return reuse[path]
+            return self._features_one(path) if wide_only is None else self._features_one(path, path in wide_only)
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for n, (path, r) in enumerate(zip(paths, ex.map(self._features_one, paths))):
+            for n, (path, r) in enumerate(zip(paths, ex.map(one, paths))):
                 results.append(r)
                 if not isinstance(r, str):
                     self._p(0.15 * (n + 1) / len(paths), f"Features {n + 1}/{len(paths)}: {len(r['pts'])} in {Path(path).name}")
+        self._features_of = dict(zip(paths, results))       # kept for a retry to reuse
         self._split_lenses = self._own_lens(results, paths)
         for n, (path, r) in enumerate(zip(paths, results)):
             if isinstance(r, str):
@@ -415,7 +427,10 @@ class IncrementalSfM:
         cams = {c.id: c for c in cameras.values()}
         for c in cams.values():
             self._note(f"camera {c.id}: {c.width}×{c.height}, focal {c.f:.0f}px")
-        if self.affine:
+        if self.affine and wide_only is not None:
+            self._note(f"wide-angle features on for {sum(p in wide_only for p in paths)} of {len(paths)} photos "
+                       "(the ones not placed before, and their neighbours)")
+        elif self.affine:
             self._note("wide-angle features on (photos far apart): slower matching, many more matches")
         return cams, views
 
@@ -1051,6 +1066,13 @@ class IncrementalSfM:
     # -- 5 initial pair --------------------------------------------------------
     def initialize(self, cams, views, pairs, tracks) -> bool:
         ranked = sorted(pairs, key=lambda p: p.inliers * (1.0 - min(0.95, p.h_ratio)), reverse=True)
+        start_in = getattr(self, "_start_in", None)
+        if start_in:
+            # the retry starts where the first try did (the photos it placed), not on a
+            # side group the wide-angle features made strong, from which the rest can't be reached
+            inside = [p for p in ranked if views[p.i].path in start_in and views[p.j].path in start_in]
+            ids = {id(p) for p in inside}
+            ranked = inside + [p for p in ranked if id(p) not in ids]
         for p in ranked[:30]:
             vi, vj = views[p.i], views[p.j]
             ci, cj = cams[vi.camera_id], cams[vj.camera_id]
@@ -1827,6 +1849,11 @@ class IncrementalSfM:
             raise err
         self.affine = True
         note = (f"only {len(first.registered_views)}/{len(first.views)} photos placed" if first else "no start pair")
+        # Only the photos the first try left out (and their neighbours, to bridge to them) get
+        # the slow wide-angle features; the rest keep the features they have, and the second
+        # try starts from photos the first one placed. Shoe set (92 photos): same 70 placed,
+        # the whole line-up about half the time.
+        self._wide_only, self._reuse_features, self._start_in = self._retry_plan(paths, first)
         if report:
             report(0.0, (f"Only {len(first.registered_views)} of {len(first.views)} photos placed" if first
                          else "No pair of photos to start from")
@@ -1844,6 +1871,7 @@ class IncrementalSfM:
         finally:
             self.affine = False
             self._progress = report
+            self._wide_only = self._reuse_features = self._start_in = None
         second.log.insert(0, f"{note} — retried with wide-angle features")
         if first is None or len(second.registered_views) > len(first.registered_views):
             if report:
@@ -1854,6 +1882,21 @@ class IncrementalSfM:
         if report:
             report(1.0, self._done_message(first) + " · kept the first try")
         return first
+
+    def _retry_plan(self, paths: List[str], first: Optional["Reconstruction"], reach: int = 1):
+        """What the wide-angle retry redoes: (photos that get wide-angle features, features
+        to keep for the others, photos to start from). All None (redo everything, as
+        before) when there's no first try to build on."""
+        feats = getattr(self, "_features_of", None) or {}
+        if first is None or not feats or not first.registered_views:
+            return None, None, None
+        placed = {getattr(v, "path", None) for v in first.registered_views} - {None}
+        if not placed:
+            return None, None, None
+        left = [k for k, p_ in enumerate(paths) if p_ not in placed]
+        wide = {paths[k + d] for k in left for d in range(-reach, reach + 1) if 0 <= k + d < len(paths)}
+        keep = {p_: r for p_, r in feats.items() if p_ not in wide and not isinstance(r, str)}
+        return wide, keep, placed
 
     @staticmethod
     def _done_message(rec: "Reconstruction") -> str:
