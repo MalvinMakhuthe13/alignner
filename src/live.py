@@ -43,11 +43,11 @@ class CachedSfM(IncrementalSfM):
         self._pairs: Dict[Tuple[str, str], Optional[TwoViewGeometry]] = {}
         self._lock = threading.Lock()
 
-    def _features_one(self, path):
+    def _features_one(self, path, wide=None):
         key = str(path)
         if key in self._feat:
-            return self._feat[key]
-        r = super()._features_one(path)
+            return self._feat[key]               # as before: a photo keeps the features it first got
+        r = super()._features_one(path, wide)
         self._feat[key] = r
         return r
 
