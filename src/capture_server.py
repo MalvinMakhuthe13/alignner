@@ -311,7 +311,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
  <div class="top">
   <div class="pill"><div id="score">–</div><div id="grade">start</div></div>
   <div class="pill" style="flex:1"><div id="next">Point at the object, then move slowly around it.</div></div>
-  <div class="pill" style="padding:4px"><svg id="dome" viewBox="-110 -110 220 220"></svg></div>
+  <div class="pill" style="padding:4px"><svg id="dome" viewBox="-124 -124 248 248"></svg></div>
  </div>
  <button id="done">✓ Done</button>
  <div id="fin"><h2>✓ Capture done</h2><p id="finTxt">Sending the last photos…</p>
@@ -320,7 +320,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
  <div class="bottom">
   <div id="msg"></div><div id="autoTxt" style="font-size:12px;color:#aab;min-height:16px;margin-bottom:6px"></div>
   <div class="modes" id="goal"><button data-s="360" class="on">All round</button><button data-s="180">Half</button><button data-s="90">Front only</button></div>
-  <div class="modes"><button data-m="outside" class="on">Outside</button><button data-m="detail">Close-up</button><button data-m="inside">Inside</button></div>
+  <div class="modes"><button data-m="outside" class="on">Outside</button><button data-m="detail">Close-up</button><button data-m="inside">Inside</button><button data-m="under">Underneath</button></div>
   <div class="ctl">
    <div class="tog"><button id="auto" class="sw on" aria-label="Auto shoot"></button>Auto shoot</div>
    <button id="shutter" aria-label="Take photo"></button>
@@ -398,10 +398,11 @@ $('cam').onchange=e=>{sendFiles(e.target.files);e.target.value=''};$('gal').onch
 function arc(r0,r1,a0,a1){const p=(r,a)=>[r*Math.sin(a*Math.PI/180),-r*Math.cos(a*Math.PI/180)];
  const [x0,y0]=p(r1,a0),[x1,y1]=p(r1,a1),[x2,y2]=p(r0,a1),[x3,y3]=p(r0,a0);const l=(a1-a0)>180?1:0;
  return `M${x0},${y0}A${r1},${r1} 0 ${l} 1 ${x1},${y1}L${x2},${y2}A${r0},${r0} 0 ${l} 0 ${x3},${y3}Z`}
-function drawDome(s){const g=[];const radii=[[70,100],[38,68],[0,36]];
+function drawDome(s){const g=[];const radii=[[70,100],[38,68],[0,36],[105,122]];
+ // outer blue ring (only when the object has an underside to capture): looking up at the base
  s.dome.forEach((b,i)=>{const n=b.sectors.length;b.sectors.forEach((c,k)=>{
-  const on=!b.active||b.active[k];const col=!on?'#121418':c>=2?'#c8ff00':c==1?'#7a9a00':'#2a2f37';g.push(`<path d="${arc(radii[i][0],radii[i][1],k*360/n+1,(k+1)*360/n-1)}" fill="${col}"/>`)})});
- if(s.last){const el=Math.max(-10,Math.min(90,s.last.el));const r=el<25?85:el<55?53:18;const a=s.last.az*Math.PI/180;
+  const on=!b.active||b.active[k];const col=!on?'#121418':b.under?(c>=2?'#4fb3ff':c==1?'#2f6fa8':'#1d2a3a'):c>=2?'#c8ff00':c==1?'#7a9a00':'#2a2f37';g.push(`<path d="${arc(radii[i][0],radii[i][1],k*360/n+1,(k+1)*360/n-1)}" fill="${col}"/>`)})});
+ if(s.last){const el=Math.min(90,s.last.el);const r=el<-10&&s.dome.length>3?113:el<25?85:el<55?53:18;const a=s.last.az*Math.PI/180;
   g.push(`<circle cx="${r*Math.sin(a)}" cy="${-r*Math.cos(a)}" r="10" fill="#fff" stroke="#111" stroke-width="3"/>`)}
  $('dome').innerHTML=g.join('')}
 async function poll(){try{const r=await fetch('/status?t='+T);const s=await r.json();

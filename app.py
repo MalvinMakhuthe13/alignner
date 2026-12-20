@@ -1551,13 +1551,50 @@ def shot_angle_panel(paths) -> None:
     angs = ss.setdefault("angle_deg", {})
     st.markdown("**Where was each photo shot from?**")
     st.caption(ANGLE_HELP)
+    from src.line_up_groups import fill_angles, line_up_groups
+    groups = [g for g in (ss.get("angle_groups") or []) if set(g.paths) <= set(paths)]
+    auto = ss.setdefault("angle_auto", {})
+    g1_, g2_ = st.columns([1, 3])
+    if g1_.button("🔗 Fill in from the line-up", key="angle_groups_go",
+                  help="Lines up the photos that can be lined up, in groups. Give one photo in each group its "
+                       "angle and the rest of that group get theirs from the line-up."):
+        bar_ = st.progress(0.0)
+        rec_ = ss.get("rec")
+
+        def make_sfm():
+            return IncrementalSfM(detector=p["detector"], max_features=p["max_features"], ratio=p["ratio"],
+                                  min_inliers=p["min_inliers"], exhaustive_limit=exhaustive_limit,
+                                  sequential_window=window, focal_px=focal or None,
+                                  affine={"Auto": "auto", "On": True, "Off": False}[wide],
+                                  per_image_lens={"Auto": "auto", "On": True, "Off": False}[mixed])
+        groups = line_up_groups(paths, make_sfm, progress=lambda f, m: bar_.progress(min(1.0, f), m), first=rec_)
+        ss["angle_groups"] = groups
+        for x in list(auto):                       # angles filled from an earlier line-up go
+            if angs.get(x) == auto[x]:
+                angs.pop(x, None)
+        auto.clear()
+        st.rerun()
+    if groups:
+        grouped = {x for g in groups for x in g.paths}
+        alone = [Path(x).name for x in paths if x not in grouped]
+        g2_.caption("The photos line up in " + (f"{len(groups)} groups" if len(groups) > 1 else "one group") + ": "
+                    + " · ".join(f"**{k + 1}** " + ", ".join(Path(x).name for x in g.paths) for k, g in enumerate(groups))
+                    + ". Give one photo in each group its angle (the front, the side or the rear) and the rest "
+                      "of that group are filled in. Check them below."
+                    + (f" In no group, so give it its angle yourself: {', '.join(alone)}." if alone else ""))
+    else:
+        g2_.caption("Lining the photos up finds groups that go together (the front in one, the side and rear in "
+                    "another). Then you give one photo per group its angle and Alignner fills in the rest.")
+    group_of = {x: k + 1 for k, g in enumerate(groups) for x in g.paths}
     rows = []
     for x, n in zip(paths, names):
         rows.append({"Photo": n, "Selected": "✓" if x in drawn else "—",
-                     "Kind": kinds.get(x, "Full shot"), "Angle (°)": angs.get(x)})
+                     "Kind": kinds.get(x, "Full shot"), "Angle (°)": angs.get(x),
+                     "Angle from": (f"line-up, group {group_of[x]}" if x in auto and angs.get(x) == auto[x]
+                                    else "you" if x in angs else "") if groups else ("you" if x in angs else "")})
     ed = st.data_editor(
         rows, key="angle_table", hide_index=True, **FULL,
-        disabled=["Photo", "Selected"],
+        disabled=["Photo", "Selected", "Angle from"],
         column_config={
             "Kind": st.column_config.SelectboxColumn(options=["Full shot", "Close-up", "Leave out"], required=True,
                                                      help="Full shot: the whole object. Close-up: a part (a "
@@ -1569,6 +1606,17 @@ def shot_angle_panel(paths) -> None:
             angs[x] = float(r["Angle (°)"])
         else:
             angs.pop(x, None)
+    if groups:                                     # one given angle per group places the rest
+        given = {x: a_ for x, a_ in angs.items() if x in set(paths) and not (x in auto and a_ == auto[x])}
+        filled = fill_angles(groups, given)
+        new_auto = {x: a_ for x, a_ in filled.items() if x not in given}
+        if new_auto != {x: a_ for x, a_ in auto.items() if x not in given}:
+            for x in auto:
+                if x not in given:
+                    angs.pop(x, None)
+            angs.update(new_auto)
+            auto.clear(); auto.update(new_auto)
+            st.rerun()
     full = [x for x in paths if kinds.get(x) == "Full shot"]
     close = [x for x in paths if kinds.get(x) == "Close-up"]
     cboxes = ss.setdefault("closeup_boxes", {})
@@ -2167,18 +2215,24 @@ t_live, t_in, t_align, t_inspect, t_scene, t_export, t_splat, t_clean = st.tabs(
 
 def _dome_figure(stt):
     fig = go.Figure()
-    radii = [(0.62, 1.0), (0.3, 0.6), (0.0, 0.28)]
+    under = len(stt["dome"]) > 3                    # outer blue ring: underneath, looking up at the base
+    radii = [(0.62, 1.0), (0.3, 0.6), (0.0, 0.28), (1.04, 1.24)]
+    top = 1.24 if under else 1.0
     for (r0, r1), band in zip(radii, stt["dome"]):
         n = len(band["sectors"])
+        on, half, off = ("#4fb3ff", "#2f6fa8", "#1d2a3a") if band.get("under") else ("#c8ff00", "#7a9a00", "#2a2f37")
         fig.add_trace(go.Barpolar(
-            r=[r1 - r0] * n, base=[r0] * n, theta=[(k + 0.5) * 360 / n for k in range(n)], width=[360 / n - 2] * n,
-            marker_color=["#121418" if not a else "#c8ff00" if c >= 2 else "#7a9a00" if c == 1 else "#2a2f37"
+            r=[(r1 - r0) / top] * n, base=[r0 / top] * n, theta=[(k + 0.5) * 360 / n for k in range(n)],
+            width=[360 / n - 2] * n,
+            marker_color=["#121418" if not a else on if c >= 2 else half if c == 1 else off
                           for c, a in zip(band["sectors"], band.get("active") or [True] * n)],
-            hovertext=[f"{band['lo']:.0f}–{band['hi']:.0f}° up · {c} photo(s)" for c in band["sectors"]],
+            hovertext=[("underneath" if band.get("under") else f"{band['lo']:.0f}–{band['hi']:.0f}° up")
+                       + f" · {c} photo(s)" for c in band["sectors"]],
             hoverinfo="text", showlegend=False))
     if stt.get("last"):
         el = stt["last"]["el"]
-        fig.add_trace(go.Scatterpolar(r=[0.81 if el < 25 else 0.45 if el < 55 else 0.14], theta=[stt["last"]["az"]],
+        r = 1.14 if (under and el < -10) else 0.81 if el < 25 else 0.45 if el < 55 else 0.14
+        fig.add_trace(go.Scatterpolar(r=[r / top], theta=[stt["last"]["az"]],
                                       mode="markers", marker=dict(size=13, color="white", line=dict(color="#111", width=2)),
                                       hoverinfo="skip", showlegend=False))
     fig.update_layout(polar=dict(bgcolor="rgba(0,0,0,0)", radialaxis=dict(visible=False, range=[0, 1]),
@@ -2202,6 +2256,10 @@ with t_live:
                              "on the phone too.")
         has_inside = c1.toggle("Object has an inside to capture", False,
                                help="Bags, caps, cups, boxes, car interiors: adds an Inside pass to the score.")
+        has_under = c1.toggle("Object has an underside to capture", False,
+                              help="Shoes, products, anything whose base should show: adds an Underneath ring to "
+                                   "the dome and the score. Prop the object up (a glass or a stand) rather than "
+                                   "turning it over, so the background still matches.")
         reach = c1.radio("Phone connects over", ["Same Wi-Fi", "Anywhere (mobile data)"], horizontal=True,
                          help="Anywhere: the phone reaches this computer over the internet through a free, "
                               "temporary Cloudflare link (no account). Photos go straight to this computer; "
@@ -2210,7 +2268,7 @@ with t_live:
             from src.live import LiveCapture
             from src.capture_server import CaptureServer
             tmp = Path(tempfile.mkdtemp(prefix="alignner_live_"))
-            sess = LiveCapture(str(tmp / "input"), has_inside=has_inside,
+            sess = LiveCapture(str(tmp / "input"), has_inside=has_inside, has_under=has_under,
                                span={"All": 360, "Hal": 180, "Fro": 90}[goal[:3]])
             anywhere = reach.startswith("Anywhere")
             host = "127.0.0.1" if anywhere else "0.0.0.0"     # anywhere: only the tunnel can reach it
@@ -2230,7 +2288,8 @@ with t_live:
             ss["live_server"] = srv; ss["live_dir"] = str(tmp); ss.pop("live_msg", None)
             st.rerun()
         c2.caption("Tip: walk round the object in small steps (about 15° each), keep it centred, then do a "
-                   "lower and a higher ring. Use Close-up for dark or plain parts and Inside for openings.")
+                   "lower and a higher ring. Use Close-up for dark or plain parts, Inside for openings and "
+                   "Underneath for the base.")
     else:
         sess = srv.session
         c1, c2 = st.columns([1, 2])
@@ -2271,7 +2330,8 @@ with t_live:
             d1, d2 = st.columns([1, 1.4])
             with d1:
                 st.plotly_chart(_dome_figure(stt), key="live_dome", **FULL)
-                st.caption("Seen from above: outer ring low, centre top. Bright = 2+ sharp photos, white dot = last photo.")
+                st.caption("Seen from above: outer ring low, centre top, blue outer ring underneath (if asked for). "
+                           "Bright = 2+ sharp photos, white dot = last photo.")
                 st.dataframe([{"Part": k.capitalize(), "Done": f"{v['value']:.0%}", "Weight": v["weight"]}
                               for k, v in stt["parts"].items()], hide_index=True, **FULL)
             with d2:
@@ -2553,7 +2613,8 @@ with t_align:
                            "Add photos in between, or leave them out and align again. For a few photos far apart "
                            "(a walk round a car, a turntable), turn on *Place photos by their shot angle*, select "
                            "the object on each photo with the box, lasso or brush, and every photo is placed; the "
-                           "photos stay whole.")
+                           "photos stay whole. There, *Fill in from the line-up* splits the photos into the groups "
+                           "that line up, so you give one angle per group, not one per photo.")
             with st.expander("Alignment log"):
                 st.code("\n".join(rec.log) or "—")
             diag_dir = Path(ss["workdir"]) / "diagnostics"
@@ -2638,6 +2699,34 @@ with t_scene:
                     log.append(f"Georeferenced from {info['images_with_gps']} GPS photos · fit {info['rms_m']:.2f} m RMS")
                 except ValueError as e:
                     st.error(str(e))
+            st.markdown("**Real size from the scale sheet**")
+            st.caption("Print the sheet at 100% (check its line measures 100 mm), lay it flat next to the object "
+                       "on the same surface, and shoot so it shows in several photos. Alignner finds its markers, "
+                       "puts the model in metres standing on that surface, and measures the object.")
+            from src import measure as MS
+            st.download_button("⬇️ Scale sheet (A4 PDF)", MS.sheet_pdf(), "alignner_scale_sheet.pdf",
+                               "application/pdf", key="scale_sheet_pdf")
+            if st.button("📏 Find the sheet and measure", key="measure_sheet"):
+                bar = st.progress(0.0)
+                try:
+                    m = MS.scale_from_sheet(rec, progress=lambda f, msg: bar.progress(min(1.0, f), msg))
+                    ss["measurement"] = m
+                    log.append(m.summary())
+                except MS.SheetNotFound as e:
+                    st.error(str(e))
+                bar.empty()
+            m = ss.get("measurement")
+            if m is not None and any(m.summary() in x for x in log):
+                if m.length_cm is not None:
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Length", f"{m.length_cm:.1f} cm"); c2.metric("Width", f"{m.width_cm:.1f} cm")
+                    c3.metric("Height", f"{m.height_cm:.1f} cm")
+                else:
+                    st.info("The model is now in metres, but too few points stand above the sheet's surface to "
+                            "measure the object. Build the dense cloud, or add photos of the object.")
+                st.caption(f"Sheet seen in {m.photos_with_sheet} photos, {m.markers} of 4 markers, fit error "
+                           f"{m.error_mm:.1f} mm. Sizes come from the sparse points, from the 1st to the 99th "
+                           "percentile, so very thin parts can come out slightly short.")
         with b:
             st.markdown("**Define distance**")
             reg = rec.registered_views

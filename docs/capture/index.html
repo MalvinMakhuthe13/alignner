@@ -46,15 +46,23 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
 #done{position:absolute;z-index:4;right:12px;top:calc(96px + env(safe-area-inset-top));box-shadow:0 2px 10px #0008;background:#fff;color:#111;border:0;border-radius:22px;padding:11px 18px;font-weight:800;font-size:15px}
 #fin{display:none;position:absolute;z-index:6;inset:0;background:#0d0f12;padding:calc(40px + env(safe-area-inset-top)) 22px;text-align:center}
 #fin h2{color:#c8ff00;margin:.2em 0}#fin p{color:#cfd3d8}#fin button{margin-top:18px;padding:14px 20px;border-radius:12px;border:1px solid #2b313a;background:#1b2027;color:#e8eaed;font-weight:600}
+#path{position:absolute;left:10px;right:10px;bottom:calc(178px + env(safe-area-inset-bottom));pointer-events:none;background:#0d0f12b3;border-radius:12px;padding:6px 8px 2px}
+#path:empty,#path.off{display:none}
+#pathTxt{font-weight:700;font-size:14px;text-shadow:0 1px 3px #000;margin-bottom:3px;display:flex;justify-content:space-between;gap:8px}
+#pathTxt span:last-child{color:var(--a)}
+#hgt{position:absolute;left:10px;top:42%;transform:translateY(-50%);pointer-events:none;text-align:center;font-size:12px;font-weight:700;background:#0d0f12b3;border-radius:12px;padding:6px 4px}
+#hgt:empty{display:none}
 #start{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:var(--bg);padding:24px;text-align:center}
 #start button{padding:16px 26px;border-radius:14px;border:0;background:var(--a);color:#111;font-weight:800;font-size:17px}
 </style></head><body>
 <div id="wrap">
  <video id="v" playsinline muted autoplay></video><div id="flash"></div><div id="steady"></div>
+ <div id="hgt"></div>
+ <div id="path"><div id="pathTxt"><span></span><span></span></div><div id="pathBar"></div></div>
  <div class="top">
   <div class="pill"><div id="score">–</div><div id="grade">offline</div></div>
   <div class="pill" style="flex:1"><div id="next">Point at the object, then move slowly around it.</div><div id="link"></div></div>
-  <div class="pill" style="padding:4px"><svg id="dome" viewBox="-110 -110 220 220"></svg></div>
+  <div class="pill" style="padding:4px"><svg id="dome" viewBox="-124 -124 248 248"></svg></div>
  </div>
  <div id="menu"><button id="mSession">Session</button></div>
  <button id="done">✓ Done</button>
@@ -63,7 +71,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;backgrou
   <button id="more">Keep shooting</button></div>
  <div class="bottom">
   <div id="msg"></div><div id="autoTxt" style="font-size:12px;color:#aab;min-height:16px;margin-bottom:6px"></div>
-  <div class="modes"><button data-m="outside" class="on">Outside</button><button data-m="detail">Close-up</button><button data-m="inside">Inside</button></div>
+  <div class="modes"><button data-m="outside" class="on">Outside</button><button data-m="detail">Close-up</button><button data-m="inside">Inside</button><button data-m="under">Underneath</button></div>
   <div class="ctl">
    <div class="tog"><button id="auto" class="sw on" aria-label="Auto shoot"></button>Auto shoot</div>
    <button id="shutter" aria-label="Take photo"></button>
@@ -121,8 +129,12 @@ async function sensors(){try{if(window.DeviceOrientationEvent&&DeviceOrientation
  await DeviceOrientationEvent.requestPermission()}catch(e){}
  addEventListener('deviceorientationabsolute',onOri);addEventListener('deviceorientation',onOri)}
 function localDome(a){const bands=[[-10,25,12],[25,55,12],[55,90.1,6]].map(([lo,hi,n])=>({lo,hi,sectors:Array(n).fill(0)}));
+ // Underneath photos (phone tilted to look up at the base) fill a fourth, outer ring
+ if(a.some(p=>p.mode==='under'))bands.push({lo:-90,hi:-10,sectors:Array(6).fill(0),under:true});
  let last=null;for(const p of a){if(p.heading==null||p.mode==='inside')continue;if(head0==null)head0=p.heading;
-  const az=((p.heading-head0)%360+360)%360;const el=p.tilt==null?35:Math.max(-10,Math.min(89,90-p.tilt));
+  const az=((p.heading-head0)%360+360)%360;
+  if(p.mode==='under'){const u=bands[3];u.sectors[Math.floor(az/60)%6]++;last={az,el:-45};continue}
+  const el=p.tilt==null?35:Math.max(-10,Math.min(89,90-p.tilt));
   for(const b of bands)if(el>=b.lo&&el<b.hi){b.sectors[Math.floor(az/(360/b.sectors.length))%b.sectors.length]++;break}
   last={az,el}}return {dome:bands,last}}
 // ───────────── sending: oldest first, retries forever, the computer ignores duplicates
@@ -132,7 +144,7 @@ async function pump(){if(sending||!SERVER||!sessionOk)return;sending=true;
   for(const p of a){const r=await fetch(`${SERVER}/upload?t=${TOKEN}&mode=${p.mode}&id=${p.id}`,{method:'POST',body:p.blob});
    if(r.status===403){sessionOk=false;msg('That session has ended — scan a new QR code to send the waiting photos','bad');break}
    const j=await r.json();if(!r.ok){msg(j.error||'Upload failed','bad');p.sent=true;p.error=j.error;await put(p);continue}
-   p.sent=true;p.blob=null;await put(p);online=true;
+   p.sent=true;p.blob=null;await put(p);online=true;if(j.index!=null)idxHead[j.index]=p.heading;
    msg(j.issues&&j.issues.length?('Photo '+(j.index+1)+': '+j.issues[0]):('Photo '+(j.index+1)+' ✓ on the computer'),j.issues&&j.issues.length?'bad':'good');
    counts()}
  }catch(e){online=false}
@@ -186,16 +198,61 @@ function loop(){const now=performance.now();
 function arc(r0,r1,a0,a1){const p=(r,a)=>[r*Math.sin(a*Math.PI/180),-r*Math.cos(a*Math.PI/180)];
  const [x0,y0]=p(r1,a0),[x1,y1]=p(r1,a1),[x2,y2]=p(r0,a1),[x3,y3]=p(r0,a0);const l=(a1-a0)>180?1:0;
  return `M${x0},${y0}A${r1},${r1} 0 ${l} 1 ${x1},${y1}L${x2},${y2}A${r0},${r0} 0 ${l} 0 ${x3},${y3}Z`}
-function drawDome(s){const g=[];const radii=[[70,100],[38,68],[0,36]];
+function drawDome(s){const g=[];const radii=[[70,100],[38,68],[0,36],[105,122]];
+ // outer blue ring (only when the object has an underside to capture): looking up at the base
  s.dome.forEach((b,i)=>{const n=b.sectors.length;b.sectors.forEach((c,k)=>{
-  const on=!b.active||b.active[k];const col=!on?'#121418':c>=2?'#c8ff00':c==1?'#7a9a00':'#2a2f37';g.push(`<path d="${arc(radii[i][0],radii[i][1],k*360/n+1,(k+1)*360/n-1)}" fill="${col}"/>`)})});
- if(s.last){const el=Math.max(-10,Math.min(90,s.last.el));const r=el<25?85:el<55?53:18;const a=s.last.az*Math.PI/180;
+  const on=!b.active||b.active[k];const col=!on?'#121418':b.under?(c>=2?'#4fb3ff':c==1?'#2f6fa8':'#1d2a3a'):c>=2?'#c8ff00':c==1?'#7a9a00':'#2a2f37';g.push(`<path d="${arc(radii[i][0],radii[i][1],k*360/n+1,(k+1)*360/n-1)}" fill="${col}"/>`)})});
+ if(s.last){const el=Math.min(90,s.last.el);const r=el<-10&&s.dome.length>3?113:el<25?85:el<55?53:18;const a=s.last.az*Math.PI/180;
   g.push(`<circle cx="${r*Math.sin(a)}" cy="${-r*Math.cos(a)}" r="10" fill="#fff" stroke="#111" stroke-width="3"/>`)}
  $('dome').innerHTML=g.join('')}
+// ───────────── path over the camera view: the ring to work on, where you are on it, the next gap
+// and a height gauge. Rings and gaps come from the computer's re-align; between updates the
+// compass moves your marker (walking right round the object turns the phone left, so the
+// azimuth goes up as the heading goes down) and the tilt gives your height.
+let idxHead={},lastStatus2=null;
+// ---- path overlay (pure)
+const BAND_COL=(c,under,on)=>!on?'#121418':under?(c>=2?'#4fb3ff':c==1?'#2f6fa8':'#1d2a3a'):(c>=2?'#c8ff00':c==1?'#7a9a00':'#2a2f37');
+function liveAz(last,headNow,headThen){if(!last)return null;if(headNow==null||headThen==null)return last.az;
+ return ((last.az-(headNow-headThen))%360+360)%360}
+function pathText(ring,nextAz,azNow){if(!ring)return['Coverage complete',''];
+ const n=ring.sectors.length;let go='';
+ if(nextAz!=null&&azNow!=null){const d=((nextAz-azNow+540)%360)-180;
+  go=Math.abs(d)<=180/n?'Shoot here':(d>0?'Go right ':'Go left ')+Math.round(Math.abs(d))+'°'}
+ else if(nextAz==null)go='Ring filled';
+ return[`${ring.name} ${ring.pct}%`,go]}
+function pathSvg(ring,nextAz,azNow,W){if(!ring)return'';const n=ring.sectors.length,sw=W/n,g=[];
+ ring.sectors.forEach((c,k)=>{const on=!ring.active||ring.active[k];
+  g.push(`<rect x="${(k*sw+1).toFixed(1)}" y="13" width="${(sw-2).toFixed(1)}" height="20" rx="4" fill="${BAND_COL(c,ring.under,on)}"/>`)});
+ if(nextAz!=null){const k=Math.floor(nextAz/(360/n))%n;
+  g.push(`<rect x="${(k*sw+1).toFixed(1)}" y="11" width="${(sw-2).toFixed(1)}" height="24" rx="5" fill="none" stroke="#fff" stroke-width="2.5" stroke-dasharray="5 3"/>`)}
+ if(azNow!=null){const x=(azNow/360*W).toFixed(1);
+  g.push(`<path d="M${x-8},0 L${+x+8},0 L${x},10 Z" fill="#fff"/><rect x="${x-1.5}" y="10" width="3" height="27" fill="#fff"/>`)}
+ return `<svg viewBox="0 0 ${W} 38" width="100%" height="38">${g.join('')}</svg>`}
+function hgtSvg(rings,target,elNow){if(!rings||!rings.length)return'';const H=170,W=52,top=90,bot=rings.some(r=>r.under)?-60:-15;
+ const LAB={'Low ring':'Low','Middle ring':'Mid','Top ring':'Top','Underneath':'Base'};
+ const y=e=>((top-Math.max(bot,Math.min(top,e)))/(top-bot)*H);const g=[];
+ rings.forEach(r=>{const on=r.band===target;const y0=y(r.hi),y1=y(r.lo);
+  const done=r.pct>=80;
+  g.push(`<rect x="4" y="${(y0+1).toFixed(1)}" width="${W-8}" height="${(y1-y0-2).toFixed(1)}" rx="5" fill="${done?(r.under?'#2f6fa8':'#7a9a00'):(r.under?'#1d2a3a':'#3a414c')}" ${on?'stroke="#c8ff00" stroke-width="3"':''}/>`);
+  g.push(`<text x="${W/2}" y="${((y0+y1)/2+4).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" fill="${on?'#c8ff00':'#e8eaed'}">${LAB[r.name]||''}</text>`)});
+ let hint='';
+ if(elNow!=null){const yy=y(elNow);g.push(`<path d="M0,${(yy-7).toFixed(1)} L10,${yy.toFixed(1)} L0,${(yy+7).toFixed(1)} Z" fill="#fff"/><path d="M${W},${(yy-7).toFixed(1)} L${W-10},${yy.toFixed(1)} L${W},${(yy+7).toFixed(1)} Z" fill="#fff"/>`);
+  const t=rings.find(r=>r.band===target);if(t)hint=elNow<t.lo?'↑ higher':elNow>=t.hi?'↓ lower':'height ✓'}
+ return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${g.join('')}</svg><div>${hint}</div>`}
+// ---- end path overlay
+function drawPath(){const s=lastStatus2;const p=s&&s.path;
+ const ring=p&&p.target!=null?p.rings.find(r=>r.band===p.target):null;
+ const last=s&&s.last;const azNow=liveAz(last,heading,last?idxHead[last.i]:null);
+ const elNow=tilt==null?null:Math.max(-80,Math.min(89,90-tilt));
+ const [a,b]=p?pathText(ring,p.next_az,azNow):['',''];
+ const t=$('pathTxt').children;t[0].textContent=a;t[1].textContent=b;$('path').classList.toggle('off',!p);
+ $('pathBar').innerHTML=p?pathSvg(ring,p.next_az,azNow,Math.max(200,$('path').clientWidth)):'';
+ $('hgt').innerHTML=p?hgtSvg(p.rings,p.target,elNow):''}
+setInterval(drawPath,250);
 async function poll(){let s=null;
  if(SERVER&&sessionOk){try{const r=await fetch(`${SERVER}/status?t=${TOKEN}`);if(r.status===403){sessionOk=false}else{s=await r.json();online=true}}catch(e){online=false}}
  const a=await counts();
- if(s){$('score').textContent=s.score;$('grade').textContent=s.solving?'updating…':`${s.placed}/${s.photos} placed`;$('next').textContent=s.next;drawDome(s);maybePause(s)}
+ if(s){lastStatus2=s;$('score').textContent=s.score;$('grade').textContent=s.solving?'updating…':`${s.placed}/${s.photos} placed`;$('next').textContent=s.next;drawDome(s);maybePause(s)}
  else{const d=localDome(a);drawDome(d);$('score').textContent='–';$('grade').textContent='offline';
   const filled=d.dome[0].sectors.concat(d.dome[1].sectors).filter(c=>c).length;
   $('next').textContent=taken<3?'Move slowly round the object; photos take themselves.':

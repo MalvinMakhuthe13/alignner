@@ -355,6 +355,10 @@ class IncrementalSfM:
         s = min(1.0, self.feature_max_side / max(h, w))
         small = cv2.resize(img, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else img
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        if np.median(gray) < 60:
+            # dark photo (dim room, black backdrop): lift local contrast so the detector
+            # finds the faint texture that's there. Photos in normal light are left as they are.
+            gray = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
         fmask = None
         if mask is not None:
             fm = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST) if s < 1 else mask
