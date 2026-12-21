@@ -36,6 +36,8 @@ import shutil
 import struct
 import copy
 import os
+import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -202,6 +204,59 @@ def exif_focal_px(path: str, width: int, height: int) -> Optional[float]:
     except Exception:  # noqa: BLE001 - EXIF is best effort
         return None
     return None
+
+
+def _as_f32(d: np.ndarray) -> np.ndarray:
+    """Descriptors as FLANN wants them. Big sets keep RootSIFT in one byte per number
+    (value x 255): back to 0..1 floats here, so every distance means the same."""
+    if d.dtype == np.uint8:
+        return d.astype(np.float32) * np.float32(1.0 / 255.0)
+    return np.ascontiguousarray(d, dtype=np.float32)
+
+
+class _IndexCache:
+    """FLANN indexes for matching, built when a pair first needs them and dropped
+    (oldest first) when more than `keep` are held. Each entry is (index, the photo's
+    descriptors as float32).
+
+    An index holds its own copy of the photo's descriptors plus its trees, about
+    1.5x their size. Built for every photo up front, 714 phone photos with 16,000
+    features each needed about 9 GB for the indexes alone, on top of 6 GB of
+    descriptors: home PCs ran out of memory right after the features step and the
+    line-up seemed to stop. Each index is built from its own fixed seed, so the
+    result doesn't depend on which worker thread builds it, or when."""
+
+    def __init__(self, descriptors: Dict[int, np.ndarray], keep: int):
+        self._src, self.keep = descriptors, max(2, int(keep))
+        self._held: "OrderedDict[int, tuple]" = OrderedDict()
+        self._lock = threading.Lock()
+        self._building: Dict[int, threading.Lock] = {}
+        self.built = 0
+
+    def __getitem__(self, k: int):
+        with self._lock:
+            if k in self._held:
+                self._held.move_to_end(k)
+                return self._held[k]
+            gate = self._building.setdefault(k, threading.Lock())
+        with gate:                                  # one thread builds it, the others wait for it
+            with self._lock:
+                if k in self._held:
+                    self._held.move_to_end(k)
+                    return self._held[k]
+            d = _as_f32(self._src[k])
+            cv2.setRNGSeed(7919 + k)
+            entry = (cv2.flann_Index(d, dict(algorithm=1, trees=4)), d)
+            with self._lock:
+                self._held[k] = entry
+                self.built += 1
+                while len(self._held) > self.keep:
+                    self._held.popitem(last=False)
+                self._building.pop(k, None)
+            return entry
+
+    def __len__(self) -> int:
+        return len(self._held)
 
 
 # ─────────────────────────────────────────────────────────────── the pipeline
@@ -381,6 +436,9 @@ class IncrementalSfM:
             # RootSIFT: noticeably better matching for the same cost
             desc = desc / (np.abs(desc).sum(axis=1, keepdims=True) + 1e-7)
             desc = np.sqrt(desc).astype(np.float32)
+            if getattr(self, "_compact", False):
+                # big set: one byte per number instead of four (0..1 kept in steps of 1/255)
+                desc = np.clip(np.rint(desc * 255.0), 0, 255).astype(np.uint8)
         pts = np.array([kp.pt for kp in kps], dtype=np.float64) / s
         ix = np.clip(pts[:, 0].round().astype(int), 0, w - 1)
         iy = np.clip(pts[:, 1].round().astype(int), 0, h - 1)
@@ -507,11 +565,18 @@ class IncrementalSfM:
                 if i + d < n:
                     pairs.add((i, i + d))
         if views is not None:
+            self._p(0.15, f"Finding which of the {n} photos look alike, to choose the pairs to match…")
             for i, j in self.retrieval_pairs(views, k=self.retrieval_k):
                 pairs.add((min(i, j), max(i, j)))
         return sorted(pairs)
 
     retrieval_k = 20
+    # Matching indexes (one per photo, about 1.5x its features) are built up front while
+    # all of them fit in index_memory (every set up to ~130 photos at 16,000 features, the
+    # shoe set's wide-angle retry included); bigger sets build them as the pairs need them
+    # and keep only index_memory_kept of the most recent.
+    index_memory = 2.0e9
+    index_memory_kept = 1.0e9
 
     def retrieval_pairs(self, views: List[View], k: int = 20, words: int = 512) -> List[Tuple[int, int]]:
         """
@@ -519,15 +584,15 @@ class IncrementalSfM:
         out of order, revisits and flyover strips still get matched.
         """
         rng = np.random.default_rng(0)
-        sample = np.concatenate([v.descriptors[rng.choice(len(v.descriptors), min(300, len(v.descriptors)), replace=False)]
-                                 for v in views]).astype(np.float32)
+        sample = np.concatenate([_as_f32(v.descriptors[rng.choice(len(v.descriptors), min(300, len(v.descriptors)), replace=False)])
+                                 for v in views])
         words = int(min(words, max(16, len(sample) // 20)))
         crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1e-3)
         _, _, centers = cv2.kmeans(sample, words, None, crit, 1, cv2.KMEANS_PP_CENTERS)
         index = cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=16))
         hist = np.zeros((len(views), words), np.float32)
         for n, v in enumerate(views):
-            ms = index.match(v.descriptors.astype(np.float32), centers)
+            ms = index.match(_as_f32(v.descriptors), centers)
             np.add.at(hist[n], [m.trainIdx for m in ms], 1)
         df = (hist > 0).sum(0)
         idf = np.log(len(views) / np.maximum(df, 1))
@@ -743,9 +808,22 @@ class IncrementalSfM:
             import os
             from concurrent.futures import ThreadPoolExecutor
             used = sorted({k for pair in cand for k in pair})
-            desc = {k: np.ascontiguousarray(views[k].descriptors, dtype=np.float32) for k in used}
-            cv2.setRNGSeed(0)
-            index = {k: cv2.flann_Index(desc[k], dict(algorithm=1, trees=4)) for k in used}
+            # an index is about 1.5x its photo's descriptors as float32 (4 bytes a number)
+            per_index = 1.5 * sum(len(views[k].descriptors) * 128 * 4 for k in used) / max(1, len(used))
+            lazy = per_index * len(used) > self.index_memory
+            if lazy:
+                # big set: indexes built as the pairs need them, only the recent ones kept
+                entry = _IndexCache({k: views[k].descriptors for k in used},
+                                    max(32, int(self.index_memory_kept // max(1.0, per_index + per_index / 1.5))))
+                self._note(f"{len(used)} photos: matching indexes built as needed, at most {entry.keep} held "
+                           f"(all at once would take {per_index * len(used) / 1e9:.1f} GB)")
+            else:
+                self._p(0.15, f"Matching {len(cand)} pairs of photos…")
+                desc = {k: _as_f32(views[k].descriptors) for k in used}
+                cv2.setRNGSeed(0)
+                index = {k: cv2.flann_Index(desc[k], dict(algorithm=1, trees=4)) for k in used}
+                entry = {k: (index[k], desc[k]) for k in used}
+            self._p(0.15, f"Matching 0/{len(cand)} pairs")
 
             def work(pair):
                 try:
@@ -755,6 +833,9 @@ class IncrementalSfM:
 
             def work_cv(pair):
                 i, j = pair
+                # the two indexes first (building one draws random numbers), then the pair's seed
+                (ix_i, desc_i), (ix_j, desc_j) = entry[i], entry[j]
+                ix, desc = {i: ix_i, j: ix_j}, {i: desc_i, j: desc_j}
                 # each pair gets its own seed, so the result doesn't depend on which
                 # worker thread (and what it ran before) picks the pair up
                 cv2.setRNGSeed(1 + i * 100003 + j)
@@ -762,15 +843,15 @@ class IncrementalSfM:
                 if self.affine:
                     # one neighbour search from photo i into photo j serves both the first matching
                     # and the guided matching after it (it was searched twice, the slowest part)
-                    knn = index[j].knnSearch(desc[i], 8, params=dict(checks=64))
-                    mm = self._flann_matches_spatial(index[j], desc[i], index[i], desc[j], views[i].keypoints,
+                    knn = ix[j].knnSearch(desc[i], 8, params=dict(checks=64))
+                    mm = self._flann_matches_spatial(ix[j], desc[i], ix[i], desc[j], views[i].keypoints,
                                                      views[j].keypoints, knn=knn)
                 else:
-                    mm = self._flann_matches(index[j], desc[i], index[i], desc[j])
+                    mm = self._flann_matches(ix[j], desc[i], ix[i], desc[j])
                 g = self._verify_pair(cameras, views, i, j, mm)
                 if g is not None and self.guided:
                     try:
-                        g = self._guided(views, g, index, desc, knn_ij=knn)
+                        g = self._guided(views, g, ix, desc, knn_ij=knn)
                     except cv2.error:
                         pass                     # keep the pair as verified, without extra matches
                 return g
@@ -1292,7 +1373,7 @@ class IncrementalSfM:
         before_obs = sum(len(t.obs) for t in live)
         X = np.array([t.xyz for t in live])
         # one reference descriptor per track (its first observation)
-        ref = np.array([views[next(iter(t.obs))].descriptors[t.obs[next(iter(t.obs))]] for t in live], np.float32)
+        ref = np.array([_as_f32(views[next(iter(t.obs))].descriptors[t.obs[next(iter(t.obs))]][None])[0] for t in live], np.float32)
         added = 0
         for v in reg:
             cam = cams[v.camera_id]
@@ -1309,7 +1390,7 @@ class IncrementalSfM:
                 if not ok.any():
                     continue
                 dd = np.full(len(cand), np.inf)
-                dd[ok] = np.linalg.norm(v.descriptors[kk[ok]].astype(np.float32) - ref[cand[ok]], axis=1)
+                dd[ok] = np.linalg.norm(_as_f32(v.descriptors[kk[ok]]) - ref[cand[ok]], axis=1)
                 better = ok & (dd < best_d) & ~used[v.id][np.where(ok, kk, 0)]
                 best_d[better] = dd[better]; best_k[better] = kk[better]
             take = (best_k >= 0) & (best_d < max_desc)
@@ -1804,7 +1885,48 @@ class IncrementalSfM:
             t.color = np.median(np.array(cols), axis=0).astype(np.uint8)
 
     # -- run -------------------------------------------------------------------
+    # Every feature is kept in memory for matching. As float32 that's 512 bytes: 714 photos
+    # at 16,000 features each is 5.8 GB, more than a 16 GB PC has free with Alignner and a
+    # browser open, so the line-up slowed to a crawl after the features step. Sets whose
+    # features would pass feature_memory keep them in one byte per number (128 bytes a
+    # feature, 714 photos: 1.5 GB, all 16,000 kept); only sets too big even then (about
+    # 1,000+ photos at 16,000) get fewer features per photo.
+    feature_memory = 2.0e9
+
+    def _feature_plan(self, n: int) -> Tuple[bool, int]:
+        """(one byte per number?, features per photo) for a set of n photos."""
+        if self.detector_name == "orb" or n <= 0:
+            return False, self.max_features
+        if n * self.max_features * 128 * 4 <= self.feature_memory:
+            return False, self.max_features
+        cap = int(self.feature_memory // (n * 128)) // 500 * 500
+        return True, max(2000, min(self.max_features, cap))
+
+    def _feature_cap(self, n: int) -> int:
+        return self._feature_plan(n)[1]
+
     def run(self, paths: List[str]) -> Reconstruction:
+        """Align the photos (see _run_sets); big sets with compact features, and fewer
+        per photo only when even compact ones wouldn't fit."""
+        full = self.max_features
+        compact, cap = self._feature_plan(len(paths))
+        note = None
+        if compact:
+            gb = len(paths) * cap * 128 / 1e9
+            note = (f"{len(paths)} photos: features kept compact (one byte per number, about {gb:.1f} GB)"
+                    + (f", {cap:,} per photo instead of {full:,} so they fit in memory" if cap < full else
+                       f", all {full:,} per photo"))
+            self._p(0.0, note)
+        self.max_features, self._compact = cap, compact
+        try:
+            rec = self._run_sets(paths)
+        finally:
+            self.max_features, self._compact = full, False
+        if note:
+            rec.log.insert(0, note)
+        return rec
+
+    def _run_sets(self, paths: List[str]) -> Reconstruction:
         """Align the photos. With affine="auto", small sets (≤ 10 photos, usually
         far apart) use wide-angle (affine-simulated) features from the start;
         larger sets, edited-video frames included, retry with them only if more
