@@ -577,6 +577,10 @@ class IncrementalSfM:
     # and keep only index_memory_kept of the most recent.
     index_memory = 2.0e9
     index_memory_kept = 1.0e9
+    # Observations refined together in one bundle adjustment of all cameras (~2-3 KB each
+    # while it runs, so about 1.5 GB). Bigger models refine their best-seen points and
+    # triangulate the rest again from the refined cameras.
+    ba_max_obs = 600_000
 
     def retrieval_pairs(self, views: List[View], k: int = 20, words: int = 512) -> List[Tuple[int, int]]:
         """
@@ -1588,6 +1592,22 @@ class IncrementalSfM:
             # the poses just as well; the rest are re-triangulated afterwards
             pts.sort(key=lambda t: -len(t.obs))
             pts = pts[:max_points]
+        rest: List[Track] = []
+        n_obs = sum(len(t.obs) for t in pts)
+        if self.ba_max_obs and n_obs > self.ba_max_obs:
+            # Each observation costs ~2-3 KB during the refinement. A dense set (700 photos a
+            # second apart, points seen by dozens of photos) can have several million: the
+            # last minutes of the line-up needed more memory than a 16 GB PC has free. The
+            # points with the longest tracks pin every camera; the others (seen by fewer
+            # photos) are triangulated again from the refined cameras afterwards.
+            pts.sort(key=lambda t: -len(t.obs))
+            keep = int(np.searchsorted(np.cumsum([len(t.obs) for t in pts]), self.ba_max_obs, side="right"))
+            pts, rest = pts[:keep], pts[keep:]
+            if not getattr(self, "_said_ba_cap", False):
+                self._note(f"refinement: {n_obs:,} observations, the {keep:,} points seen by the most photos "
+                           f"refined together (up to {self.ba_max_obs:,} observations), the other "
+                           f"{len(rest):,} triangulated again from the refined cameras")
+                self._said_ba_cap = True
         cam_ids = sorted({views[v].camera_id for t in pts for v in t.obs if views[v].registered}) if refine_intrinsics else []
 
         vidx = {v.id: k for k, v in enumerate(free_views)}
@@ -1830,6 +1850,8 @@ class IncrementalSfM:
         for pi, t in enumerate(pts):
             t.xyz = X[pi].copy()
         after = float(np.sqrt(np.mean(res ** 2)))
+        if rest:
+            self.triangulate(cams, views, rest, only_new=False)
         logger.info(f"BA: {nv} views, {npt} points, {nc} cams, rms {before:.2f} → {after:.2f}px f={[round(cams[c].f) for c in cam_ids]} k={[round(cams[c].k,4) for c in cam_ids]}")
         if self._diagnostics is not None:
             self._diagnostics.bundle_adjust_event(npt, after)
@@ -2032,6 +2054,7 @@ class IncrementalSfM:
         cv2.setRNGSeed(0)
         self.log = []
         self._gauge = None
+        self._said_ba_cap = False
         if self.diagnostics_dir:
             self._diagnostics = TrackDiagnostics(self.diagnostics_dir, paths, self)
         else:
