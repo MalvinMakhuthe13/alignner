@@ -31,6 +31,7 @@ from src.video import smart_frames
 from src import ignore
 from src.sections import fmt_time
 from src.safe_names import short_stem
+from src.thumb_grid import thumb_b64, thumbs_for
 from src.splat_clean import read_splat_ply, write_splat_ply, clean_splats
 from typing import Optional
 
@@ -1020,7 +1021,7 @@ def _vt_to_inputs(paths, replace: bool) -> None:
             new.append(str(dst))
     ss["inputs"] = old + new
     thumbs = dict(ss.get("thumbs", {})) if old else {}
-    thumbs.update({p_: thumb_b64(p_) for p_ in new})
+    thumbs.update(thumbs_for(new))
     ss["thumbs"] = thumbs
     ss.pop("photo_boxes", None); ss.pop("pbox_cuts", None); ss.pop("frames_zip", None)
     for k_ in ("rec", "rec_aligned", "out_dir"):
@@ -1301,7 +1302,7 @@ def _adopt_video_splat(job) -> None:
     if paths:
         ss["inputs"] = paths
         ss["section_boxes"] = res.get("boxes") or {}
-        ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
+        ss["thumbs"] = thumbs_for(paths)
         ss["workdir"] = res["work_dir"]
         ss.pop("photo_boxes", None); ss.pop("pbox_cuts", None); ss.pop("frames_zip", None)
         for k_ in ("rec", "rec_aligned", "out_dir"):
@@ -1811,16 +1812,6 @@ def shot_angle_panel(paths) -> None:
                                     for r_ in res["closeup_cameras"]))
         if res.get("top") and Path(res["top"]).exists():
             st.image(res["top"], caption="From above: the shape, your cameras (green), mirrored ones (magenta)", width=420)
-
-
-def thumb_b64(path, w=240):
-    import base64
-    img = cv2.imread(path)
-    if img is None:
-        return ""
-    h = int(img.shape[0] * w / img.shape[1])
-    ok, buf = cv2.imencode(".jpg", cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 80])
-    return base64.b64encode(buf.tobytes()).decode() if ok else ""
 
 
 def zip_folder(folder: Path) -> bytes:
@@ -2394,7 +2385,7 @@ with t_live:
             srv.stop(); ss.pop("live_server", None)
             ss["inputs"] = paths
             ss["section_boxes"] = {p_: b_ for p_, b_ in section_boxes.items() if p_ in set(paths)}
-            ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
+            ss["thumbs"] = thumbs_for(paths)
             ss["workdir"] = ss["live_dir"]
             for k in ("rec", "rec_aligned", "out_dir", "dense", "object_masks", "object_points"):
                 ss.pop(k, None)
@@ -2471,7 +2462,7 @@ with t_in:
                 paths = sel.selected_paths
             ss["inputs"] = paths
             ss["section_boxes"] = {p_: b_ for p_, b_ in section_boxes.items() if p_ in set(paths)}
-            ss["thumbs"] = {p_: thumb_b64(p_) for p_ in paths}
+            ss["thumbs"] = thumbs_for(paths)
             ss["workdir"] = str(tmp)
             ss.pop("photo_boxes", None); ss.pop("pbox_cuts", None)
             for k in ("rec", "rec_aligned", "out_dir"):
@@ -2497,15 +2488,23 @@ with t_in:
                         z_.write(p_, Path(p_).name)
             ss["frames_zip"], ss["frames_zip_for"] = buf_.getvalue(), list(inputs)
             st.rerun()
-        cols = st.columns(6)
-        for i, path in enumerate(inputs):
+        # one block of at most 48 pictures: drawing all 714 kept the page busy for minutes
+        from src.thumb_grid import PER_PAGE, grid_html, page_slice, pages
+        n_pages = pages(len(inputs))
+        page = 1
+        if n_pages > 1:
+            page = st.number_input(f"Page (of {n_pages}, {PER_PAGE} photos each)", 1, n_pages, 1, key="thumb_page")
+        a_, b_ = page_slice(len(inputs), page)
+        if n_pages > 1:
+            st.caption(f"Photos {a_ + 1}–{b_} of {len(inputs)}")
+        items = []
+        for path in inputs[a_:b_]:
             name = Path(path).name
             info = q.get(name)
             cls = "" if not info else ("ok" if info.registered else "bad")
             badge = "" if not info else (f"✓ {info.observations}" if info.registered else "not placed")
-            cols[i % 6].markdown(f'<div class="thumb {cls}"><img src="data:image/jpeg;base64,{ss["thumbs"].get(path, "")}">'
-                                 f'<div class="name">{name}</div>{f"<div class=badge>{badge}</div>" if badge else ""}</div>',
-                                 unsafe_allow_html=True)
+            items.append((ss["thumbs"].get(path, ""), name, cls, badge))
+        st.markdown(grid_html(items), unsafe_allow_html=True)
 
 with t_align:
     inputs = ss.get("inputs", [])
