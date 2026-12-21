@@ -2054,6 +2054,8 @@ class IncrementalSfM:
         cv2.setRNGSeed(0)
         self.log = []
         self._gauge = None
+        from src.versions import library_versions
+        self._note(library_versions())
         self._said_ba_cap = False
         if self.diagnostics_dir:
             self._diagnostics = TrackDiagnostics(self.diagnostics_dir, paths, self)
