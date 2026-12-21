@@ -110,6 +110,8 @@ with st.sidebar:
     st.header("Preflight")
     use_selection = st.checkbox("Remove strong near-duplicates", value=False)
     review_threshold = st.slider("Flag blur below", 5.0, 80.0, 18.0, 1.0)
+    from src.versions import library_versions
+    st.caption(library_versions())
 
 ss = st.session_state
 def _is_local() -> bool:
