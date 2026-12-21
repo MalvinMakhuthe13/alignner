@@ -2143,7 +2143,34 @@ def err_color(e):
     return f"rgb({r},{g},60)"
 
 
+def _rec_key(rec):
+    """Changes whenever the model does: a new line-up (a new object) or a scene edit (each one is logged)."""
+    return id(rec), len(ss.get("scene_log", []))
+
+
+def rec_quality(rec):
+    """T.image_quality, worked out once per version of the model. It walks every point and
+    every photo: with 714 photos about 2 s, and every click ran it four times."""
+    hit = ss.get("_quality_cache")
+    if not hit or hit[0] != _rec_key(rec):
+        hit = (_rec_key(rec), T.image_quality(rec))
+        ss["_quality_cache"] = hit
+    return hit[1]
+
+
 def scene_figure(rec, show_cams=True, show_pts=True, max_pts=60000, pt_size=1.6, dense=None):
+    """The 3D view, made once per version of the model and choice of options (building it with
+    60,000 points took about a second, twice on every click)."""
+    key = (_rec_key(rec), show_cams, show_pts, max_pts, pt_size, id(dense))
+    figs = ss.setdefault("_figure_cache", {})
+    if key not in figs:
+        for k_ in [k_ for k_ in figs if k_[0] != key[0]]:
+            figs.pop(k_)                                  # an older model: drop its views
+        figs[key] = _scene_figure(rec, show_cams, show_pts, max_pts, pt_size, dense)
+    return figs[key]
+
+
+def _scene_figure(rec, show_cams=True, show_pts=True, max_pts=60000, pt_size=1.6, dense=None):
     fig = go.Figure()
     reg = rec.registered_views
     if show_pts and dense is not None and len(dense):
@@ -2164,7 +2191,7 @@ def scene_figure(rec, show_cams=True, show_pts=True, max_pts=60000, pt_size=1.6,
                                    marker=dict(size=pt_size, color=[f"rgb({r},{g},{b})" for r, g, b in C]),
                                    hoverinfo="skip"))
     if show_cams and reg:
-        q = {x.view_id: x for x in T.image_quality(rec)}
+        q = {x.view_id: x for x in rec_quality(rec)}
         centers = np.array([camera_center(v) for v in reg])
         spread = np.median(np.linalg.norm(centers - centers.mean(0), axis=1)) if len(reg) > 1 else 1.0
         d = max(1e-3, 0.12 * spread)
@@ -2472,7 +2499,7 @@ with t_in:
     inputs = ss.get("inputs", [])
     if inputs:
         rec = ss.get("rec")
-        q = {Path(x.name).name: x for x in T.image_quality(rec)} if rec else {}
+        q = {Path(x.name).name: x for x in rec_quality(rec)} if rec else {}
         reg = sum(1 for x in q.values() if x.registered)
         st.caption(f"{len(inputs)} images" + (f" · {reg} placed" if rec else ""))
         if ss.get("frames_zip_for") != inputs:
@@ -2642,7 +2669,7 @@ with t_inspect:
         st.subheader("Quality analysis")
         rows = [{"Image": x.name, "Placed": "✓" if x.registered else "✗", "Features": x.features,
                  "3D points seen": x.observations, "Error (px)": None if x.mean_error_px is None else round(x.mean_error_px, 3),
-                 "Coverage": f"{x.coverage * 100:.0f}%"} for x in T.image_quality(rec)]
+                 "Coverage": f"{x.coverage * 100:.0f}%"} for x in rec_quality(rec)]
         rows.sort(key=lambda r: (r["Placed"] == "✓", -(r["Error (px)"] or 99)))
         st.dataframe(rows, hide_index=True, height=320, **FULL)
         st.caption("Coverage = how much of the frame has matched points. Low coverage or high error images are the first to re-shoot or leave out.")
