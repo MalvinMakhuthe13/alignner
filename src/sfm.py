@@ -313,6 +313,7 @@ class IncrementalSfM:
         # several sources): every photo gets its own lens instead of sharing one by size
         self.per_image_lens = per_image_lens
         self.local_contrast = local_contrast   # find features in the shadows too
+        self.settle = True                     # and pull what it joined on tight
         self.rescue = rescue                   # go back for photos the first pass couldn't place
 
     # -- helpers ------------------------------------------------------------
@@ -1325,7 +1326,7 @@ class IncrementalSfM:
                 for n, (fac, (nreg, err, fs)) in enumerate(zip(factors, ex.map(one, enumerate(factors))), start=1):
                     results.append((nreg, err, fac, fs))
                     self._p(0.5, f"Finding the lens: {n} of {len(factors)} focal lengths tried")
-        best = max(results, key=lambda r: (r[0], -r[1]))
+        best = self._best_lens(results)
         if best[0] < 2 or not best[3]:
             for c, cam in cams.items():
                 cam.f, cam.k, cam.k2 = start[c]
@@ -1334,6 +1335,12 @@ class IncrementalSfM:
             cam.f, cam.k, cam.k2 = best[3][c], 0.0, 0.0
         self._note("focal search: " + ", ".join(f"{r[2]:.2f}→{r[1]:.2f}px/{r[0]}" for r in results)
                    + f"; using {next(iter(best[3].values())):.0f}px")
+
+    def _best_lens(self, results):
+        """The try that places the most photos, among those whose model really fits: with a wrong
+        lens photos can pile up in a wrecked model (77 px off) and still outnumber a right one."""
+        fits = [r for r in results if r[1] <= self.max_reproj_px]
+        return max(fits or results, key=lambda r: (r[0], -r[1]))
 
     def _sweep_focal_in_turn(self, cams, views, pairs, tracks, factors, sub):
         """The focal search one try after another, on the shared model (used when diagnostics are recorded)."""
@@ -1781,7 +1788,7 @@ class IncrementalSfM:
     def bundle_adjust(self, cams, views, tracks, *, view_ids: Optional[List[int]] = None,
                       fix_first: Optional[List[int]] = None, fix_scale_view: Optional[int] = None,
                       refine_intrinsics: bool = True, max_nfev: int = 60,
-                      max_points: Optional[int] = None, tol: float = 1e-3) -> float:
+                      max_points: Optional[int] = None, tol: float = 1e-3, delta: float = 3.0) -> float:
         reg = [v for v in views if v.registered]
         if view_ids is not None:
             free_views = [views[i] for i in view_ids if views[i].registered]
@@ -1871,7 +1878,7 @@ class IncrementalSfM:
         X = x0[o_p:].reshape(npt, 3).copy()
         sel_of = {int(vid): np.nonzero(obs_view == vid)[0] for vid in np.unique(obs_view)}
         n_cam = 6 * nv + 3 * nc
-        delta = 3.0                                        # robust loss: matches further off than this fade out (px)
+        # delta: robust loss, matches further off than this fade out (px)
 
         # camera-parameter column indices per observation (−1 = not optimised)
         cam_cols = np.full((m, 9), -1, dtype=np.int64)
@@ -2326,8 +2333,24 @@ class IncrementalSfM:
         placed = len([v for v in views if v.registered])
         if self.rescue and placed < len(views) and self.detector_name != "orb":
             placed -= self.split_false_joins(cams, views, tracks)
-            got = Rescue(self, cams, views, tracks, pairs).run(lambda: self._grow(cams, views, tracks))
+            early = {v.id for v in views if v.registered}
+            rescue = Rescue(self, cams, views, tracks, pairs)
+            got = rescue.run(lambda: self._grow(cams, views, tracks))
+            if got and self.settle:
+                n = rescue.settle([v.id for v in views if v.registered and v.id not in early])
+                if n:
+                    self._note(f"pulled the joints tight with {n} links between neighbouring photos")
+            rescue.wide.clear()
             self._note(f"rescue: {placed}/{len(views)} placed at first, {got} more after a closer look")
+        elif self.rescue and self.settle and self.detector_name != "orb" and not self.affine \
+                and 5 <= len(views) <= 60 and len(pairs) < 2 * len(views):
+            # all placed, but hanging together by a thin ring of links: a small error in each adds up
+            # on the way round. Wide-angle matching finds more links between neighbours.
+            rescue = Rescue(self, cams, views, tracks, pairs)
+            n = rescue.settle([v.id for v in views], near=6)
+            if n:
+                self._note(f"few links between the photos: added {n} more between neighbours")
+            rescue.wide.clear()
         # final refinement: converged tightly (intermediate ones stop at 0.1 % gain)
         if self.complete:
             added = self.complete_tracks(cams, views, tracks)

@@ -29,7 +29,7 @@ def match_groups(paths: List[str], *, max_features: int = 3000, min_inliers: int
                  progress: Optional[Callable[[float, str], None]] = None) -> List[List[str]]:
     """Groups of frames that really match each other (verified geometry), biggest first."""
     sfm = IncrementalSfM(max_features=max_features, feature_max_side=1280, affine=False, guided=False,
-                         complete=False, rescue=False, min_inliers=25, progress=progress)
+                         complete=False, rescue=False, local_contrast=False, min_inliers=25, progress=progress)
     cams, views = sfm.extract(paths)
     pairs = sfm.match(cams, views)
     parent = list(range(len(views)))

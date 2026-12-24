@@ -421,6 +421,4 @@ class Rescue(PooledStages):
             self.looked.clear(); self.done.clear(); self._pooled.clear()
             if self.missing():                           # the join may open the way to the rest
                 self.run(grow, rounds, parts=False)
-        if parts:
-            self.wide.clear()
         return sum(v.registered for v in self.views) - start

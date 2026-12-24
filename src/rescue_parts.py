@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from typing import List
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -147,6 +147,135 @@ class PooledStages:
         s.bundle_adjust(self.cams, self.views, self.tracks, view_ids=sorted(ids), refine_intrinsics=False, max_nfev=40)
         s.filter_points(self.cams, self.views, self.tracks)
         s.triangulate(self.cams, self.views, self.tracks)
+
+    # -- once everything is placed: pull the joints tight
+    def settle(self, ids, rounds: int = 2, near: int = 12, wide: float = 50.0) -> int:
+        """Match the photos placed late (`ids`) with the photos that look from nearby, without
+        trusting where they stand now, and refine with the links that turn up.
+
+        A part joined on by a few weak links can be a few degrees off as a whole. From then on only
+        matches that agree with that slightly wrong position were taken in (4-8 px), so the right
+        links between the parts, 20-40 px off, were refused and the error kept itself alive.
+        Here a pair's matches are judged by their own two-view geometry; the pair counts when that is
+        clearly real and turns the cameras nearly the way they stand. Returns how many links it used."""
+        from .rescue import cells, pair_is_real
+        from .sfm import Track, undistort_points
+        s, views, cams = self.s, self.views, self.cams
+        ids = [i for i in ids if views[i].registered]
+        placed = [v.id for v in views if v.registered]
+        if not ids or len(placed) < 4:
+            return 0
+        fits: Dict[Tuple[int, int], Optional[tuple]] = {}
+        used = 0
+
+        def look(p):
+            i, j = p
+            m = self.wide_matches(i, j)
+            if len(m) < 20:
+                return p, None
+            a, b = self.wide[i].pts[m[:, 0]], self.wide[j].pts[m[:, 1]]
+            ci, cj = cams[views[i].camera_id], cams[views[j].camera_id]
+            na, nb = undistort_points(ci, a), undistort_points(cj, b)
+            cv2.setRNGSeed(1 + i * 100003 + j)
+            try:
+                E, k = cv2.findEssentialMat(na, nb, np.eye(3), cv2.USAC_MAGSAC, 0.9999, 4.0 / min(ci.f, cj.f))
+                if E is None or E.shape != (3, 3):
+                    return p, None
+                _, R, _, _ = cv2.recoverPose(E, na, nb, np.eye(3), mask=k.copy())
+            except cv2.error:
+                return p, None
+            k = k.ravel() > 0
+            if k.sum() < 50 or cells(a[k], ci.width, ci.height) < 6 or cells(b[k], cj.width, cj.height) < 6 \
+                    or not pair_is_real(len(m), int(k.sum()), 4.0, ci.width, ci.height):
+                return p, None
+            return p, (m[k], a[k], b[k], na[k], nb[k], R)
+        for r in range(rounds):
+            Rs = {i: cv2.Rodrigues(np.asarray(views[i].rvec, np.float64))[0] for i in placed}
+            C = {i: -Rs[i].T @ np.asarray(views[i].tvec).reshape(3) for i in placed}
+            P = np.array([t.xyz for t in self.tracks if t.xyz is not None and len(t.obs) >= 3]
+                         or [t.xyz for t in self.tracks if t.xyz is not None])
+            if len(P) < 20:
+                return used
+            mid = np.median(P, 0)
+            D = np.array([(C[i] - mid) / (np.linalg.norm(C[i] - mid) + 1e-12) for i in placed])
+            pairs = set()
+            for i in ids:
+                q = D @ D[placed.index(i)]
+                for k in np.argsort(-q)[1:near + 1]:
+                    if q[k] > np.cos(np.radians(wide)):
+                        pairs.add((min(i, placed[k]), max(i, placed[k])))
+            todo = sorted(p for p in pairs if p not in fits)
+            s._p(0.94, f"Pulling the joints tight: {len(todo)} neighbouring pairs")
+            for c in range(0, len(todo), 40):
+                some = todo[c:c + 40]
+                self._wide_features(sorted({k for p in some for k in p}))
+                ready = [p for p in some if self.wide.get(p[0]) is not None and self.wide.get(p[1]) is not None]
+                with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+                    fits.update(ex.map(look, ready))
+                self.drop_indices()
+            # links used for the refinement only: a point of their own for each match
+            links, extra = [], []
+            for (i, j), f in sorted(fits.items()):
+                if f is None:
+                    continue
+                m, a, b, na, nb, R = f
+                turn = np.degrees(np.arccos(np.clip((np.trace(R @ (Rs[j] @ Rs[i].T).T) - 1) / 2, -1, 1)))
+                if turn > 15.0:
+                    continue                             # a look-alike, or too shaky to tell
+                links.append((i, j, m))
+                pick = np.random.default_rng(i * 1009 + j).permutation(len(m))[:150]
+                x = np.c_[na[pick], np.ones(len(pick))] @ Rs[i]
+                y = np.c_[nb[pick], np.ones(len(pick))] @ Rs[j]
+                w = C[j] - C[i]
+                xx, yy, xy = (x * x).sum(1), (y * y).sum(1), (x * y).sum(1)
+                det = xx * yy - xy * xy
+                u, v = ((x @ w) * yy - (y @ w) * xy) / det, ((x @ w) * xy - (y @ w) * xx) / det
+                ok = (det > 0.0009 * xx * yy) & (u > 0) & (v > 0)      # rays at least about 1.7 degrees apart
+                X = (C[i] + x * u[:, None] + C[j] + y * v[:, None]) / 2
+                for q in np.flatnonzero(ok):
+                    extra.append((i, j, a[pick[q]], b[pick[q]], X[q]))
+            if not extra:
+                return used
+            # they need features of their own while the refinement runs
+            keep = {i: (views[i].keypoints, []) for e in extra for i in e[:2]}
+            own = []
+            for i, j, a, b, X in extra:
+                t = Track(obs={})
+                for k, px in ((i, a), (j, b)):
+                    t.obs[k] = len(keep[k][0]) + len(keep[k][1])
+                    keep[k][1].append(px)
+                t.xyz = X
+                own.append(t)
+            for i, (kp, new) in keep.items():
+                views[i].keypoints = np.vstack([kp, np.array(new)])
+            # the solved points hold each part together; a fair sample of them is enough
+            solid = [t for t in self.tracks if t.xyz is not None]
+            solid.sort(key=lambda t: -len(t.obs))
+            rest = solid[10000:]
+            some = solid[:10000] + [rest[k] for k in
+                                    np.random.default_rng(r).permutation(len(rest))[:20000]]
+            try:
+                for d in ((30.0, 10.0, 3.0) if r == 0 else (10.0, 3.0)):
+                    s.bundle_adjust(cams, views, some + own, refine_intrinsics=False, max_nfev=40, delta=d)
+            finally:
+                for i, (kp, _) in keep.items():
+                    views[i].keypoints = kp
+            used = len(links)
+            # every point again from the refined cameras, then the links that fit them now
+            for t in self.tracks:
+                t.xyz = None
+            s.triangulate(cams, views, self.tracks)
+            s.filter_points(cams, views, self.tracks)
+            res = []
+            for i, j, m in links:
+                k = self._on_known_lines(views[i], views[j], self.wide[i].pts[m[:, 0]], self.wide[j].pts[m[:, 1]])
+                if k.sum() >= 8:
+                    res.append((i, j, m[k]))
+            self.of = {o: t for t in self.tracks for o in t.obs.items()}
+            self._adopt(res)
+            s.triangulate(cams, views, self.tracks)
+            s._refine_all(cams, views, self.tracks)
+        return used
 
     # -- the photos still left, as parts of their own
     def join_leftovers(self, grow) -> int:
