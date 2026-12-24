@@ -248,6 +248,18 @@ def fit_parts(cams, views_a, views_b, links, Xa, Xb, hints=None, thr_rel: float 
                 seen[sel] = True
         return fit & seen, seen
 
+    def settle(s, R, t, steps):
+        """Settle on the matches that agree."""
+        for _ in range(steps):
+            m = score(s, R, t)[0][both]
+            if m.sum() < 8:
+                break
+            s, R, t = similarity(B[m], A[m])
+            s = float(s)
+        return s, R, t
+
+    def count(fit):
+        return len(np.unique(_spots(pb[fit], 12) + 1000003 * ib[fit])) if fit.any() else 0
     tries, kept = [], []
     for _, (s, R, t) in best:
         # near-copies of a position already looked at add nothing
@@ -256,16 +268,15 @@ def fit_parts(cams, views_a, views_b, links, Xa, Xb, hints=None, thr_rel: float 
         kept.append((s, R))
         if len(kept) > 150:
             break
-        for _ in range(6):                                   # settle on the matches that agree
-            fit, seen = score(s, R, t)
-            m = fit[both]
-            if m.sum() < 8:
-                break
-            s, R, t = similarity(B[m], A[m])
-            s = float(s)
+        s, R, t = settle(s, R, t, 2)
+        tries.append((count(score(s, R, t)[0]), s, R, t))
+    # two steps show which positions lead anywhere; only those are worth settling fully
+    tries.sort(key=lambda x: -x[0])
+    first, tries = tries[:30], []
+    for _, s, R, t in first:
+        s, R, t = settle(s, R, t, 4)
         fit, seen = score(s, R, t)
-        spots = len(np.unique(_spots(pb[fit], 12) + 1000003 * ib[fit])) if fit.any() else 0
-        tries.append((spots, s, R, t, fit, seen))
+        tries.append((count(fit), s, R, t, fit, seen))
     if not tries:
         return None
     tries.sort(key=lambda x: -x[0])

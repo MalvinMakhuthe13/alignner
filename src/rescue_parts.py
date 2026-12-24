@@ -419,17 +419,22 @@ class PooledStages:
         false: dict = {}                                 # per pair of parts: places tried and proven wrong
         while parts:
             best = None
-            for x, B in enumerate(parts):
-                for A in [self] + parts[:x]:
-                    key = (tuple(A.ids()), tuple(B.ids()))
-                    if key not in fits:
-                        s._p(0.93, f"Joining parts: {len(key[1])} photos onto {len(key[0])}")
-                        fits[key] = A._fit_onto(B, false.get(key, []))
-                    f = fits[key]
-                    # onto the main model first: it has the most to hold a part in place. Two small
-                    # parts that only touch are glued together only when neither fits there yet
-                    if f is not None and (best is None or (A is self, f[0]) > best[0]):
-                        best = ((A is self, f[0]), A, B, key, f[1])
+            # Onto the main model first: it has the most to hold a part in place. Two small parts that only
+            # touch are glued together only when none fits there yet, so they aren't even compared before.
+            for onto_main in (True, False):
+                for x, B in enumerate(parts):
+                    for A in ([self] if onto_main else parts[:x]):
+                        key = (tuple(A.ids()), tuple(B.ids()))
+                        if key not in fits:
+                            s._p(0.93, f"Joining parts: {len(key[1])} photos onto {len(key[0])}")
+                            fits[key] = A._fit_onto(B, false.get(key, []))
+                        f = fits[key]
+                        if f is not None and (best is None or f[0] > best[0]):
+                            best = (f[0], A, B, key, f[1])
+                    if onto_main and best is not None and best[0] >= 15:
+                        break                            # beyond doubt: no need to place the others first
+                if best is not None:
+                    break
             if best is None:
                 if self._clear_up(parts, fits, false):
                     continue
@@ -489,6 +494,42 @@ class PooledStages:
 
     def ids(self) -> List[int]:
         return [v.id for v in self.views if v.registered]
+
+    def _promising(self, pairs, keep: int) -> set:
+        """The pairs worth matching in full. Most photos of a big set can't see what a part sees, and
+        matching at every scale takes four to five times as long as a look at the coarsest one. So the
+        coarsest scale goes first, and only the pairs whose matches there agree best go on."""
+        done = {p for p in pairs if p in self.found}
+        new = sorted(pairs - done)
+        if len(new) <= keep:
+            return set(pairs)
+        looked = self.__dict__.setdefault("_glimpse", {})
+        todo = [p for p in new if p not in looked]
+
+        def look(p):
+            i, j = p
+            a, b = self.wide.get(i), self.wide.get(j)
+            if a is None or b is None or a.levels[0] is None or b.levels[0] is None:
+                return 0
+            (la, lb), (da, ia), (db, ib) = (a.levels[0], b.levels[0]), self._index(i, 0), self._index(j, 0)
+            m = self.s._flann_matches_spatial(ib, da, ia, db, a.pts[la[0]:la[1]], b.pts[lb[0]:lb[1]],
+                                              near=2.5 * max(la[3], lb[3]), ratio=self.RATIO)
+            if len(m) < 12:
+                return 0
+            cv2.setRNGSeed(1 + i * 100003 + j)
+            cam = self.cams[self.views[i].camera_id]
+            try:
+                _, k = cv2.findFundamentalMat(a.pts[la[0]:la[1]][m[:, 0]], b.pts[lb[0]:lb[1]][m[:, 1]], cv2.USAC_MAGSAC,
+                                              1.5 + max(cam.width, cam.height) / 1000, 0.999, 2000)
+            except cv2.error:
+                return 0
+            return 0 if k is None else int(k.sum())
+        for c in range(0, len(todo), 96):
+            some = todo[c:c + 96]
+            self._wide_features(sorted({k for p in some for k in p}))
+            with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+                looked.update(zip(some, ex.map(look, some)))
+        return done | set(sorted(new, key=lambda p: -looked[p])[:keep])
 
     def _match_all(self, pairs) -> None:
         """Match many pairs, a block of photos at a time so few search indices are open at once."""
@@ -593,7 +634,7 @@ class PooledStages:
             todo.update((b, a) for a in sorted(placed, key=lambda a: -score[a])[:max(10, 240 // len(ids))])
         todo = sorted(todo)
         self.s._p(0.93, f"Joining a part of {len(ids)} photos: {len(todo)} pairs across")
-        todo = {(min(p), max(p)) for p in todo}
+        todo = self._promising({(min(p), max(p)) for p in todo}, max(48, 12 * len(ids)))
         self._match_all(todo)
         for p in todo:
             if p not in self.raw:
