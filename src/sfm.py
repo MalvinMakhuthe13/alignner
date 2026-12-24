@@ -2352,7 +2352,8 @@ class IncrementalSfM:
             # all placed, but hanging together by a thin ring of links: a small error in each adds up
             # on the way round. Wide-angle matching finds more links between neighbours.
             rescue = Rescue(self, cams, views, tracks, pairs)
-            n = rescue.settle([v.id for v in views], near=6)
+            rescue.LEVELS = rescue.LEVELS[:1]                # one coarse level finds plenty here, much sooner
+            n = rescue.settle([v.id for v in views], rounds=1, near=4)
             if n:
                 self._note(f"few links between the photos: added {n} more between neighbours")
             rescue.wide.clear()

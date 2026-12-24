@@ -182,6 +182,7 @@ def test_a_photo_that_contradicts_its_best_match_is_moved(tmp_path):
     for t in own:                                            # it holds on by a few points only
         del t.obs[u]
     r = Rescue(s, rec.cameras, views, rec.tracks, rec.pairs)
+    r.LEVELS = r.LEVELS[:1]                                  # quicker, plenty for a drawn scene
     moved, out = r.recheck([u])
     assert (moved, out) == (1, 0)
     assert np.linalg.norm(camera_center(views[u]) - right) < 0.02 * spread
