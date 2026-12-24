@@ -317,3 +317,12 @@ def test_a_folder_given_from_here_still_reaches_brush(tmp_path, monkeypatch):
     monkeypatch.setattr(brush_run, "build_command", spy)
     r = brush_run.train("colmap", "run", exe=FAKE, steps=1000, poll=0.05)
     assert Path(seen["data"]).is_absolute() and Path(r.ply).exists()
+
+
+def test_a_save_cut_short_is_not_taken_for_the_result(tmp_path):
+    """Stop pressed while Brush is writing: the half-written file must not become the splat."""
+    head = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nend_header\n"
+    whole, half, bare = tmp_path / "a.ply", tmp_path / "b.ply", tmp_path / "c.ply"
+    whole.write_bytes(head + b"\0" * 24); half.write_bytes(head + b"\0" * 10); bare.write_bytes(head[:40])
+    assert brush_run._whole(whole)
+    assert not brush_run._whole(half) and not brush_run._whole(bare) and not brush_run._whole(tmp_path / "none.ply")

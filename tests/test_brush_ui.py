@@ -122,7 +122,7 @@ def test_pressing_things_doesnt_stop_brush_and_stop_does(tmp_path, rec, monkeypa
     assert not at.exception
     run = tmp_path / "work" / "brush_run" / "exports"
     t0 = time.time()                                                 # Stop keeps Brush's last save: wait for one
-    while not list(run.glob("export_*.ply")) and job.running and time.time() - t0 < 20:
+    while not any(brush_run._whole(p) for p in run.glob("export_*.ply")) and job.running and time.time() - t0 < 20:
         time.sleep(0.05)
     assert job.running and button(at, "🖌️ Build the splat").disabled  # still training, one at a time
     at = at.run()
