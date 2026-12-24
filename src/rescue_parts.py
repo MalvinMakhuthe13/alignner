@@ -157,15 +157,14 @@ class PooledStages:
         (a front wheel for a rear one). The one with less to hold on to is taken out and placed again
         from the strong match, using the depth of the surface in the other photo. If that doesn't
         work out either it stays out: a photo in the wrong place harms a model more than a missing one.
-        Returns (photos moved, photos left out)."""
+        Photos still missing are placed the same way. Returns (photos moved or placed, photos left out)."""
         from .rescue import cells, pair_is_real
         s, views, cams = self.s, self.views, self.cams
         placed = {v.id for v in views if v.registered}
         pairs = set()
-        for i in ids:
-            if i in placed:
-                near = [j for j in self.near.get(i, [])[:6]] + [i - 1, i + 1]
-                pairs.update((min(i, j), max(i, j)) for j in near if j in placed and j != i)
+        for i in list(ids) + self.missing():
+            near = [j for j in self.near.get(i, [])[:6]] + [i - 1, i + 1]
+            pairs.update((min(i, j), max(i, j)) for j in near if j in placed and j != i)
         if not pairs:
             return 0, 0
         s._p(0.93, f"Checking the photos placed last against their best matches ({len(pairs)} pairs)")
@@ -206,48 +205,75 @@ class PooledStages:
                 for v in t.obs:
                     if v in hold:
                         hold[v] += 1
-        wrong = []
-        for p in sorted(strong, key=lambda q: -len(strong[q][0])):
-            if any(u in wrong for u in p) or off(p) < 0.6:
-                continue
-            u = min(p, key=lambda v: hold[v])
-            if u in ids:
-                wrong.append(u)
-        moved = 0
-        for u in wrong:
+        def others(u):
+            return [p for p in strong if u in p and views[p[0] if p[1] == u else p[1]].registered]
+
+        def stand(u) -> bool:
+            """Place u from its strong matches, on the depth of the surface in the other photos."""
             v = views[u]
-            before = (v.rvec, v.tvec)
-            v.rvec = v.tvec = None
-            for t in self.tracks:                        # what tied it to the wrong place goes
-                if u in t.obs:
-                    del t.obs[u]
+            taken = [(t, t.obs.pop(u)) for t in self.tracks if u in t.obs]    # what tied it to the wrong place
+            before, v.rvec, v.tvec = (v.rvec, v.tvec), None, None
             surf = Surface(cams, views, self.tracks)
-            px, X = [], []
-            mine = [p for p in strong if u in p and views[p[0] if p[1] == u else p[1]].registered]
-            for p in mine:
-                _, a, b = strong[p]
-                o, po, pu = (p[1], b, a) if p[0] == u else (p[0], a, b)
-                x, ok = surf.lift(o, po, reach=0.04, rough=0.15)
-                px.append(pu[ok]); X.append(x[ok])
             cam = cams[v.camera_id]
-            got = place_pooled(cam, np.vstack(px), np.vstack(X), 0.006 * max(cam.width, cam.height)) if px else None
-            if got is not None:
+            mine = sorted(others(u), key=lambda p: -len(strong[p][0]))
+            for use in ([mine] if len(mine) < 2 else [mine, mine[:1]]):      # all together, then the best alone
+                px, X = [], []
+                for p in use:
+                    _, a, b = strong[p]
+                    o, po, pu = (p[1], b, a) if p[0] == u else (p[0], a, b)
+                    x, ok = surf.lift(o, po, reach=0.04, rough=0.15)
+                    px.append(pu[ok]); X.append(x[ok])
+                got = place_pooled(cam, np.vstack(px), np.vstack(X), 0.006 * max(cam.width, cam.height))
+                if got is None:
+                    continue
                 v.rvec, v.tvec = got[0], got[1]
-                if any(off(p) > 0.4 for p in mine):
-                    v.rvec = v.tvec = None
-            self.tracks[:] = [t for t in self.tracks if len(t.obs) >= 2]
-            s.log_debug(f"photo {u} contradicted its match with {mine}: {'moved' if v.registered else 'left out'}")
-            self.of = {o: t for t in self.tracks for o in t.obs.items()}
-            if v.registered:
-                moved += 1
-                self._adopt([(p[0], p[1], strong[p][0]) for p in mine])
+                fit = [p for p in mine if off(p) <= 0.4]
+                # The strongest must fit, and most of the matches. One it still contradicts may be with a
+                # photo that is itself in the wrong place: that one has its turn next.
+                if mine[0] not in fit or 2 * sum(len(strong[p][0]) for p in fit) < sum(len(strong[p][0]) for p in mine):
+                    continue
+                self.tracks[:] = [t for t in self.tracks if len(t.obs) >= 2]
+                self.of = {o: t for t in self.tracks for o in t.obs.items()}
+                self._adopt([(p[0], p[1], strong[p][0]) for p in fit])
                 s.triangulate(cams, views, self.tracks)
                 s.bundle_adjust(cams, views, self.tracks, view_ids=[u], refine_intrinsics=False, max_nfev=40)
                 s.filter_points(cams, views, self.tracks)
                 s.triangulate(cams, views, self.tracks)
-        if wrong:
+                return True
+            v.rvec, v.tvec = before
+            for t, k in taken:
+                t.obs[u] = k
+            return False
+        moved, out, seen = 0, 0, set()
+        while True:
+            bad = [p for p in sorted(strong, key=lambda q: -len(strong[q][0]))
+                   if all(views[u].registered for u in p) and off(p) >= 0.6]
+            # each photo is moved once at most, so this comes to an end
+            p, free = next(((p, f) for p in bad if (f := [u for u in sorted(p, key=lambda v: hold.get(v, 0))
+                                                         if u in ids and u not in seen])), (None, []))
+            if p is None:
+                break
+            done = next((u for u in free if stand(u)), None)     # the weaker one first, then the other
+            if done is None:
+                u = free[0]
+                views[u].rvec = views[u].tvec = None
+                for t in self.tracks:
+                    t.obs.pop(u, None)
+                self.tracks[:] = [t for t in self.tracks if len(t.obs) >= 2]
+                out += 1
+            seen.add(free[0] if done is None else done)
+            moved += done is not None
+            s.log_debug(f"photos {p} contradicted their match: "
+                        + (f"moved {done}" if done is not None else f"left out {free[0]}"))
+        # and photos still missing that have such a match with one that is in place
+        for u in sorted(self.missing()):
+            if others(u) and stand(u):
+                moved += 1
+                s.log_debug(f"photo {u} placed from its strong match")
+        self.of = {o: t for t in self.tracks for o in t.obs.items()}
+        if moved or out:
             s._refine_all(cams, views, self.tracks)
-        return moved, len(wrong) - moved
+        return moved, out
 
     # -- once everything is placed: pull the joints tight
     def settle(self, ids, rounds: int = 2, near: int = 12, wide: float = 50.0) -> int:
@@ -445,19 +471,20 @@ class PooledStages:
 
     def _clear_up(self, parts, fits, false) -> bool:
         """Nothing joins for certain any more. Where a part has one good place and a rival that does
-        nearly as well, put it at the rival's place for a moment: if that proves wrong there, the
+        nearly as well, put it at each of the two for a moment: if it proves wrong at one, the
         doubt is gone. True if it cleared something up."""
         for B in parts:
             key = (tuple(self.ids()), tuple(B.ids()))
-            rep = self._doubt.pop(key, None)
-            if rep is None or len(false.get(key, [])) >= 6:
+            first = self._doubt.pop(key, None)
+            if first is None or len(false.get(key, [])) >= 6:
                 continue
-            fit = (*rep["rival"], rep)
-            if self._attach(B, fit, test=True):
-                continue                                 # both hold up: it really is undecided
-            false.setdefault(key, []).append(fit[:3])
-            fits.pop(key, None)
-            return True
+            # the rival first, then the favourite itself: look-alike sides often gather more matches
+            for fit in ((*first[3]["rival"], first[3]), first):
+                if not self._attach(B, fit, test=True):
+                    false.setdefault(key, []).append(fit[:3])
+                    fits.pop(key, None)
+                    return True
+            # both hold up: it really is undecided
         return False
 
     def ids(self) -> List[int]:
@@ -617,7 +644,7 @@ class PooledStages:
                     f"{rep['second']}, over {rep['pairs']} pairs, {rep['struck']} false places struck out; "
                     + " ".join(f"{a}-{b}:{c}" for (a, b), c in sorted(rep["fit"].items(), key=lambda x: -x[1])[:6]))
         if rep["rival"] is not None and rep["agree"] >= 60 and rep["pairs"] >= 5 and sure < 1.8:
-            self._doubt[(tuple(self.ids()), tuple(ids))] = rep
+            self._doubt[(tuple(self.ids()), tuple(ids))] = fit
         if sure < 1.8 or rep["agree"] < rep["second"] + 25 or rep["pairs"] < 3 or rep["luck"] > -15:
             return None
         return sure, fit

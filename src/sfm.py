@@ -46,6 +46,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from .track_diagnostics import TrackDiagnostics
 from . import ignore
 from .cross_check import REAL, CrossCheck
+from .join_parts import pose_from_points
 from .rescue import Rescue, cells, pose_is_real
 
 import cv2
@@ -1475,20 +1476,26 @@ class IncrementalSfM:
             tried[vid] = len(items)
             try:
                 cv2.setRNGSeed(1 + vid)
-                ok, rvec, tvec, inl = cv2.solvePnPRansac(
-                    obj, img, np.eye(3), None, iterationsCount=10000,
-                    reprojectionError=self.max_reproj_px / cam.f, confidence=0.9999, flags=cv2.SOLVEPNP_AP3P)
-                if not ok or inl is None or len(inl) < 10:
+                got = pose_from_points(obj, img, self.max_reproj_px / cam.f)
+                if got is None or len(got[2]) < 10:
                     logger.debug(f"photo {vid}: {len(items)} points, no fit")
                     continue
-                inl = inl.ravel()
-                rvec, tvec = cv2.solvePnPRefineLM(obj[inl], img[inl], np.eye(3), None, rvec, tvec)
+                rvec, tvec, _, own = got
             except cv2.error:
                 continue                         # this photo can't be placed from these points yet
             if not np.all(np.isfinite(rvec)) or not np.all(np.isfinite(tvec)):
                 continue
             px, z = project(cam, rvec, tvec, obj)
             fit = (z > 0) & (np.linalg.norm(px - kps, axis=1) <= self.max_reproj_px)
+            if fit.mean() < 0.5:
+                # Most of its points say no. It can still be right (hard photos have many false matches),
+                # but then the solver's own position must hold as well: where the two differ, the points
+                # don't pin the camera down, and a photo placed wrong keeps out every good one after it.
+                rvec, tvec = own
+                if not np.all(np.isfinite(rvec)) or not np.all(np.isfinite(tvec)):
+                    continue
+                px, z = project(cam, rvec, tvec, obj)
+                fit = (z > 0) & (np.linalg.norm(px - kps, axis=1) <= self.max_reproj_px)
             if (not pose_is_real(len(items), int(fit.sum()), self.max_reproj_px, cam.width, cam.height)
                     or cells(kps[fit], cam.width, cam.height) < 5):
                 logger.debug(f"photo {vid}: {int(fit.sum())} of {len(items)} points fit, "
@@ -2337,15 +2344,21 @@ class IncrementalSfM:
             rescue = Rescue(self, cams, views, tracks, pairs)
             got = rescue.run(lambda: self._grow(cams, views, tracks))
             if got and self.settle:
-                late = [v.id for v in views if v.registered and v.id not in early]
-                moved, out = rescue.recheck(late)
-                if moved or out:
-                    self._note(f"{moved + out} photo(s) stood where their best match says they can't: "
-                               f"{moved} moved to where it fits, {out} left out")
+                for _ in range(3):
+                    late = [v.id for v in views if v.registered and v.id not in early]
+                    moved, out = rescue.recheck(late)
+                    if not moved and not out:
+                        break
+                    self._note(f"checked against their best matches: {moved} photo(s) moved to where they fit, "
+                               f"{out} left out")
+                    if not moved or not rescue.missing():
+                        break
+                    got += rescue.run(lambda: self._grow(cams, views, tracks))     # the way may be open now
                 n = rescue.settle([v.id for v in views if v.registered and v.id not in early])
                 if n:
                     self._note(f"pulled the joints tight with {n} links between neighbouring photos")
             rescue.wide.clear()
+            got = sum(v.registered for v in views) - placed
             self._note(f"rescue: {placed}/{len(views)} placed at first, {got} more after a closer look")
         elif self.rescue and self.settle and self.detector_name != "orb" and not self.affine \
                 and 5 <= len(views) <= 60 and len(pairs) < 2 * len(views):

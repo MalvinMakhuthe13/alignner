@@ -91,6 +91,47 @@ def _spots(px, size) -> np.ndarray:
     return g[:, 0] * 100003 + g[:, 1]
 
 
+def pose_from_points(X: np.ndarray, n: np.ndarray, thr: float, iterations: int = 10000, confidence: float = 0.9999):
+    """Camera from 3D points and their (undistorted, unit-focal) image positions, by RANSAC.
+    Returns (rvec, tvec, inlier indices, the solver's own position) or None.
+
+    OpenCV finds the right inliers with its P3P solvers, but the position it then hands back is
+    worked out again from all of them by another solver, and on flat or box-like objects that one can be
+    plain wrong (612 of 665 points agreed, 10 fitted the returned camera). So the position is
+    solved here from the inliers, and the one that most points really fit is kept.
+
+    The solver's own position comes back too: where both hold, the points pin the camera down well."""
+    ok, rvec, tvec, inl = cv2.solvePnPRansac(X, n, np.eye(3), None, iterationsCount=iterations,
+                                             reprojectionError=thr, confidence=confidence, flags=cv2.SOLVEPNP_AP3P)
+    if not ok or inl is None or len(inl) < 4:
+        return None
+    inl = inl.ravel()
+
+    def fits(r, t):
+        Y = X @ cv2.Rodrigues(r)[0].T + np.asarray(t).reshape(1, 3)
+        z = Y[:, 2]
+        if not np.all(np.isfinite(Y)):
+            return 0
+        return int(((z > 0) & (np.linalg.norm(Y[:, :2] / np.where(z > 0, z, 1.0)[:, None] - n, axis=1) < thr)).sum())
+    found = [(rvec, tvec)]
+    try:
+        good, r, t = cv2.solvePnP(X[inl], n[inl], np.eye(3), None, flags=cv2.SOLVEPNP_SQPNP)
+        if good:
+            found.append((r, t))
+    except cv2.error:
+        pass
+    own = found[0]
+    for k, (r, t) in enumerate(list(found)):
+        try:
+            found.append(cv2.solvePnPRefineLM(X[inl], n[inl], np.eye(3), None, r.copy(), t.copy()))
+            if k == 0:
+                own = found[-1]
+        except cv2.error:
+            pass
+    rvec, tvec = max(found, key=lambda q: fits(*q))
+    return rvec, tvec, inl, own
+
+
 def place_pooled(cam, px: np.ndarray, X: np.ndarray, thr: float, seed: int = 1):
     """Camera from 2D-3D matches pooled over many photos. Returns (rvec, tvec, fits) or None."""
     from .rescue import cells, pose_is_real
@@ -100,11 +141,12 @@ def place_pooled(cam, px: np.ndarray, X: np.ndarray, thr: float, seed: int = 1):
     n = undistort_points(cam, px)
     cv2.setRNGSeed(seed)
     try:
-        ok, rvec, tvec, inl = cv2.solvePnPRansac(X, n, np.eye(3), None, iterationsCount=30000,
-                                                 reprojectionError=thr / cam.f, confidence=0.99999,
-                                                 flags=cv2.SOLVEPNP_AP3P)
-        if not ok or inl is None or len(inl) < 10:
+        got = pose_from_points(X, n, thr / cam.f, 30000, 0.99999)
+        if got is None or len(got[2]) < 10:
             return None
+        # with few true matches the solver's own position must hold as well: see register_next
+        clear = len(got[2]) >= 0.5 * len(px)
+        rvec, tvec = got[:2] if clear else got[3]
         for _ in range(3):
             p, z = project(cam, rvec, tvec, X)
             fit = (z > 0) & (np.linalg.norm(p - px, axis=1) < thr)

@@ -187,3 +187,18 @@ def test_a_photo_that_contradicts_its_best_match_is_moved(tmp_path):
     assert (moved, out) == (1, 0)
     assert np.linalg.norm(camera_center(views[u]) - right) < 0.02 * spread
     assert r.recheck([u]) == (0, 0)                          # and now it's content
+
+
+def test_a_photo_most_points_agree_on_gets_the_position_they_agree_on():
+    """A box seen from close by: the position handed back must fit the points that were counted."""
+    import cv2
+    from src.join_parts import pose_from_points
+    rng = np.random.default_rng(5)
+    for trial in range(12):
+        X = rng.uniform(-1, 1, (400, 3)); X[np.arange(400), rng.integers(0, 3, 400)] = 1.0       # three faces of a box
+        r, t = rng.normal(0, 0.6, 3), np.array([0.2, -0.1, 5.0])
+        n = cv2.projectPoints(X, r, t, np.eye(3), None)[0].reshape(-1, 2) + rng.normal(0, 0.0004, (400, 2))
+        n[:60] = rng.uniform(-0.3, 0.3, (60, 2))                                                # and some wrong ones
+        rv, tv, inl, _ = pose_from_points(X, n, 0.004)
+        e = np.linalg.norm(cv2.projectPoints(X, rv, tv, np.eye(3), None)[0].reshape(-1, 2) - n, axis=1)
+        assert (e < 0.004).sum() >= 330, (trial, (e < 0.004).sum(), len(inl))
