@@ -30,7 +30,9 @@ def _run_with(monkeypatch, tries, n=23):
 
     monkeypatch.setattr(IncrementalSfM, "_run", fake_run)
     seen = []
-    rec = IncrementalSfM(progress=lambda f, m: seen.append((f, m))).run([f"f{i}.jpg" for i in range(n)])
+    # rescue off: with it, photos left out were already looked at closely in the first try, so the
+    # whole second try only comes when fewer than half were placed
+    rec = IncrementalSfM(rescue=False, progress=lambda f, m: seen.append((f, m))).run([f"f{i}.jpg" for i in range(n)])
     return seen, rec, calls
 
 
