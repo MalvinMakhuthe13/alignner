@@ -15,6 +15,7 @@ from .join_parts import Surface, fit_parts, move_camera, place_pooled
 
 
 class PooledStages:
+    _thorough = False        # joining parts: more pairs per part, once the quick look has done what it can
     # -- one photo against all its neighbours at once
     ANCHORS = 14             # placed photos whose matches are pooled: the ones that look most alike
     MODES = 5                # positions tried per photo before giving up on it for now
@@ -438,6 +439,11 @@ class PooledStages:
             if best is None:
                 if self._clear_up(parts, fits, false):
                     continue
+                if not self._thorough:                   # what's still left gets a longer look, at more pairs
+                    self._thorough = True
+                    for key in [k for k, f in fits.items() if f is None and len(false.get(k, [])) < 6]:
+                        del fits[key]
+                    continue
                 break
             _, A, B, key, fit = best
             keep = s._gauge
@@ -631,10 +637,11 @@ class PooledStages:
                         m = self.raw.get((min(a + d, b), max(a + d, b)))
                         q += 0 if m is None else min(1.0, len(m) / 300)
                 score[a] = q
-            todo.update((b, a) for a in sorted(placed, key=lambda a: -score[a])[:max(10, 240 // len(ids))])
+            todo.update((b, a) for a in sorted(placed, key=lambda a: -score[a])[:max(10, (240 if self._thorough else 160) // len(ids))])
         todo = sorted(todo)
         self.s._p(0.93, f"Joining a part of {len(ids)} photos: {len(todo)} pairs across")
-        todo = self._promising({(min(p), max(p)) for p in todo}, max(48, 12 * len(ids)))
+        todo = self._promising({(min(p), max(p)) for p in todo}, 
+                                max(48, 12 * len(ids)) if self._thorough else max(36, 10 * len(ids)))
         self._match_all(todo)
         for p in todo:
             if p not in self.raw:
