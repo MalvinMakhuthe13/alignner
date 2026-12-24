@@ -406,7 +406,7 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     if not exe:
         raise BrushError("Brush isn't installed on this computer yet. Use “Get Brush”, or pick brush_app yourself.")
     info = inspect(exe)
-    run = Path(run_dir)
+    run = Path(run_dir).resolve()          # Brush runs in its own folder, so its paths must be whole
     run.mkdir(parents=True, exist_ok=True)
     out = run / "exports"
     if out.exists():

@@ -302,3 +302,18 @@ def test_carrying_on_needs_more_steps(tmp_path):
     keep.write_text("ply")
     with pytest.raises(brush_run.BrushError, match="more steps"):
         brush_run.train(str(exp), str(tmp_path / "run"), exe=FAKE, steps=2000, resume_ply=str(keep), start_iter=2000)
+
+
+def test_a_folder_given_from_here_still_reaches_brush(tmp_path, monkeypatch):
+    """Brush runs in a folder of its own, so a path like "work/colmap" must be made whole first."""
+    make_export(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    real = brush_run.build_command
+
+    def spy(info, data, out, **kw):
+        seen["data"] = data
+        return real(info, data, out, **kw)
+    monkeypatch.setattr(brush_run, "build_command", spy)
+    r = brush_run.train("colmap", "run", exe=FAKE, steps=1000, poll=0.05)
+    assert Path(seen["data"]).is_absolute() and Path(r.ply).exists()

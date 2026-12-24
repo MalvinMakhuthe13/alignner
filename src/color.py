@@ -20,6 +20,9 @@ import numpy as np
 from .sfm import Reconstruction
 
 
+MAX_OFFSET = 15.0       # exposure and white balance scale light, so black stays (nearly) black
+
+
 def estimate_color_correction(rec: Reconstruction, *, iters: int = 12, min_obs: int = 3,
                               max_samples: int = 200_000) -> Tuple[Dict[int, np.ndarray], dict]:
     """Returns ({view id: (2,3) [gain; offset] for RGB in 0–255}, info)."""
@@ -58,15 +61,23 @@ def estimate_color_correction(rec: Reconstruction, *, iters: int = 12, min_obs: 
             mx = np.bincount(vi, weights=w * C[:, c], minlength=nv) / sw_v
             my = np.bincount(vi, weights=w * X[T, c], minlength=nv) / sw_v
             sxx = np.bincount(vi, weights=w * (C[:, c] - mx[vi]) ** 2, minlength=nv)
+            syy = np.bincount(vi, weights=w * (X[T, c] - my[vi]) ** 2, minlength=nv)
             sxy = np.bincount(vi, weights=w * (C[:, c] - mx[vi]) * (X[T, c] - my[vi]), minlength=nv)
-            g = np.clip(sxy / np.maximum(sxx, 1e-6), 0.5, 2.0)
-            # shrink towards a pure gain when the spread is small (bias poorly determined)
-            gain[:, c] = g
-            off[:, c] = my - g * mx
+            # Contrast against contrast, not a plain line fit: the colours read off a photo are noisy,
+            # and a plain fit answers noise with a gain that is too small and an offset that is too big.
+            # That turned the blacks of dark photos grey (a fog Brush then learns as haze).
+            g = np.sqrt(syy / np.maximum(sxx, 1e-6))
+            # How far the photo's colours really follow the points' colours; where they barely do (one
+            # plain colour), the offset can't be known and the photo only gets brighter or darker.
+            follow = np.clip(sxy, 0, None) ** 2 / np.maximum(sxx * syy, 1e-6)
+            b = np.clip(follow * (my - g * mx), -MAX_OFFSET, MAX_OFFSET)
+            gain[:, c] = np.clip((my - b) / np.maximum(mx, 1.0), 0.4, 2.5)      # the average colour still matches
+            off[:, c] = b
         # gauge: the median photo stays as it is
         gm, om = np.median(gain, 0), np.median(off, 0)
         off = (off - om) / gm
         gain = gain / gm
+        off = np.clip(off, -MAX_OFFSET, MAX_OFFSET)
     spread = float(np.percentile(np.abs(gain - 1).max(1), 90))
     res = np.abs(C * gain[vi] + off[vi] - X[T]).mean(1)
     before = np.abs(C - np.stack([np.bincount(T, weights=C[:, c], minlength=tid) /
