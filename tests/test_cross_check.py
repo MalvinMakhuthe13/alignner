@@ -164,3 +164,25 @@ def test_detail_in_the_shadows_is_found():
     det = IncrementalSfM()._detector()
     before, after = len(det.detect(dark, None)), len(det.detect(IncrementalSfM.even_contrast(dark), None))
     assert after > 5 * max(before, 1)
+
+
+def test_a_photo_that_contradicts_its_best_match_is_moved(tmp_path):
+    """A photo standing in the wrong place while it matches its neighbour all over: found and moved back."""
+    from src.rescue import Rescue
+    from src.sfm import IncrementalSfM, camera_center
+    from tests.synthetic_scene import make_scene
+    paths, _, _ = make_scene(str(tmp_path / "i"), n=20)
+    s = IncrementalSfM(max_features=4000, affine=False)
+    rec = s.run(paths)
+    views = rec.views
+    u = 7
+    right, spread = camera_center(views[u]), np.ptp([camera_center(v) for v in views], axis=0).max()
+    views[u].rvec, views[u].tvec = views[(u + 10) % 20].rvec.copy(), views[(u + 10) % 20].tvec.copy()
+    own = [t for t in rec.tracks if u in t.obs][30:]
+    for t in own:                                            # it holds on by a few points only
+        del t.obs[u]
+    r = Rescue(s, rec.cameras, views, rec.tracks, rec.pairs)
+    moved, out = r.recheck([u])
+    assert (moved, out) == (1, 0)
+    assert np.linalg.norm(camera_center(views[u]) - right) < 0.02 * spread
+    assert r.recheck([u]) == (0, 0)                          # and now it's content

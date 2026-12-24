@@ -148,6 +148,107 @@ class PooledStages:
         s.filter_points(self.cams, self.views, self.tracks)
         s.triangulate(self.cams, self.views, self.tracks)
 
+    # -- a photo standing where its best match says it can't
+    def recheck(self, ids) -> Tuple[int, int]:
+        """Photos placed late whose position contradicts a match that can't be chance.
+
+        Two neighbouring photos share matches all over the picture. When a photo has such a match and
+        the two cameras don't fit it, one of them is wrong: usually it was placed on look-alike parts
+        (a front wheel for a rear one). The one with less to hold on to is taken out and placed again
+        from the strong match, using the depth of the surface in the other photo. If that doesn't
+        work out either it stays out: a photo in the wrong place harms a model more than a missing one.
+        Returns (photos moved, photos left out)."""
+        from .rescue import cells, pair_is_real
+        s, views, cams = self.s, self.views, self.cams
+        placed = {v.id for v in views if v.registered}
+        pairs = set()
+        for i in ids:
+            if i in placed:
+                near = [j for j in self.near.get(i, [])[:6]] + [i - 1, i + 1]
+                pairs.update((min(i, j), max(i, j)) for j in near if j in placed and j != i)
+        if not pairs:
+            return 0, 0
+        s._p(0.93, f"Checking the photos placed last against their best matches ({len(pairs)} pairs)")
+        self._wide_features(sorted({k for p in pairs for k in p}))
+        strong = {}
+        for i, j in sorted(pairs):
+            if self.wide.get(i) is None or self.wide.get(j) is None:
+                continue
+            m = self.wide_matches(i, j)
+            if len(m) < 300:
+                continue
+            a, b = self.wide[i].pts[m[:, 0]], self.wide[j].pts[m[:, 1]]
+            ci, cj = cams[views[i].camera_id], cams[views[j].camera_id]
+            cv2.setRNGSeed(1 + i * 100003 + j)
+            thr = 1.5 + max(ci.width, ci.height) / 1000
+            try:
+                F, k = cv2.findFundamentalMat(a, b, cv2.USAC_MAGSAC, thr, 0.9999, 20000)
+            except cv2.error:
+                continue
+            if F is None or k is None:
+                continue
+            k = k.ravel() > 0
+            # matches all over both pictures: at least 40 of the 144 cells, and a third of all matches
+            if k.sum() >= 300 and k.mean() >= 0.33 and pair_is_real(len(m), int(k.sum()), thr, ci.width, ci.height) \
+                    and min(cells(a[k], ci.width, ci.height), cells(b[k], cj.width, cj.height)) >= 40:
+                strong[(i, j)] = (m[k], a[k], b[k])
+        self.drop_indices()
+
+        def off(p):
+            """Share of a strong pair's matches that the two cameras, as they stand, don't fit."""
+            _, a, b = strong[p]
+            cam = cams[views[p[0]].camera_id]
+            fit = self._on_known_lines(views[p[0]], views[p[1]], a, b, px=max(12.0, 0.012 * max(cam.width, cam.height)))
+            return 1.0 - float(fit.mean())
+        hold = {v: 0 for v in placed}
+        for t in self.tracks:
+            if t.xyz is not None:
+                for v in t.obs:
+                    if v in hold:
+                        hold[v] += 1
+        wrong = []
+        for p in sorted(strong, key=lambda q: -len(strong[q][0])):
+            if any(u in wrong for u in p) or off(p) < 0.6:
+                continue
+            u = min(p, key=lambda v: hold[v])
+            if u in ids:
+                wrong.append(u)
+        moved = 0
+        for u in wrong:
+            v = views[u]
+            before = (v.rvec, v.tvec)
+            v.rvec = v.tvec = None
+            for t in self.tracks:                        # what tied it to the wrong place goes
+                if u in t.obs:
+                    del t.obs[u]
+            surf = Surface(cams, views, self.tracks)
+            px, X = [], []
+            mine = [p for p in strong if u in p and views[p[0] if p[1] == u else p[1]].registered]
+            for p in mine:
+                _, a, b = strong[p]
+                o, po, pu = (p[1], b, a) if p[0] == u else (p[0], a, b)
+                x, ok = surf.lift(o, po, reach=0.04, rough=0.15)
+                px.append(pu[ok]); X.append(x[ok])
+            cam = cams[v.camera_id]
+            got = place_pooled(cam, np.vstack(px), np.vstack(X), 0.006 * max(cam.width, cam.height)) if px else None
+            if got is not None:
+                v.rvec, v.tvec = got[0], got[1]
+                if any(off(p) > 0.4 for p in mine):
+                    v.rvec = v.tvec = None
+            self.tracks[:] = [t for t in self.tracks if len(t.obs) >= 2]
+            s.log_debug(f"photo {u} contradicted its match with {mine}: {'moved' if v.registered else 'left out'}")
+            self.of = {o: t for t in self.tracks for o in t.obs.items()}
+            if v.registered:
+                moved += 1
+                self._adopt([(p[0], p[1], strong[p][0]) for p in mine])
+                s.triangulate(cams, views, self.tracks)
+                s.bundle_adjust(cams, views, self.tracks, view_ids=[u], refine_intrinsics=False, max_nfev=40)
+                s.filter_points(cams, views, self.tracks)
+                s.triangulate(cams, views, self.tracks)
+        if wrong:
+            s._refine_all(cams, views, self.tracks)
+        return moved, len(wrong) - moved
+
     # -- once everything is placed: pull the joints tight
     def settle(self, ids, rounds: int = 2, near: int = 12, wide: float = 50.0) -> int:
         """Match the photos placed late (`ids`) with the photos that look from nearby, without

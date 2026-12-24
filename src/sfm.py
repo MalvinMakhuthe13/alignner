@@ -2337,6 +2337,11 @@ class IncrementalSfM:
             rescue = Rescue(self, cams, views, tracks, pairs)
             got = rescue.run(lambda: self._grow(cams, views, tracks))
             if got and self.settle:
+                late = [v.id for v in views if v.registered and v.id not in early]
+                moved, out = rescue.recheck(late)
+                if moved or out:
+                    self._note(f"{moved + out} photo(s) stood where their best match says they can't: "
+                               f"{moved} moved to where it fits, {out} left out")
                 n = rescue.settle([v.id for v in views if v.registered and v.id not in early])
                 if n:
                     self._note(f"pulled the joints tight with {n} links between neighbouring photos")
