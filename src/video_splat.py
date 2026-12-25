@@ -243,7 +243,8 @@ class VideoSplatJob:
                     r = brush_run.train(str(out_dir), str(run_dir), exe=bo.get("exe"), steps=int(bo["steps"]),
                                         max_resolution=int(bo.get("max_resolution", 1920)), hold_out=False,
                                         progress=lambda f, m: self._bar("brush", f, m),
-                                        should_stop=self._stop.is_set, live=live.update)
+                                        should_stop=self._stop.is_set, live=live.update,
+                                        grow=bool(bo.get("grow", True)))
                 except brush_run.BrushStopped as e:
                     if not e.ply:
                         raise StopJob("Stopped.")

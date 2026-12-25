@@ -168,6 +168,7 @@ class PooledStages:
         if not pairs:
             return 0, 0
         s._p(0.93, f"Checking the photos placed last against their best matches ({len(pairs)} pairs)")
+        self._match_all(pairs)
         self._wide_features(sorted({k for p in pairs for k in p}))
         strong = {}
         for i, j in sorted(pairs):
@@ -191,7 +192,7 @@ class PooledStages:
             if k.sum() >= 300 and k.mean() >= 0.33 and pair_is_real(len(m), int(k.sum()), thr, ci.width, ci.height) \
                     and min(cells(a[k], ci.width, ci.height), cells(b[k], cj.width, cj.height)) >= 40:
                 strong[(i, j)] = (m[k], a[k], b[k])
-        self.drop_indices()
+        self.tidy_indices()
 
         def off(p):
             """Share of a strong pair's matches that the two cameras, as they stand, don't fit."""
@@ -339,7 +340,7 @@ class PooledStages:
                 ready = [p for p in some if self.wide.get(p[0]) is not None and self.wide.get(p[1]) is not None]
                 with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
                     fits.update(ex.map(look, ready))
-                self.drop_indices()
+                self.tidy_indices()
             # links used for the refinement only: a point of their own for each match
             links, extra = [], []
             for (i, j), f in sorted(fits.items()):
@@ -511,9 +512,9 @@ class PooledStages:
             a, b = self.wide.get(i), self.wide.get(j)
             if a is None or b is None or a.levels[0] is None or b.levels[0] is None:
                 return 0
-            (la, lb), (da, ia), (db, ib) = (a.levels[0], b.levels[0]), self._index(i, 0), self._index(j, 0)
-            m = self.s._flann_matches_spatial(ib, da, ia, db, a.pts[la[0]:la[1]], b.pts[lb[0]:lb[1]],
-                                              near=2.5 * max(la[3], lb[3]), ratio=self.RATIO)
+            la, lb = a.levels[0], b.levels[0]
+            m = self.level_matches(i, j, 0)
+            self.first[(i, j)] = m.astype(np.int32)      # not found again if the pair is matched in full
             if len(m) < 12:
                 return 0
             cv2.setRNGSeed(1 + i * 100003 + j)
@@ -540,6 +541,21 @@ class PooledStages:
             with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
                 list(ex.map(lambda p: self.wide_matches(*p), chunk))
 
+    def _check_all(self, pairs) -> list:
+        """[(pair, its checked matches or None)] in the order given, worked out side by side.
+
+        self.raw and self.hint are put in that order too, not in the order the workers happened to finish:
+        joining parts draws its samples from them, so a scan would come out differently on each computer."""
+        pairs = list(pairs)
+        new = [p for p in pairs if p not in self.raw]
+        with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+            got = list(ex.map(self._match, pairs))
+        for kept in (self.raw, self.hint):               # as if done one after the other: later stages go by order
+            for p in new:
+                if p in kept:
+                    kept[p] = kept.pop(p)
+        return list(zip(pairs, got))
+
     def _solve_parts(self, left):
         """The photos left, solved among themselves: from the strongest link outwards, and again with
         what remains. Returns the solid parts, biggest first."""
@@ -552,8 +568,7 @@ class PooledStages:
         self._match_all(want)
         keep = (s._gauge, s._pnp_tried, s._progress)
         links = []
-        for a, b in want:
-            g = self._match((a, b))
+        for (a, b), g in self._check_all(want):
             if g is None:
                 continue
             w, h = (lambda c: (c.width, c.height))(self.cams[self.views[a].camera_id])
@@ -588,6 +603,7 @@ class PooledStages:
                 tracks: list = []
                 sub = type(self)(s, cams, views, tracks, [], only=free)
                 sub.wide, sub.found, sub.near = self.wide, self.found, self.near
+                sub.first, sub._locks = self.first, self._locks
                 sub.raw, sub.hint = self.raw, self.hint
                 s._gauge, s._pnp_tried = None, {}
                 base = [g for g in s._verified if g.i in free and g.j in free]
@@ -636,10 +652,8 @@ class PooledStages:
         self.s._p(0.93, f"Joining a part of {len(ids)} photos: {len(todo)} pairs across")
         todo = self._promising({(min(p), max(p)) for p in todo}, max(48, 12 * len(ids)))
         self._match_all(todo)
-        for p in todo:
-            if p not in self.raw:
-                self._match(p)
-        self.drop_indices()
+        self._check_all([p for p in todo if p not in self.raw])
+        self.tidy_indices()
 
     def _fit_onto(self, other, false=()):
         """Where part `other` goes on this one: (how sure, (scale, R, t)), or None if it isn't clear.
