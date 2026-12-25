@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Set, Tuple
@@ -31,6 +32,7 @@ import cv2
 import numpy as np
 
 from .rescue_parts import PooledStages
+from .room import free_gb
 
 
 # ─────────────────────────────────────────────── is a fit real, or luck?
@@ -92,7 +94,9 @@ class Rescue(PooledStages):
     LEVELS = ((800, 1.0, 8000, 15), (800, 2.0, 8000, 15), (1200, 1.0, 12000, 30))
     RATIO = 0.85
     AT_ONCE = 8            # missing photos looked at per round: the ones nearest the solved part
-    KEEP = 24              # photos whose search indices (25 MB each) stay in memory
+    KEEP = 24              # at least this many photos keep their search indices in memory …
+    LEAVE_GB = 4.0         # memory that is never taken for this: the rest of the line-up and the PC need it
+    INDEX_GB = 0.04        # … and more when there is room (a photo's three take about 40 MB with their numbers)
 
     def __init__(self, sfm, cams, views, tracks, pairs, only=None):
         self.s, self.cams, self.views, self.tracks, self.pairs = sfm, cams, views, tracks, pairs
@@ -112,6 +116,8 @@ class Rescue(PooledStages):
         for t in tracks:
             for o in t.obs.items():
                 self.of[o] = t
+        self._locks: Dict[Tuple[int, int], threading.Lock] = {}   # one search index is built once, by one worker
+        self.first: Dict[Tuple[int, int], np.ndarray] = {}       # a first look's matches (coarse level only)
         self.looked: Dict[int, int] = {}                 # rounds spent on each missing photo
         self.near = self._look_alikes()
 
@@ -176,20 +182,27 @@ class Rescue(PooledStages):
                 add(p, q)
         return out
 
+    def _room(self, held: int) -> int:
+        """For how many photos search indices may stay: rebuilding them costs time, never accuracy.
+        Only memory beyond the LEAVE_GB that stays free for everything else is used for them."""
+        return max(self.KEEP, held + int((free_gb() - self.LEAVE_GB) / self.INDEX_GB))
+
     def _wide_features(self, ids):
         s = self.s
         # features stay; the bulky search indices go when their photo isn't in use, and are rebuilt
         ready = [i for i, w in self.wide.items() if w is not None and i not in ids and any(l and l[2] for l in w.levels)]
-        for i in ready[:max(0, len(ready) + len(ids) - self.KEEP)]:
+        for i in ready[:max(0, len(ready) + len(ids) - self._room(len(ready)))]:
             self.wide[i].levels = [l and (l[0], l[1], None, l[3]) for l in self.wide[i].levels]
         todo = [i for i in ids if i not in self.wide]
 
         def one(i):
             cv2.setRNGSeed(1 + i)
-            P, D, C, levels, at = [], [], [], [], 0
-            for side, scope, budget, window in self.LEVELS:
+            P, D, C, levels, at, shared = [], [], [], [], 0, {}
+            for n, (side, scope, budget, window) in enumerate(self.LEVELS):
+                if n and (side, budget, window) != (self.LEVELS[n - 1][0],) + self.LEVELS[n - 1][2:]:
+                    shared = {}                          # another copy of the photo: find its features afresh
                 r = s._features_one(self.views[i].path, affine=True, max_side=side, budget=budget, scope=scope,
-                                    window=window, faint=0.02)
+                                    window=window, faint=0.02, shared=shared)
                 if isinstance(r, str):
                     levels.append(None)
                     continue
@@ -198,7 +211,7 @@ class Rescue(PooledStages):
                 at += len(d)
                 P.append(r["pts"]); D.append(d); C.append(r["colors"])
             return i, (_Wide(np.vstack(P), np.vstack(D), np.vstack(C), levels) if P else None)
-        with ThreadPoolExecutor(max_workers=max(1, min(3, os.cpu_count() or 2))) as ex:
+        with ThreadPoolExecutor(max_workers=max(1, min(max(3, int(free_gb() / 2)), 8, os.cpu_count() or 2))) as ex:
             for i, w in ex.map(one, todo):
                 self.wide[i] = w
 
@@ -206,12 +219,31 @@ class Rescue(PooledStages):
         """(descriptors, search index) of one level of a photo, built when first needed."""
         w = self.wide[i]
         l = w.levels[n]
-        d = w.floats(slice(l[0], l[1]))
         if l[2] is None:
-            cv2.setRNGSeed(1 + i)
-            l = (l[0], l[1], (cv2.flann_Index(d, dict(algorithm=1, trees=4)), d), l[3])
-            w.levels[n] = l
+            with self._locks.setdefault((i, n), threading.Lock()):
+                l = w.levels[n]                          # another worker may just have built it
+                if l[2] is None:
+                    d = w.floats(slice(l[0], l[1]))
+                    cv2.setRNGSeed(1 + i)
+                    l = (l[0], l[1], (cv2.flann_Index(d, dict(algorithm=1, trees=4)), d), l[3])
+                    w.levels[n] = l
         return l[2][1], l[2][0]
+
+    def tidy_indices(self) -> None:
+        """Let go of the search indices only if memory is getting short."""
+        held = sum(w is not None and any(l and l[2] for l in w.levels) for w in self.wide.values())
+        if held > self._room(held):
+            self.drop_indices()
+
+    def level_matches(self, i: int, j: int, n: int) -> np.ndarray:
+        """Matches of two photos at one scale, counted from the start of that scale's features."""
+        if n == 0 and (i, j) in self.first:
+            return self.first[(i, j)].astype(np.int64)
+        a, b = self.wide[i], self.wide[j]
+        la, lb = a.levels[n], b.levels[n]
+        (da, ia), (db, ib) = self._index(i, n), self._index(j, n)
+        return self.s._flann_matches_spatial(ib, da, ia, db, a.pts[la[0]:la[1]], b.pts[lb[0]:lb[1]],
+                                             near=2.5 * max(la[3], lb[3]), ratio=self.RATIO)
 
     def drop_indices(self) -> None:
         """Let go of the search indices; they are rebuilt if a photo is matched again."""
@@ -230,13 +262,12 @@ class Rescue(PooledStages):
         for n, (la, lb) in enumerate(zip(a.levels, b.levels)):
             if la is None or lb is None:
                 continue
-            (da, ia), (db, ib) = self._index(i, n), self._index(j, n)
-            m = self.s._flann_matches_spatial(ib, da, ia, db, a.pts[la[0]:la[1]], b.pts[lb[0]:lb[1]],
-                                              near=2.5 * max(la[3], lb[3]), ratio=self.RATIO)
+            m = self.level_matches(i, j, n)
             if len(m):
                 out.append(m + [[la[0], lb[0]]])
         m = np.vstack(out) if out else np.zeros((0, 2), np.int64)
         self.found[(i, j)] = m.astype(np.int32)
+        self.first.pop((i, j), None)
         return m
 
     def _match(self, pair):
@@ -395,8 +426,7 @@ class Rescue(PooledStages):
                 s._p(0.8 + 0.12 * have / n, f"Rescue {r + 1}: {len(self.missing())} photos left, "
                                             f"looking closer at {len(todo)} pairs")
                 self._wide_features(sorted({k for p in todo if p not in self.found for k in p}))
-                with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
-                    res = [x for x in ex.map(self._match, todo) if x is not None]
+                res = [x for _, x in self._check_all(todo) if x is not None]
                 for i, j, m in res:
                     self._link(i, j, len(m))
                 self._adopt(res)

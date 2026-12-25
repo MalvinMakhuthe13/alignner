@@ -21,7 +21,7 @@ from typing import Dict, Optional
 import cv2
 import numpy as np
 
-from . import brush_run
+from . import brush_run, pc_guard
 from .splat_live import Live
 
 CLEAN_STRENGTH = 70          # how hard "Clean the splat afterwards" cleans (0–100, see splat_clean)
@@ -38,6 +38,7 @@ class BrushJob:
         self.error: Optional[str] = None
         self.started, self.finished = time.time(), None
         self._stop = threading.Event()
+        self._pause = threading.Event()
         self.thread = threading.Thread(target=self._run, name=f"brush-{live_id}", daemon=True)
 
     # ── what the page reads
@@ -47,6 +48,14 @@ class BrushJob:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def pause(self, on: bool) -> None:
+        """Hold Brush still where it is, or let it go on. The graphics card rests meanwhile."""
+        (self._pause.set if on else self._pause.clear)()
+
+    @property
+    def paused(self) -> bool:
+        return self._pause.is_set()
 
     # ── the work
     def _progress(self, f: float, m: str) -> None:
@@ -77,7 +86,9 @@ class BrushJob:
                                     start_ply=str(own) if o.get("own") and own.exists() and not resume else None,
                                     viewer=o.get("viewer", False), extra=o.get("extra"), live=live.update,
                                     resume_ply=str(resume) if resume else None,
-                                    start_iter=int(before["steps"]) if before else 0)
+                                    start_iter=int(before["steps"]) if before else 0,
+                                    grow=o.get("grow", True), hot=o.get("hot", pc_guard.HOT),
+                                    paused=self._pause.is_set)
                 stopped = None
             except brush_run.BrushStopped as e:
                 if not e.ply or (before and e.step <= int(before["steps"])):

@@ -20,6 +20,8 @@ The result still has to pass the cross-check (src/cross_check.py) before it is k
 from __future__ import annotations
 
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -207,16 +209,16 @@ def fit_parts(cams, views_a, views_b, links, Xa, Xb, hints=None, thr_rel: float 
     Af, Bf = (A - mid).astype(np.float32), B.astype(np.float32)
     rng = np.random.default_rng(seed)
     best: List[Tuple[int, tuple]] = []
-    for turn in range(max(1, rounds // 2000)):
-        pick = sure[rng.integers(0, len(sure), (2000, 3))] if turn % 4 and len(sure) >= 12 else \
-            rng.integers(0, len(A), (2000, 3))
+
+    def tried(pick):
+        """The three best positions out of 2,000 triples: [(points that land, (scale, R, t))]."""
         P, Q = B[pick], A[pick]
         # triples that are too small, or whose sides don't scale alike, can't be right: skip early
         dp = np.linalg.norm(P - P[:, [1, 2, 0]], axis=2); dq = np.linalg.norm(Q - Q[:, [1, 2, 0]], axis=2)
         ratio = dq / np.maximum(dp, 1e-12)
         ok = (dq.min(1) > 0.25 * size) & (ratio.max(1) < 1.15 * ratio.min(1))
         if not ok.any():
-            continue
+            return []
         s, R, t = similarity(P[ok], Q[ok])
         n = np.zeros(len(s), np.int64)
         for c in range(0, len(s), 32):                       # a few at a time: all at once takes gigabytes
@@ -224,8 +226,13 @@ def fit_parts(cams, views_a, views_b, links, Xa, Xb, hints=None, thr_rel: float 
             e += (t[c:c + 32, None] - mid).astype(np.float32)
             e -= Af
             n[c:c + 32] = (np.einsum("kni,kni->kn", e, e) < (0.06 * size) ** 2).sum(1)
-        for k in np.argsort(-n)[:3]:
-            best.append((int(n[k]), (float(s[k]), R[k], t[k])))
+        return [(int(n[k]), (float(s[k]), R[k], t[k])) for k in np.argsort(-n)[:3]]
+    # drawn one after the other, worked out side by side, kept in the order drawn
+    picks = [sure[rng.integers(0, len(sure), (2000, 3))] if turn % 4 and len(sure) >= 12 else
+             rng.integers(0, len(A), (2000, 3)) for turn in range(max(1, rounds // 2000))]
+    with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+        for got in ex.map(tried, picks):
+            best += got
     if not best:
         return None
     best.sort(key=lambda b: -b[0])

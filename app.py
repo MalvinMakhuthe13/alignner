@@ -28,7 +28,7 @@ from src.sfm import IncrementalSfM, camera_center, export_colmap
 from src import scene_tools as T
 from src.dense import densify, write_ply, brush_cloud, DenseCloud
 from src.video import smart_frames
-from src import ignore
+from src import ignore, pc_guard
 from src.sections import fmt_time
 from src.safe_names import short_stem
 from src.thumb_grid import thumb_b64, thumbs_for
@@ -1843,6 +1843,20 @@ def _steps_pick(v: int) -> None:
     _steps_from("brush_steps_in")
 
 
+@st.cache_data(ttl=10, show_spinner=False)
+def _card_now():
+    """The graphics card's temperature and memory, read at most every 10 seconds."""
+    return pc_guard.read_card(timeout=2.0)
+
+
+def _rerun_part() -> None:
+    """Refresh just the part of the page that was pressed, where Streamlit can."""
+    try:
+        st.rerun(scope="fragment")
+    except (TypeError, st.errors.StreamlitAPIException):
+        st.rerun()
+
+
 def brush_steps_control() -> int:
     """How many steps Brush trains for: a slider to drag, a box to type any number into, and three
     quick picks. All three always show and always agree."""
@@ -1950,6 +1964,17 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
                                format_func=lambda v: f"up to {v}px",
                                help="Brush shrinks larger photos to this width. Larger keeps more detail and "
                                     "needs more graphics memory.")
+        grow = st.toggle("Small photos first, then larger", True, key="brush_grow",
+                         help="Brush learns the shape and colours on small photos, which is much quicker, then adds the "
+                              "fine detail at full size. Same number of steps, less time. Turn it off to train at "
+                              "full size from the first step. It isn't used with Brush's own window open.")
+        hot = st.select_slider("Pause when the graphics card gets hotter than", [75, 80, 85, 90, 0], pc_guard.HOT,
+                               key="brush_hot", format_func=lambda v: f"{v} °C" if v else "never",
+                               help="Above this Brush stands still until the card is 10 °C cooler, then carries on by "
+                                    "itself. Needs an NVIDIA card. Laptops often run warm: 80 is gentler and slower.")
+        with st.expander("How your PC is looked after"):
+            for line in pc_guard.about(_card_now(), hot or None):
+                st.caption(line)
         hold = st.toggle("Score on unseen photos", False, key="brush_hold",
                          help="Keeps every 8th photo out of training and checks the splat against it at the end "
                               "(the same photos ⑥ uses). With few photos, leave this off so Brush sees every side.")
@@ -1992,7 +2017,8 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
             if extra:
                 st.caption("Passed to Brush: `" + " ".join(extra) + "`")
     return {"exe": ss.get("brush_exe"), "steps": steps, "max_resolution": res,
-            "hold_out": hold, "clean": clean, "own": own, "viewer": viewer, "extra": extra}
+            "hold_out": hold, "clean": clean, "own": own, "viewer": viewer, "extra": extra,
+            "grow": grow, "hot": hot or None}
 
 
 def build_in_brush(out_dir: Path, opts: dict) -> bool:
@@ -2023,8 +2049,12 @@ def brush_job_panel() -> None:
     if job is None:
         return
     if job.running:
-        c1, c2 = st.columns([5, 1])
+        c1, c2, c3 = st.columns([4, 1, 1])
         c1.progress(job.fraction, job.message)
+        if c3.button("▶️ Go on" if job.paused else "⏸ Pause", key="brush_pause",
+                     help="Pause lets your graphics card rest. Nothing is lost: Brush stands still where it is."):
+            job.pause(not job.paused)
+            _rerun_part()
         if c2.button("⏹ Stop Brush", key="brush_stop", help="Ends training. The last saved splat is kept."):
             job.stop()
         st.caption(("Brush's window shows it too. " if job.opts.get("viewer") else "")

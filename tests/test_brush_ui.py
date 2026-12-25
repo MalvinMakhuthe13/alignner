@@ -113,7 +113,7 @@ def test_without_brush_the_button_waits(tmp_path, rec, monkeypatch):
 def test_pressing_things_doesnt_stop_brush_and_stop_does(tmp_path, rec, monkeypatch):
     import time
     from src import brush_job
-    monkeypatch.setenv("FAKE_BRUSH_SLOW", "0.05")                    # about 7 seconds for 30,000 steps
+    monkeypatch.setenv("FAKE_BRUSH_SLOW", "0.1")                     # about 15 seconds for 30,000 steps
     at = app(tmp_path, rec, monkeypatch)
     at = button(at, "🖌️ Build the splat").click().run()
     job = brush_job.running()
@@ -125,6 +125,14 @@ def test_pressing_things_doesnt_stop_brush_and_stop_does(tmp_path, rec, monkeypa
     while not any(brush_run._whole(p) for p in run.glob("export_*.ply")) and job.running and time.time() - t0 < 20:
         time.sleep(0.05)
     assert job.running and button(at, "🖌️ Build the splat").disabled  # still training, one at a time
+    at = button(at.run(), "⏸ Pause").click().run()                    # it stands still …
+    assert not at.exception and job.paused
+    t0 = time.time()
+    while not job.message.startswith("Paused by you") and time.time() - t0 < 10:
+        time.sleep(0.05)
+    assert job.running and job.message.startswith("Paused by you")
+    at = button(at.run(), "▶️ Go on").click().run()                   # … and goes on
+    assert not job.paused and job.running
     at = at.run()
     at = button(at, "⏹ Stop Brush").click().run()
     job.thread.join(30)

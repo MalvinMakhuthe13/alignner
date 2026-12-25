@@ -347,9 +347,30 @@ class IncrementalSfM:
             k.size *= scope
         return det.compute(img, kps) if kps else (kps, None)
 
+    @staticmethod
+    def _describe_again(det, seen, rows: np.ndarray, scope: float) -> np.ndarray:
+        """Features found before, described from `scope` times the usual surroundings.
+
+        seen: [(view, its features, which of them were inside the photo)] as _affine_features found them;
+        rows: the ones that were kept, counted over all views. The same numbers as finding and describing
+        everything anew, without the finding and without describing what isn't kept."""
+        out, at = [], 0
+        for img, ks, inside in seen:
+            a, b = np.searchsorted(rows, [at, at + len(inside)])
+            if b > a:
+                some = [ks[i] for i in inside[rows[a:b] - at]]
+                # SIFT starts from a doubled picture when any feature it gets was found there (octave -1). If none
+                # of these was, one that was goes along, so the picture pyramid is the one used for all of them
+                if not any((k.octave & 255) > 127 for k in some):
+                    some += [k for k in ks if (k.octave & 255) > 127][:1]
+                some = [cv2.KeyPoint(k.pt[0], k.pt[1], k.size * scope, k.angle, k.response, k.octave) for k in some]
+                out.append(det.compute(img, some)[1][:b - a])
+            at += len(inside)
+        return np.vstack(out)
+
     _TILTS = ((math.sqrt(2.0), (0.0, 51.0, 102.0, 153.0)), (2.0, (0.0, 36.0, 72.0, 108.0, 144.0)))
 
-    def _affine_features(self, det, gray, fmask, kps, desc, scope: float = 1.0):
+    def _affine_features(self, det, gray, fmask, kps, desc, scope: float = 1.0, seen: Optional[list] = None):
         """ASIFT-style: also detect on the photo seen at a slant (squashed along
         rotated axes), and map those keypoints back. Matches survive much
         bigger changes of viewing angle (45°+ between photos)."""
@@ -380,6 +401,8 @@ class IncrementalSfM:
                     if o:
                         all_k.append(cv2.KeyPoint(float(x), float(y), kp.size, kp.angle, kp.response, kp.octave))
                 all_d.append(d2[ok])
+                if seen is not None:
+                    seen.append((img, k2, np.flatnonzero(ok)))
         if not all_d:
             return kps, desc
         return all_k, np.vstack(all_d)
@@ -434,9 +457,14 @@ class IncrementalSfM:
 
     def _features_one(self, path, affine: Optional[bool] = None, max_side: Optional[int] = None,
                       budget: Optional[int] = None, scope: float = 1.0, window: int = 60,
-                      faint: float = 0.03):
+                      faint: float = 0.03, shared: Optional[dict] = None):
         """Read one photo and find its features (runs in a worker thread).
-        Returns a dict, or a string saying why the photo was skipped."""
+        Returns a dict, or a string saying why the photo was skipped.
+        shared: kept between calls for the same photo that differ in `scope` only, the first with scope 1:
+        the features are then found once and only described again."""
+        if shared and scope != 1.0 and "rows" in shared:
+            return dict(shared["result"], desc=self._root(
+                self._describe_again(self._detector(faint), shared["seen"], shared["rows"], scope)))
         affine = self.affine if affine is None else affine
         det = self._detector(faint)                  # one detector per call: thread-safe
         img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
@@ -472,25 +500,39 @@ class IncrementalSfM:
         if self.local_contrast:
             gray = self.even_contrast(gray, window=window)
         kps, desc = self._describe(det, gray, fmask, scope)
+        share = shared is not None and scope == 1.0 and affine and self.detector_name != "orb"
+        seen = [(gray, list(kps or []), np.arange(len(kps or [])))] if share else None
         if affine and self.detector_name != "orb":
-            kps, desc = self._affine_features(det, gray, fmask, list(kps or []), desc, scope)
+            kps, desc = self._affine_features(det, gray, fmask, list(kps or []), desc, scope, seen)
         if desc is not None and len(kps):
-            kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0], affine, budget)
+            if share:
+                _, rows = self._spread(kps, np.arange(len(kps)), gray.shape[1], gray.shape[0], affine, budget)
+                kps, desc = [kps[i] for i in rows], desc[rows]
+            else:
+                kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0], affine, budget)
         if desc is None or len(kps) < 50:
             return f"skipped {Path(path).name}: only {0 if kps is None else len(kps)} features"
         if self.detector_name != "orb":
             # RootSIFT: noticeably better matching for the same cost
-            desc = desc / (np.abs(desc).sum(axis=1, keepdims=True) + 1e-7)
-            desc = np.sqrt(desc).astype(np.float32)
-            if getattr(self, "_compact", False):
-                # big set: one byte per number instead of four (0..1 kept in steps of 1/255)
-                desc = np.clip(np.rint(desc * 255.0), 0, 255).astype(np.uint8)
+            desc = self._root(desc)
         pts = np.array([kp.pt for kp in kps], dtype=np.float64) / s
         ix = np.clip(pts[:, 0].round().astype(int), 0, w - 1)
         iy = np.clip(pts[:, 1].round().astype(int), 0, h - 1)
         colors = img[iy, ix][:, ::-1].copy()  # BGR → RGB
         known = self.focal_override or exif_focal_px(path, w, h)
-        return dict(w=w, h=h, pts=pts, desc=desc, colors=colors, known=known)
+        r = dict(w=w, h=h, pts=pts, desc=desc, colors=colors, known=known)
+        if share:
+            shared.update(result=r, seen=seen, rows=rows)
+        return r
+
+    def _root(self, desc: np.ndarray) -> np.ndarray:
+        """RootSIFT, as bytes for big sets."""
+        desc = desc / (np.abs(desc).sum(axis=1, keepdims=True) + 1e-7)
+        desc = np.sqrt(desc).astype(np.float32)
+        if getattr(self, "_compact", False):
+            # big set: one byte per number instead of four (0..1 kept in steps of 1/255)
+            desc = np.clip(np.rint(desc * 255.0), 0, 255).astype(np.uint8)
+        return desc
 
     def extract(self, paths: List[str]) -> Tuple[Dict[int, Camera], List[View]]:
         import os
