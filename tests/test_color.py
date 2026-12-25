@@ -44,3 +44,26 @@ def test_exposure_and_white_balance_are_evened_out():
         assert np.mean(after) < 0.25 * np.mean(diffs_before)
         out = export_colmap(rec, td + "/out", color_correction=corr)
         assert out["images"] == len(rec.registered_views)
+
+
+def test_black_stays_black_when_the_object_is_one_plain_colour():
+    """A flash-lit object in a dark room: noisy, nearly one colour. Matching it must not lift the
+    photo's blacks into a grey fog."""
+    from types import SimpleNamespace as NS
+    rng = np.random.default_rng(3)
+    n, m = 20, 1500
+    base = rng.normal(150, 9, m)[:, None] * np.array([1.0, 0.95, 0.88])      # nearly one colour
+    light = np.linspace(0.6, 1.4, n)
+    views, tracks = [], []
+    for v in range(n):
+        views.append(NS(id=v, registered=True,
+                        colors=np.clip(base * light[v] + rng.normal(0, 14, (m, 3)), 0, 255).astype(np.uint8)))
+    for k in range(m):
+        tracks.append(NS(obs={int(v): k for v in rng.choice(n, 5, replace=False)}))
+    corr, info = estimate_color_correction(NS(registered_views=views, views=views, points=tracks))
+    assert info["applied"]
+    black = np.zeros((4, 4, 3), np.uint8)
+    assert max(apply_correction(black, corr[v]).max() for v in range(n)) <= 15
+    seen = np.array([(views[v].colors.mean(0) * corr[v][0] + corr[v][1]).mean() for v in range(n)])
+    raw = np.array([views[v].colors.mean() for v in range(n)])
+    assert np.ptp(seen) < 0.2 * np.ptp(raw)                                  # and the brightness is evened out

@@ -381,6 +381,26 @@ def _exports(out_dir: Path) -> Dict[int, Path]:
     return {int(m.group(1)): p for p in out_dir.glob("export_*.ply") if (m := _EXPORT.search(p.name))}
 
 
+def _whole(ply: Path) -> bool:
+    """Is this save complete? A splat file says at its top how many splats follow, four bytes a number."""
+    try:
+        with open(ply, "rb") as f:
+            n = props = 0
+            for _ in range(400):
+                line = f.readline()
+                if line.startswith(b"element vertex"):
+                    n = int(line.split()[-1])
+                elif line.startswith(b"property float"):
+                    props += 1
+                elif line.strip() == b"end_header":
+                    return n > 0 and ply.stat().st_size - f.tell() >= n * props * 4
+                elif not line:
+                    return False
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def _fmt(sec: float) -> str:
     sec = int(sec)
     return f"{sec // 3600}h {sec % 3600 // 60:02d}m" if sec >= 3600 else f"{sec // 60}m {sec % 60:02d}s"
@@ -406,7 +426,7 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     if not exe:
         raise BrushError("Brush isn't installed on this computer yet. Use “Get Brush”, or pick brush_app yourself.")
     info = inspect(exe)
-    run = Path(run_dir)
+    run = Path(run_dir).resolve()          # Brush runs in its own folder, so its paths must be whole
     run.mkdir(parents=True, exist_ok=True)
     out = run / "exports"
     if out.exists():
@@ -521,6 +541,8 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
         take()
     ex = exports()
     if stopped:
+        # Brush may have been stopped in the middle of writing a save: go back to the last whole one
+        ex = {k: f for k, f in ex.items() if _whole(f)}
         last = max(ex) if ex else 0
         raise BrushStopped("Stopped." + (f" The last saved splat (step {last:,}) is in {out}." if ex else ""),
                            step=last, ply=str(ex[last]) if ex else None, seconds=time.time() - t0,

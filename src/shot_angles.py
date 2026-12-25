@@ -195,6 +195,26 @@ def place(masks, angles, *, rounds=3, el0=6.0, symmetric=True, miss=0, lens=3.0,
     return cams, lo, hi
 
 
+# Lenses to start from (focal length / longest image side). A showroom shot with the whole room in it is
+# taken with a wide lens from close by, where the near end of a car comes out a lot bigger than the far
+# end; placed with a long lens, the shape is stretched and every photo's colours land in the wrong spot.
+LENS_STARTS = (3.0, 1.5, 0.7)
+LENS_GAIN = 0.005         # a wider lens must explain the outlines this much better
+
+
+def place_any_lens(masks, angles, *, symmetric=True, miss=0, progress=None, **kw):
+    """place() from a long, a middle and a wide lens; keeps the one whose photos best predict each
+    other's outlines (each photo against the shape carved from all the others)."""
+    progress = progress or (lambda m: None); best = None
+    for lens in LENS_STARTS:
+        cams, lo, hi = place(masks, angles, symmetric=symmetric, miss=miss, lens=lens, progress=progress, **kw)
+        s = _loo_match(cams, masks, [c.th for c in cams], lo, hi, symmetric, miss, 110)
+        progress(f"lens {lens}: photos predict each other's outline {s:.3f}")
+        if best is None or s > best[0] + LENS_GAIN:
+            best = (s, cams, lo, hi)
+    return best[1:]
+
+
 def one_lens(cams, masks, angles, lo, hi, *, symmetric=True, miss=0, n=80, progress=None):
     """One lens for the whole set (lens = focal length / longest image side). Photos of one shoot
     are taken with much the same lens; fitting it once for the set, from how well every photo's
@@ -330,7 +350,7 @@ def refine_each(cams, masks, angles, lo, hi, *, symmetric=True, miss=0, n=110, p
     return cams
 
 def surface(cams, masks, lo, hi, n=320, keep=200_000, miss=0):
-    from scipy.ndimage import gaussian_filter
+    from scipy.ndimage import gaussian_filter, map_coordinates
     from skimage.measure import marching_cubes
     occ, ax, st = carve(cams, masks, lo, hi, n, miss)
     # smooth enough that the voxel steps are gone: stepped surfaces give stepped normals, and the
@@ -338,7 +358,12 @@ def surface(cams, masks, lo, hi, n=320, keep=200_000, miss=0):
     f = gaussian_filter(np.pad(occ, 4).astype(np.float32), 2.0)
     V, F, Nn, _ = marching_cubes(f, 0.5)
     V = lo + (V - 4 + 0.5) * st
-    Nn = -Nn / (np.linalg.norm(Nn, axis=1, keepdims=True) + 1e-9)   # outward
+    Nn = Nn / (np.linalg.norm(Nn, axis=1, keepdims=True) + 1e-9)
+    # outward: scikit-image has changed which way its normals point between versions, so look which
+    # side of the surface is empty (pointing inward, every photo's colours land on the wrong side)
+    Vv = (V - lo) / st + 4 - 0.5
+    if map_coordinates(f, (Vv + Nn).T, order=1).mean() > map_coordinates(f, (Vv - Nn).T, order=1).mean():
+        Nn = -Nn
     # points spread evenly over the surface itself: marching-cubes corners sit in rows one voxel
     # apart, and discs sized to the spacing along a row leave see-through gaps between rows
     rng = np.random.default_rng(0)
@@ -372,6 +397,54 @@ def colour(V, N, cams, imgs, masks):
         up = vis & (sc > best)
         col[up] = im[vi[up], ui[up], :3][:, ::-1]; best[up] = sc[up]
     return col, best
+
+
+def colours_agree(cams, imgs, masks, V, N, *, blur=0.03, shift=0.04, apart=100.0, facing=0.2) -> float:
+    """How well the photos agree on what is where on the shape: the summed match of the colours that
+    two neighbouring photos give the same surface points, weighted by how much surface they share.
+
+    Outlines can't tell front from back (a car's outline from the front-left is nearly its outline
+    from the rear-left), but the colours can: with the cameras put round the wrong way, headlights
+    land on tail-lights. Each photo is blurred and centred first, so a slightly fat shape, shadows
+    and different light don't matter."""
+    tol = 0.02 * np.ptp(V, 0).max(); seen = []
+    for c, im, m in zip(cams, imgs, masks):
+        b = _bbox(m); size = max(b[2] - b[0], b[3] - b[1]); r = max(1.0, blur * size)
+        w = cv2.GaussianBlur(m.astype(np.float32), (0, 0), r) + 1e-6
+        lab = cv2.cvtColor(im[..., :3], cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab = np.stack([cv2.GaussianBlur(lab[..., k] * m, (0, 0), r) / w for k in range(3)], -1)
+        u, v, z = c.project(V)
+        ok = (u >= 0) & (u < c.w - 1) & (v >= 0) & (v < c.h - 1) & (z > 0)
+        ui, vi = u.astype(int), v.astype(int); q = max(1, int(size / 200))
+        zb = np.full((c.h // q + 2, c.w // q + 2), np.inf)
+        np.minimum.at(zb, (vi[ok] // q, ui[ok] // q), z[ok])
+        R, t = c.Rt(); d = -R.T @ t - V; d /= np.linalg.norm(d, axis=1, keepdims=True); f = (N * d).sum(1)
+        vis = np.zeros(len(V), bool)
+        vis[ok] = z[ok] <= zb[vi[ok] // q, ui[ok] // q] + tol
+        seen.append((lab, ui, vi, vis & (f > facing), f, size, m))
+
+    def pick(s, k, dx, dy):
+        x = np.clip(s[1][k] + int(dx * s[5]), 0, s[6].shape[1] - 1)
+        y = np.clip(s[2][k] + int(dy * s[5]), 0, s[6].shape[0] - 1)
+        return s[0][y, x], s[6][y, x]
+    total = 0.0
+    for i in range(len(cams)):
+        for j in range(i + 1, len(cams)):
+            if abs((cams[i].th - cams[j].th + 180) % 360 - 180) > apart:
+                continue
+            a, b = seen[i], seen[j]; k = np.flatnonzero(a[3] & b[3])
+            if len(k) < 0.0015 * len(V):
+                continue
+            w0 = np.minimum(a[4], b[4])[k]; x0, ma = pick(a, k, 0, 0); best = -1.0
+            for dx in np.linspace(-shift, shift, 5):
+                for dy in np.linspace(-shift / 2, shift / 2, 3):
+                    y0, mb = pick(b, k, dx, dy); w = w0 * ma * mb
+                    if w.sum() < 0.6 * w0.sum():
+                        continue
+                    w = w / w.sum(); x = x0 - w @ x0; y = y0 - w @ y0
+                    best = max(best, float((w @ (x * y)).sum() / np.sqrt((w @ (x * x)).sum() * (w @ (y * y)).sum() + 1e-9)))
+            total += best * np.sqrt(len(k) / len(V))
+    return total
 
 
 # ───────────────────────────────────────────── whole build
@@ -497,19 +570,28 @@ def build_from_angles(cutouts: Sequence[str], angles: Sequence[float], out_dir: 
     tries = [angles]
     if (sides > 0.3).any() and (sides < -0.3).any():
         tries.append([(-a) % 360 for a in angles])   # both sides shot: check which way it turned
-    best = None
+    found = []
     for k, ang in enumerate(tries):
         pr(0.05 + 0.3 * k / len(tries), "Placing the cameras at your shot angles"
            + (" (checking which way it turned)" if len(tries) > 1 else ""))
-        cams, lo, hi = place(masks, ang, symmetric=symmetric, miss=miss, fixed_camera=fixed_camera,
+        cams, lo, hi = place_any_lens(masks, ang, symmetric=symmetric, miss=miss, fixed_camera=fixed_camera,
                              progress=lambda m: pr(0.05 + 0.3 * (k + 0.5) / len(tries), "Placing the cameras: " + m))
         mc, mm = mirrored(cams, masks, [c.th for c in cams]) if symmetric else ([], [])
         occ, ax, st0 = carve(cams + mc, masks + mm, lo, hi, 90, miss)
         X = _shell(occ, ax)
         sc = float(np.mean(outline_match(cams, masks, X, st0))) if len(X) else 0.0
-        if best is None or sc > best[0]:
-            best = (sc, cams, lo, hi, k)
-    _, cams, lo, hi, flipped = best
+        col = 0.0
+        if len(tries) > 1 and len(X) >= 50:
+            V, N, _ = surface(cams + mc, masks + mm, lo, hi, n=160, keep=40_000, miss=miss)
+            col = colours_agree(cams, imgs, masks, V, N)
+        found.append((sc, col, cams, lo, hi, k))
+    best = max(found, key=lambda x: x[0])
+    if len(found) > 1:
+        by_colour = max(found, key=lambda x: x[1])
+        other = min(x[1] for x in found)
+        if by_colour[1] > 0 and by_colour[1] >= 1.2 * max(other, 0.0) and by_colour[0] >= best[0] - 0.05:
+            best = by_colour                         # the colours say it clearly; outlines barely differ
+    _, _, cams, lo, hi, flipped = best
     if trim:
         pr(0.4, "Trimming background off the cut-outs")
         masks, trimmed = trim_to_others(cams, masks, [c.th for c in cams], lo, hi, symmetric=symmetric,

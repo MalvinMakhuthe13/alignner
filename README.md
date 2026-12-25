@@ -39,6 +39,9 @@ Real incremental Structure-from-Motion on the CPU (no AI, no GPU):
 - Robust initial pair, PnP registration of every next photo, multi-view triangulation
 - **Bundle adjustment** (Levenberg–Marquardt with Schur complement, Huber loss) — local after every photo, global periodically and at the end, with outlier removal
 - Image retrieval (bag of visual words) so unordered photo sets and revisits still connect
+- **Detail in the shadows**: features are found on an evened-contrast copy, so a dark room or plain white paint gives as many as good light
+- **Rescue**: photos that don't fit at first get a closer look at landmark scale (seams, panel edges, scuffs). Leftover photos are solved as parts of their own (say, the underside) and joined on whole, with every weak link voting together
+- **Cross-check**: photos placed side by side must see the same things. Look-alike parts (a car's left and right side, four wheels, paving, a ribbed sole) can't fold a scan onto itself, and a photo that can't be placed for certain is left out and named, not guessed
 - **COLMAP export** (`images/` + `sparse/0/` binary and text, full 2D↔3D tracks), undistorting images when the lens needs it — open the folder straight in **Brush**, gsplat or Nerfstudio
 - Video frame extraction and optional near-duplicate removal
 

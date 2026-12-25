@@ -137,7 +137,7 @@ class LiveCapture:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._sfm = CachedSfM(max_features=max_features, feature_max_side=feature_max_side,
-                              affine=False, guided=False, complete=False)
+                              affine=False, guided=False, complete=False, rescue=False, local_contrast=False)
         self._status: dict = {}
         self.preview: dict = {"state": "none"}
         self.finished = False          # the phone said "Done": the computer takes over

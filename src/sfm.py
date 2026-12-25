@@ -45,6 +45,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .track_diagnostics import TrackDiagnostics
 from . import ignore
+from .cross_check import REAL, CrossCheck
+from .join_parts import pose_from_points
+from .rescue import Rescue, cells, pose_is_real
 
 import cv2
 import numpy as np
@@ -80,6 +83,7 @@ class View:
     colors: np.ndarray                  # (N, 3) uint8 RGB sampled at keypoints
     rvec: Optional[np.ndarray] = None   # world → camera (Rodrigues)
     tvec: Optional[np.ndarray] = None
+    base: Optional[int] = None          # how many features came from the first pass (the rescue adds more)
 
     @property
     def registered(self) -> bool:
@@ -282,6 +286,8 @@ class IncrementalSfM:
         progress: Optional[Callable[[float, str], None]] = None,
         diagnostics_dir: Optional[str] = None,
         per_image_lens="auto",
+        local_contrast: bool = True,
+        rescue: bool = True,
     ):
         self.detector_name = detector.lower()
         self.max_features = max_features
@@ -307,6 +313,9 @@ class IncrementalSfM:
         # photos from different cameras / crops / zooms (web images, video frames from
         # several sources): every photo gets its own lens instead of sharing one by size
         self.per_image_lens = per_image_lens
+        self.local_contrast = local_contrast   # find features in the shadows too
+        self.settle = True                     # and pull what it joined on tight
+        self.rescue = rescue                   # go back for photos the first pass couldn't place
 
     # -- helpers ------------------------------------------------------------
     def _p(self, frac: float, msg: str):
@@ -318,15 +327,29 @@ class IncrementalSfM:
         self.log.append(msg)
         logger.info(msg)
 
-    def _detector(self):
+    @staticmethod
+    def log_debug(msg: str):
+        logger.debug(msg)
+
+    def _detector(self, faint: float = 0.03):
         if self.detector_name == "orb":
             return cv2.ORB_create(nfeatures=self.max_features * 3, scaleFactor=1.2, nlevels=8)
         # detect generously (incl. low-contrast detail), then spread evenly below
-        return cv2.SIFT_create(nfeatures=self.max_features * 3, contrastThreshold=0.03)
+        return cv2.SIFT_create(nfeatures=self.max_features * 3, contrastThreshold=faint)
+
+    @staticmethod
+    def _describe(det, img, mask, scope: float):
+        """Features, each described from `scope` times the usual surroundings."""
+        if scope == 1.0:
+            return det.detectAndCompute(img, mask)
+        kps = list(det.detect(img, mask))
+        for k in kps:
+            k.size *= scope
+        return det.compute(img, kps) if kps else (kps, None)
 
     _TILTS = ((math.sqrt(2.0), (0.0, 51.0, 102.0, 153.0)), (2.0, (0.0, 36.0, 72.0, 108.0, 144.0)))
 
-    def _affine_features(self, det, gray, fmask, kps, desc):
+    def _affine_features(self, det, gray, fmask, kps, desc, scope: float = 1.0):
         """ASIFT-style: also detect on the photo seen at a slant (squashed along
         rotated axes), and map those keypoints back. Matches survive much
         bigger changes of viewing angle (45°+ between photos)."""
@@ -345,7 +368,7 @@ class IncrementalSfM:
                 Wt = max(8, int(round(W / tilt)))
                 img = cv2.resize(img, (Wt, H), interpolation=cv2.INTER_AREA)
                 msk = cv2.erode(cv2.resize(msk, (Wt, H), interpolation=cv2.INTER_NEAREST), np.ones((5, 5), np.uint8))
-                k2, d2 = det.detectAndCompute(img, msk)
+                k2, d2 = self._describe(det, img, msk, scope)
                 if d2 is None or not len(k2):
                     continue
                 pts = np.array([kp.pt for kp in k2], np.float64)
@@ -361,13 +384,14 @@ class IncrementalSfM:
             return kps, desc
         return all_k, np.vstack(all_d)
 
-    def _spread(self, kps, desc, w: int, h: int, wide: Optional[bool] = None):
+    def _spread(self, kps, desc, w: int, h: int, wide: Optional[bool] = None,
+                budget: Optional[int] = None):
         """Keep `max_features`, spread evenly over the photo: each cell of a grid
         gets an equal share (half the budget) of its strongest features, the rest go to the
         strongest overall. Plain "strongest N" clusters on busy texture and
         leaves plain areas empty — uneven, gappy sparse clouds."""
         n = len(kps)
-        budget = self.max_features * (2 if (self.affine if wide is None else wide) else 1)
+        budget = budget or self.max_features * (2 if (self.affine if wide is None else wide) else 1)
         if n <= budget:
             return kps, desc
         gx, gy = 16, max(4, round(16 * h / max(1, w)))
@@ -389,12 +413,32 @@ class IncrementalSfM:
         return [kps[i] for i in idx], desc[idx]
 
     # -- 1+2 features & cameras ---------------------------------------------
-    def _features_one(self, path, wide: Optional[bool] = None):
+    @staticmethod
+    def even_contrast(gray: np.ndarray, floor: float = 4.0, window: int = 60) -> np.ndarray:
+        """The photo with the same contrast everywhere: each spot measured against the average
+        and spread of what's around it. Detail in deep shadow (a dark room behind a flash-lit
+        object) and on plain, bright surfaces (white paint, canvas) then counts as much as
+        detail in good light. `floor` keeps sensor noise in empty areas from being blown up."""
+        f = cv2.GaussianBlur(gray, (0, 0), 0.7).astype(np.float32)
+        h, w = gray.shape
+        k = 8 if max(h, w) >= 1200 else 4
+        size = (max(1, w // k), max(1, h // k))
+        sig = max(1.0, max(h, w) / window / k)
+
+        def around(a):
+            return cv2.GaussianBlur(cv2.resize(a, size, interpolation=cv2.INTER_AREA), (0, 0), sig)
+        mean = around(f)
+        spread = np.sqrt(np.maximum(around(f * f) - mean * mean, 0))
+        mean, spread = cv2.resize(mean, (w, h)), cv2.resize(spread, (w, h))
+        return np.clip(128 + 45 * (f - mean) / (spread + floor), 0, 255).astype(np.uint8)
+
+    def _features_one(self, path, affine: Optional[bool] = None, max_side: Optional[int] = None,
+                      budget: Optional[int] = None, scope: float = 1.0, window: int = 60,
+                      faint: float = 0.03):
         """Read one photo and find its features (runs in a worker thread).
-        Returns a dict, or a string saying why the photo was skipped.
-        wide: wide-angle features for this photo (default: the run's setting)."""
-        wide = self.affine if wide is None else wide
-        det = self._detector()                       # one detector per call: thread-safe
+        Returns a dict, or a string saying why the photo was skipped."""
+        affine = self.affine if affine is None else affine
+        det = self._detector(faint)                  # one detector per call: thread-safe
         img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if img is None:
             return f"skipped unreadable image {Path(path).name}"
@@ -409,10 +453,10 @@ class IncrementalSfM:
         if img.dtype != np.uint8:
             img = cv2.convertScaleAbs(img, alpha=255.0 / max(1, int(img.max())))
         h, w = img.shape[:2]
-        s = min(1.0, self.feature_max_side / max(h, w))
+        s = min(1.0, (max_side or self.feature_max_side) / max(h, w))
         small = cv2.resize(img, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else img
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        if np.median(gray) < 60:
+        if np.median(gray) < 60 and not self.local_contrast:    # even_contrast below does this job for every photo
             # dark photo (dim room, black backdrop): lift local contrast so the detector
             # finds the faint texture that's there. Photos in normal light are left as they are.
             gray = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
@@ -425,11 +469,13 @@ class IncrementalSfM:
             # something you marked to leave out (a person walking past, a logo): no features there
             km = keep.astype(np.uint8) * 255
             fmask = km if fmask is None else cv2.bitwise_and(fmask, km)
-        kps, desc = det.detectAndCompute(gray, fmask)
-        if wide and self.detector_name != "orb":
-            kps, desc = self._affine_features(det, gray, fmask, list(kps or []), desc)
+        if self.local_contrast:
+            gray = self.even_contrast(gray, window=window)
+        kps, desc = self._describe(det, gray, fmask, scope)
+        if affine and self.detector_name != "orb":
+            kps, desc = self._affine_features(det, gray, fmask, list(kps or []), desc, scope)
         if desc is not None and len(kps):
-            kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0], wide)
+            kps, desc = self._spread(kps, desc, gray.shape[1], gray.shape[0], affine, budget)
         if desc is None or len(kps) < 50:
             return f"skipped {Path(path).name}: only {0 if kps is None else len(kps)} features"
         if self.detector_name != "orb":
@@ -630,7 +676,7 @@ class IncrementalSfM:
         return np.stack([q[keep], t[keep]], axis=1)
 
     def _flann_matches_spatial(self, idx_j, d_i, idx_i, d_j, pts_i, pts_j, k: int = 6, near: float = 4.0,
-                               knn=None) -> np.ndarray:
+                               knn=None, ratio: Optional[float] = None) -> np.ndarray:
         # knn: the 8 nearest neighbours already found for guided matching (the first k are used)
         nn, dd = knn if knn is not None else idx_j.knnSearch(d_i, k, params=dict(checks=64))
         nn, dd = nn[:, :k].astype(np.int64), dd[:, :k]
@@ -639,7 +685,7 @@ class IncrementalSfM:
         far[:, 0] = False
         has = far.any(1)
         second = np.where(has, dd[np.arange(len(dd)), np.argmax(far, axis=1)], np.inf)
-        ok = dd[:, 0] < (self.ratio ** 2) * second
+        ok = dd[:, 0] < ((ratio or self.ratio) ** 2) * second
         q = np.flatnonzero(ok)
         if not len(q):
             return np.zeros((0, 2), dtype=np.int64)
@@ -1188,6 +1234,36 @@ class IncrementalSfM:
                 t_.xyz = None
         return False
 
+    def start_from(self, cams, views, tracks, i: int, j: int) -> bool:
+        """Start a model from two given photos, if their matches give solid 3D points."""
+        vi, vj = views[i], views[j]
+        ci, cj = cams[vi.camera_id], cams[vj.camera_id]
+        both = [(t.obs[i], t.obs[j]) for t in tracks if i in t.obs and j in t.obs]
+        if len(both) < 20:
+            return False
+        k = np.array(both)
+        n1, n2 = undistort_points(ci, vi.keypoints[k[:, 0]]), undistort_points(cj, vj.keypoints[k[:, 1]])
+        try:
+            cv2.setRNGSeed(1 + i)
+            E, mask = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.9999, 3.0 / ci.f)
+            if E is None or E.shape != (3, 3):
+                return False
+            good, R, t, _ = cv2.recoverPose(E, n1, n2, np.eye(3), mask=mask)
+        except cv2.error:
+            return False
+        if good < 20:
+            return False
+        vi.rvec, vi.tvec = np.zeros(3), np.zeros(3)
+        vj.rvec, vj.tvec = cv2.Rodrigues(R)[0].reshape(3), t.reshape(3)
+        if self.triangulate(cams, views, tracks) < 20 or self._median_angle(views, tracks) < math.radians(1.5):
+            vi.rvec = vi.tvec = vj.rvec = vj.tvec = None
+            for t_ in tracks:
+                t_.xyz = None
+            return False
+        self._gauge = (i, j)
+        self.bundle_adjust(cams, views, tracks, refine_intrinsics=False)
+        return True
+
     def _partial_fit(self, cams, views, pairs, tracks, max_views: int) -> Tuple[int, float, Dict[int, float]]:
         """Initialise and register up to `max_views` photos, then refine with
         free intrinsics. Returns (registered, median reprojection px, focal per camera)."""
@@ -1235,6 +1311,7 @@ class IncrementalSfM:
                 n, fac = n_fac
                 worker = copy.copy(self)
                 worker._progress, worker._diagnostics, worker._gauge, worker.log = None, None, None, []
+                worker._pnp_tried = {}
                 cs = {c: replace(cam, f=fac * max(cam.width, cam.height), k=0.0, k2=0.0) for c, cam in cams.items()}
                 vs = [replace(v, rvec=None, tvec=None) for v in views]
                 ts = [Track(obs=t.obs) for t in tracks]
@@ -1250,7 +1327,7 @@ class IncrementalSfM:
                 for n, (fac, (nreg, err, fs)) in enumerate(zip(factors, ex.map(one, enumerate(factors))), start=1):
                     results.append((nreg, err, fac, fs))
                     self._p(0.5, f"Finding the lens: {n} of {len(factors)} focal lengths tried")
-        best = max(results, key=lambda r: (r[0], -r[1]))
+        best = self._best_lens(results)
         if best[0] < 2 or not best[3]:
             for c, cam in cams.items():
                 cam.f, cam.k, cam.k2 = start[c]
@@ -1259,6 +1336,12 @@ class IncrementalSfM:
             cam.f, cam.k, cam.k2 = best[3][c], 0.0, 0.0
         self._note("focal search: " + ", ".join(f"{r[2]:.2f}→{r[1]:.2f}px/{r[0]}" for r in results)
                    + f"; using {next(iter(best[3].values())):.0f}px")
+
+    def _best_lens(self, results):
+        """The try that places the most photos, among those whose model really fits: with a wrong
+        lens photos can pile up in a wrecked model (77 px off) and still outnumber a right one."""
+        fits = [r for r in results if r[1] <= self.max_reproj_px]
+        return max(fits or results, key=lambda r: (r[0], -r[1]))
 
     def _sweep_focal_in_turn(self, cams, views, pairs, tracks, factors, sub):
         """The focal search one try after another, on the shared model (used when diagnostics are recorded)."""
@@ -1278,6 +1361,7 @@ class IncrementalSfM:
             for t in tracks:
                 t.xyz = None; t.color = None; t.error = 0.0
             self._gauge = None
+            self._pnp_tried = {}
         self._progress = quiet
         del self.log[log_len:]
         return results
@@ -1326,7 +1410,9 @@ class IncrementalSfM:
         return float(np.median(angs)) if angs else 0.0
 
     # -- 6 registration ------------------------------------------------------
-    def register_next(self, cams, views, tracks) -> Optional[int]:
+    def _register_plain(self, cams, views, tracks) -> Optional[int]:
+        """The quick way, for live capture and rough setups (rescue off): most points first,
+        and stop at the first photo with too few."""
         # 2D–3D correspondences per unregistered image
         corr: Dict[int, List[Tuple[int, np.ndarray]]] = {}
         for t in tracks:
@@ -1354,6 +1440,146 @@ class IncrementalSfM:
             v.rvec, v.tvec = rvec.reshape(3), tvec.reshape(3)
             return vid
         return None
+
+    # -- 7 triangulation -----------------------------------------------------
+    def register_next(self, cams, views, tracks) -> Optional[int]:
+        """Place the next photo. Order: how much of the photo its 3D points cover, not just how
+        many there are. A photo that doesn't fit yet is passed over, not the end of the run,
+        and is tried again once it has clearly more points to hold on to."""
+        if not self.rescue:
+            return self._register_plain(cams, views, tracks)
+        corr: Dict[int, List[Tuple[int, np.ndarray]]] = {}
+        for t in tracks:
+            if t.xyz is None:
+                continue
+            for vid, kp in t.obs.items():
+                if not views[vid].registered:
+                    corr.setdefault(vid, []).append((kp, t.xyz))
+        tried = self.__dict__.setdefault("_pnp_tried", {})
+
+        check = None
+
+        def rank(kv):
+            v, cam = views[kv[0]], cams[views[kv[0]].camera_id]
+            return -cells(v.keypoints[[k for k, _ in kv[1]]], cam.width, cam.height) * min(len(kv[1]), 200)
+        may = getattr(self, "_may_place", None)       # set while a part is built (src/rescue_parts.py)
+        for vid, items in sorted(corr.items(), key=rank):
+            if may is not None and not may(views, vid):
+                continue
+            if len(items) < 10 or len(items) < 1.1 * tried.get(vid, 0):
+                continue
+            self._borrow_lens(cams, views, vid)
+            v, cam = views[vid], cams[views[vid].camera_id]
+            obj = np.array([x for _, x in items], dtype=np.float64)
+            kps = v.keypoints[[k for k, _ in items]]
+            img = undistort_points(cam, kps)
+            tried[vid] = len(items)
+            try:
+                cv2.setRNGSeed(1 + vid)
+                got = pose_from_points(obj, img, self.max_reproj_px / cam.f)
+                if got is None or len(got[2]) < 10:
+                    logger.debug(f"photo {vid}: {len(items)} points, no fit")
+                    continue
+                rvec, tvec, _, own = got
+            except cv2.error:
+                continue                         # this photo can't be placed from these points yet
+            if not np.all(np.isfinite(rvec)) or not np.all(np.isfinite(tvec)):
+                continue
+            px, z = project(cam, rvec, tvec, obj)
+            fit = (z > 0) & (np.linalg.norm(px - kps, axis=1) <= self.max_reproj_px)
+            if fit.mean() < 0.5:
+                # Most of its points say no. It can still be right (hard photos have many false matches),
+                # but then the solver's own position must hold as well: where the two differ, the points
+                # don't pin the camera down, and a photo placed wrong keeps out every good one after it.
+                rvec, tvec = own
+                if not np.all(np.isfinite(rvec)) or not np.all(np.isfinite(tvec)):
+                    continue
+                px, z = project(cam, rvec, tvec, obj)
+                fit = (z > 0) & (np.linalg.norm(px - kps, axis=1) <= self.max_reproj_px)
+            if (not pose_is_real(len(items), int(fit.sum()), self.max_reproj_px, cam.width, cam.height)
+                    or cells(kps[fit], cam.width, cam.height) < 5):
+                logger.debug(f"photo {vid}: {int(fit.sum())} of {len(items)} points fit, "
+                             f"{cells(kps[fit], cam.width, cam.height)} cells: not enough")
+                continue                         # could be luck, or one small patch
+            if self.rescue:
+                check = check or self.cross_check(cams, views, tracks)
+                if check.contradicts(vid, rvec, tvec):
+                    logger.debug(f"photo {vid}: {int(fit.sum())} of {len(items)} points fit, but it should see "
+                                 "%d nearby points and sees %d" % check.share_seen(vid, rvec, tvec))
+                    continue                     # it would stand next to photos that see something else
+            v.rvec, v.tvec = rvec.reshape(3), tvec.reshape(3)
+            tried.pop(vid, None)
+            return vid
+        return None
+
+    def cross_check(self, cams, views, tracks) -> CrossCheck:
+        """The cross-check, with how much agreement this scan can be expected to show."""
+        return CrossCheck(cams, views, tracks, getattr(self, "_bar", None) or REAL)
+
+    def split_false_joins(self, cams, views, tracks, strict: bool = False) -> int:
+        """Take apart what was folded together by look-alike parts: keep the biggest group of
+        photos that agree on what they see, un-place the rest and cut the tracks between them,
+        so the photos can still be placed again, in the right spot."""
+        if not self.rescue or len([v for v in views if v.registered]) < 4:
+            return 0
+        check = self.cross_check(cams, views, tracks)
+        groups = check.false_joins(strict)
+        if not strict:
+            self._bar = check.real
+        if len(groups) < 2:
+            return 0
+        home = {v: n for n, g in enumerate(groups) for v in g}
+        extra = []
+        for t in tracks:
+            parts: Dict[int, Dict[int, int]] = {}
+            for vid, k in t.obs.items():
+                if vid in home:
+                    parts.setdefault(home[vid], {})[vid] = k
+            if len(parts) < 2 and 0 in parts:
+                continue
+            rest = {vid: k for vid, k in t.obs.items() if vid not in home}
+            for n, obs in sorted(parts.items()):
+                if n != 0 and len(obs) >= 2:
+                    extra.append(Track(obs=obs))
+            t.obs = {**parts.get(0, {}), **rest}
+            if len(parts.get(0, {})) < 2:
+                t.xyz = None
+        tracks += extra
+        gone = [v for g in groups[1:] for v in g]
+        for v in gone:
+            views[v].rvec = views[v].tvec = None
+        if self._gauge and any(g in gone for g in self._gauge):
+            self._gauge = (groups[0][0], groups[0][1]) if len(groups[0]) > 1 else None
+        return len(gone)
+
+    def register_ready(self, cams, views, tracks) -> int:
+        """Place the photos the last one opened the way for, without a full refinement."""
+        n = 0
+        while (vid := self.register_next(cams, views, tracks)) is not None:
+            self.triangulate(cams, views, tracks)
+            self.bundle_adjust(cams, views, tracks, view_ids=[vid] + self._neighbours(views, tracks, vid, 8),
+                               refine_intrinsics=False, max_nfev=25, max_points=6000)
+            n += 1
+        return n
+
+    def drop_loose(self, cams, views, tracks) -> List[int]:
+        """Un-place photos that hardly any point agrees with after refinement: a wrong camera
+        does more harm to a splat than a missing one."""
+        n: Dict[int, list] = {}
+        for t in tracks:
+            if t.xyz is not None:
+                for vid, kp in t.obs.items():
+                    n.setdefault(vid, []).append(kp)
+        gone = []
+        for v in views:
+            if not v.registered or v.id in (self._gauge or ()):
+                continue
+            k = n.get(v.id, [])
+            cam = cams[v.camera_id]
+            if len(k) < 10 or cells(v.keypoints[k], cam.width, cam.height) < 5:
+                v.rvec = v.tvec = None
+                gone.append(v.id)
+        return gone
 
     # -- 7 triangulation -----------------------------------------------------
     def complete_tracks(self, cams, views, tracks, radius: float = 3.0, max_desc: float = 0.35) -> int:
@@ -1569,7 +1795,7 @@ class IncrementalSfM:
     def bundle_adjust(self, cams, views, tracks, *, view_ids: Optional[List[int]] = None,
                       fix_first: Optional[List[int]] = None, fix_scale_view: Optional[int] = None,
                       refine_intrinsics: bool = True, max_nfev: int = 60,
-                      max_points: Optional[int] = None, tol: float = 1e-3) -> float:
+                      max_points: Optional[int] = None, tol: float = 1e-3, delta: float = 3.0) -> float:
         reg = [v for v in views if v.registered]
         if view_ids is not None:
             free_views = [views[i] for i in view_ids if views[i].registered]
@@ -1659,7 +1885,7 @@ class IncrementalSfM:
         X = x0[o_p:].reshape(npt, 3).copy()
         sel_of = {int(vid): np.nonzero(obs_view == vid)[0] for vid in np.unique(obs_view)}
         n_cam = 6 * nv + 3 * nc
-        delta = 2.0                                        # Huber threshold (px)
+        # delta: robust loss, matches further off than this fade out (px)
 
         # camera-parameter column indices per observation (−1 = not optimised)
         cam_cols = np.full((m, 9), -1, dtype=np.int64)
@@ -1694,10 +1920,10 @@ class IncrementalSfM:
             return res, Jc, Jp
 
         def robust(res):
-            n = np.linalg.norm(res, axis=1)
-            w = np.where(n <= delta, 1.0, delta / np.maximum(n, 1e-12))
-            cost = np.where(n <= delta, n * n, 2 * delta * n - delta * delta).sum()
-            return w, cost
+            # Cauchy loss: the further off a match is, the less it pulls. A wrong match 300 px
+            # out then barely counts, where Huber still let it tug as hard as any other
+            q = np.einsum("ij,ij->i", res, res) / (delta * delta)
+            return 1.0 / (1.0 + q), float(delta * delta * np.log1p(q).sum())
 
         # Focal priors: on low-relief scenes (drone flights) focal length and
         # altitude are nearly interchangeable, so a known focal (EXIF / user)
@@ -1709,6 +1935,18 @@ class IncrementalSfM:
             if f0:
                 nobs = int(np.count_nonzero(obs_cam == c))
                 fpri.append((6 * nv + 3 * cidx[c], f0, np.sqrt(max(nobs, 1)) / (0.2 * f0)))
+        # No lens data and many lenses (screenshots and crops, each a slightly different size): a
+        # photo held by a few points can't work out its own lens and runs off to a wild one. Each
+        # lens is softly held to what the photos agree on; a real zoom still wins with enough points.
+        if len(cam_ids) >= 3:
+            fam = self._lens_family(cams, views)
+            for c in cam_ids:
+                if cams[c].f_prior:
+                    continue
+                nobs = int(np.count_nonzero(obs_cam == c))
+                col, f0 = 6 * nv + 3 * cidx[c], fam[0] * max(cams[c].width, cams[c].height)
+                soft = np.sqrt(nobs + 100.0)
+                fpri += [(col, f0, soft / (0.15 * f0)), (col + 1, fam[1], soft / 0.15), (col + 2, fam[2], soft / 0.15)]
 
         def scale_term(poses, intr=None):
             r_all, j_all, c_all = [], [], 0.0
@@ -1720,7 +1958,7 @@ class IncrementalSfM:
                 r_all.append(r); j_all.append(jrow); c_all += r * r
             if intr is not None:
                 for col, f0, wgt in fpri:
-                    r = wgt * (intr[(col - 6 * nv) // 3, 0] - f0)
+                    r = wgt * (intr.flat[col - 6 * nv] - f0)
                     jrow = np.zeros(n_cam); jrow[col] = wgt
                     r_all.append(r); j_all.append(jrow); c_all += r * r
             if not r_all:
@@ -1857,6 +2095,23 @@ class IncrementalSfM:
             self._diagnostics.bundle_adjust_event(npt, after)
         return after
 
+    @staticmethod
+    def _lens_family(cams, views) -> Tuple[float, float, float]:
+        """(focal / long side, k1, k2) the placed photos agree on: the middle value, each
+        photo counted once."""
+        use = [cams[v.camera_id] for v in views if v.registered] or list(cams.values())
+        return (float(np.median([c.f / max(c.width, c.height) for c in use])),
+                float(np.median([c.k for c in use])), float(np.median([c.k2 for c in use])))
+
+    def _borrow_lens(self, cams, views, vid) -> None:
+        """A photo about to be placed whose lens no placed photo uses yet starts from the lens
+        the placed photos agree on (no EXIF, every photo its own size)."""
+        cam = cams[views[vid].camera_id]
+        if cam.f_prior or any(v.registered and v.camera_id == cam.id for v in views):
+            return
+        r, k, k2 = self._lens_family(cams, views)
+        cam.f, cam.k, cam.k2 = r * max(cam.width, cam.height), k, k2
+
     def filter_points(self, cams, views, tracks) -> int:
         """Drop observations that disagree with their point, then points left with < 2 views.
         Vectorised: every registered view projects all of its points in one call."""
@@ -1981,7 +2236,7 @@ class IncrementalSfM:
         first, err = None, None
         try:
             first = self._run(paths)
-            if len(first.registered_views) >= 0.95 * len(first.views) or len(paths) > retry_max:
+            if len(first.registered_views) >= (0.5 if self.rescue else 0.95) * len(first.views) or len(paths) > retry_max:
                 if report and first_end:
                     report(*first_end[-1])
                 return first
@@ -2080,34 +2335,50 @@ class IncrementalSfM:
                              "Capture with more overlap (60–80 %) and move between shots instead of rotating in place.")
         if self._diagnostics is not None:
             self._diagnostics.stage_snapshot('after_initialization', tracks, views, cams)
-        since_global = 0
-        n_total = len(views)
-        while True:
-            vid = self.register_next(cams, views, tracks)
-            if vid is None:
-                break
-            self.triangulate(cams, views, tracks)
-            if self._diagnostics is not None:
-                self._diagnostics.stage_snapshot(f'after_registration_{vid}', tracks, views, cams)
-            neigh = self._neighbours(views, tracks, vid, 8)
-            self.bundle_adjust(cams, views, tracks, view_ids=[vid] + neigh, refine_intrinsics=False, max_nfev=25,
-                               max_points=6000)
-            since_global += 1
-            nreg = len([v for v in views if v.registered])
-            if since_global >= max(5, nreg // 5):
-                self.bundle_adjust(cams, views, tracks, max_nfev=40)
-                self.filter_points(cams, views, tracks)
-                self.triangulate(cams, views, tracks)
-                if self._diagnostics is not None:
-                    self._diagnostics.stage_snapshot(f'after_global_refinement_{nreg}', tracks, views, cams)
-                since_global = 0
-            self._p(0.5 + 0.45 * nreg / n_total, f"Registered {nreg}/{n_total} images")
+        self._pnp_tried, self._bar = {}, None
+        self._grow(cams, views, tracks)
+        placed = len([v for v in views if v.registered])
+        if self.rescue and placed < len(views) and self.detector_name != "orb":
+            placed -= self.split_false_joins(cams, views, tracks)
+            early = {v.id for v in views if v.registered}
+            rescue = Rescue(self, cams, views, tracks, pairs)
+            got = rescue.run(lambda: self._grow(cams, views, tracks))
+            if got and self.settle:
+                for _ in range(3):
+                    late = [v.id for v in views if v.registered and v.id not in early]
+                    moved, out = rescue.recheck(late)
+                    if not moved and not out:
+                        break
+                    self._note(f"checked against their best matches: {moved} photo(s) moved to where they fit, "
+                               f"{out} left out")
+                    if not moved or not rescue.missing():
+                        break
+                    got += rescue.run(lambda: self._grow(cams, views, tracks))     # the way may be open now
+                n = rescue.settle([v.id for v in views if v.registered and v.id not in early])
+                if n:
+                    self._note(f"pulled the joints tight with {n} links between neighbouring photos")
+            rescue.wide.clear()
+            got = sum(v.registered for v in views) - placed
+            self._note(f"rescue: {placed}/{len(views)} placed at first, {got} more after a closer look")
+        elif self.rescue and self.settle and self.detector_name != "orb" and not self.affine \
+                and 5 <= len(views) <= 60 and len(pairs) < 2 * len(views):
+            # all placed, but hanging together by a thin ring of links: a small error in each adds up
+            # on the way round. Wide-angle matching finds more links between neighbours.
+            rescue = Rescue(self, cams, views, tracks, pairs)
+            rescue.LEVELS = rescue.LEVELS[:1]                # one coarse level finds plenty here, much sooner
+            n = rescue.settle([v.id for v in views], rounds=1, near=4)
+            if n:
+                self._note(f"few links between the photos: added {n} more between neighbours")
+            rescue.wide.clear()
         # final refinement: converged tightly (intermediate ones stop at 0.1 % gain)
         if self.complete:
             added = self.complete_tracks(cams, views, tracks)
             self._note(f"track completion: {added:,} more observations of existing points")
             if self._diagnostics is not None:
                 self._diagnostics.stage_snapshot("after_track_completion", tracks, views, cams)
+        cut = self.split_false_joins(cams, views, tracks)
+        if cut:
+            self._note(f"took out {cut} photo(s) that look-alike parts had put in the wrong place")
         if getattr(self, "_split_lenses", False):
             self._split_cameras(cams, views)
         self._p(0.96, "Final refinement of all cameras and points…")
@@ -2115,6 +2386,8 @@ class IncrementalSfM:
             self.bundle_adjust(cams, views, tracks, max_nfev=80, tol=1e-5)
             self.filter_points(cams, views, tracks)
             self.triangulate(cams, views, tracks)
+            if self.drop_loose(cams, views, tracks):
+                self._note("left out photo(s) hardly any point agreed with")
         self.filter_points(cams, views, tracks)
         self.colorize(views, tracks)
         if self._diagnostics is not None:
@@ -2128,6 +2401,43 @@ class IncrementalSfM:
         if self._diagnostics is not None:
             self._diagnostics.finalize(tracks, views, cams, pairs, self.log)
         return rec
+
+    def _grow(self, cams, views, tracks) -> int:
+        """Place photo after photo until none fits; refine along the way."""
+        n_total, since_global, placed = len(views), 0, 0
+        while True:
+            vid = self.register_next(cams, views, tracks)
+            if vid is None:
+                if not since_global:
+                    break
+                # refine everything once, then see whether that lets another photo in
+                self._refine_all(cams, views, tracks)
+                since_global = 0
+                self._pnp_tried = {}
+                continue
+            placed += 1
+            self.triangulate(cams, views, tracks)
+            if self._diagnostics is not None:
+                self._diagnostics.stage_snapshot(f'after_registration_{vid}', tracks, views, cams)
+            neigh = self._neighbours(views, tracks, vid, 8)
+            self.bundle_adjust(cams, views, tracks, view_ids=[vid] + neigh, refine_intrinsics=False, max_nfev=25,
+                               max_points=6000)
+            since_global += 1
+            nreg = len([v for v in views if v.registered])
+            if since_global >= max(5, nreg // 5):
+                self._refine_all(cams, views, tracks)
+                since_global = 0
+            self._p(0.5 + 0.3 * nreg / n_total, f"Registered {nreg}/{n_total} images")
+        return placed
+
+    def _refine_all(self, cams, views, tracks):
+        # a part of a few photos can't tell the lens from the shape: it keeps the lens it was given
+        self.bundle_adjust(cams, views, tracks, max_nfev=40, refine_intrinsics=not getattr(self, "_hold_lens", False))
+        self.filter_points(cams, views, tracks)
+        self.triangulate(cams, views, tracks)
+        if self._diagnostics is not None:
+            nreg = len([v for v in views if v.registered])
+            self._diagnostics.stage_snapshot(f'after_global_refinement_{nreg}', tracks, views, cams)
 
     @staticmethod
     def _neighbours(views, tracks, vid, k) -> List[int]:
