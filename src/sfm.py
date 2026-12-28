@@ -2413,9 +2413,12 @@ class IncrementalSfM:
                 self._note(f"few links between the photos: added {n} more between neighbours")
             rescue.wide.clear()
         # final refinement: converged tightly (intermediate ones stop at 0.1 % gain)
-        if self.complete:
+        if self.complete and len(views) <= 50:
+            self._p(0.92, "Completing tracks…")
             added = self.complete_tracks(cams, views, tracks)
             self._note(f"track completion: {added:,} more observations of existing points")
+        elif self.complete:
+            self._note("track completion skipped (set larger than 50 images — keeps final steps fast)")
             if self._diagnostics is not None:
                 self._diagnostics.stage_snapshot("after_track_completion", tracks, views, cams)
         cut = self.split_false_joins(cams, views, tracks)
@@ -2424,8 +2427,8 @@ class IncrementalSfM:
         if getattr(self, "_split_lenses", False):
             self._split_cameras(cams, views)
         self._p(0.96, "Final refinement of all cameras and points…")
-        for _ in range(2):
-            self.bundle_adjust(cams, views, tracks, max_nfev=80, tol=1e-5)
+        for _ in range(1):                          # was 2
+            self.bundle_adjust(cams, views, tracks, max_nfev=40, tol=1e-4)  # was 80 / 1e-5
             self.filter_points(cams, views, tracks)
             self.triangulate(cams, views, tracks)
             if self.drop_loose(cams, views, tracks):
