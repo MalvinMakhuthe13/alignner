@@ -2789,7 +2789,13 @@ with t_align:
                         st.image(ofi["sheet"], **FULL)
             lens = " · ".join(f"{c.width}×{c.height}  f {c.f:.0f}px  k1 {c.k:+.3f}  k2 {c.k2:+.3f}" for c in rec.cameras.values())
             st.caption(f"Lens: {lens}")
-            unplaced = [Path(v.path).name for v in rec.views if not v.registered]
+            kept = rec.placed_paths() if hasattr(rec, "placed_paths") else {v.path for v in rec.registered_views}
+            extra = getattr(rec, "extra", None) or []
+            if extra:
+                st.info(f"{sum(len(e.registered_views) for e in extra)} photo(s) kept as "
+                        f"{len(extra)} separate component(s) that could not be joined into the main model. "
+                        "They are exported beside sparse/0.")
+            unplaced = [Path(v.path).name for v in rec.views if v.path not in kept]
             if unplaced:
                 st.warning(f"{len(unplaced)} image(s) not placed: {', '.join(unplaced[:12])}{'…' if len(unplaced) > 12 else ''}. "
                            "Add photos in between, or leave them out and align again. For a few photos far apart "

@@ -142,6 +142,7 @@ class Reconstruction:
     tracks: List[Track]
     pairs: List[TwoViewGeometry] = field(default_factory=list)
     log: List[str] = field(default_factory=list)
+    extra: List["Reconstruction"] = field(default_factory=list)  # groups kept apart after a false join
 
     # convenience
     @property
@@ -152,17 +153,31 @@ class Reconstruction:
     def points(self) -> List[Track]:
         return [t for t in self.tracks if t.xyz is not None]
 
+    def placed_paths(self) -> set:
+        """Photos kept in this model or in a separate component."""
+        kept = {v.path for v in self.registered_views}
+        for extra in self.extra:
+            kept.update(extra.placed_paths())
+        return kept
+
+    def placed_count(self) -> int:
+        return len(self.placed_paths())
+
     def stats(self) -> dict:
         pts = self.points
         errs = [t.error for t in pts]
         obs = [len([v for v in t.obs if self.views[v].registered]) for t in pts]
+        extra_pts = sum(len(e.points) for e in self.extra)
+        extra_errs = [t.error for e in self.extra for t in e.points]
+        all_errs = errs + extra_errs
         return {
             "images": len(self.views),
-            "registered": len(self.registered_views),
-            "points": len(pts),
-            "mean_reprojection_error_px": float(np.mean(errs)) if errs else None,
+            "registered": self.placed_count(),
+            "points": len(pts) + extra_pts,
+            "mean_reprojection_error_px": float(np.mean(all_errs)) if all_errs else None,
             "mean_track_length": float(np.mean(obs)) if obs else None,
             "verified_pairs": len(self.pairs),
+            "components": 1 + len(self.extra),
         }
 
 
@@ -2518,7 +2533,7 @@ class IncrementalSfM:
         first, err = None, None
         try:
             first = self._run(paths)
-            if len(first.registered_views) >= (0.5 if self.rescue else 0.95) * len(first.views) or len(paths) > retry_max:
+            if first.placed_count() >= (0.5 if self.rescue else 0.95) * len(first.views) or len(paths) > retry_max:
                 if report and first_end:
                     report(*first_end[-1])
                 return first
@@ -2529,14 +2544,14 @@ class IncrementalSfM:
         if len(paths) > retry_max:
             raise err
         self.affine = True
-        note = (f"only {len(first.registered_views)}/{len(first.views)} photos placed" if first else "no start pair")
+        note = (f"only {first.placed_count()}/{len(first.views)} photos placed" if first else "no start pair")
         # Only the photos the first try left out (and their neighbours, to bridge to them) get
         # the slow wide-angle features; the rest keep the features they have, and the second
         # try starts from photos the first one placed. Shoe set (92 photos): same 70 placed,
         # the whole line-up about half the time.
         self._wide_only, self._reuse_features, self._start_in = self._retry_plan(paths, first)
         if report:
-            report(0.0, (f"Only {len(first.registered_views)} of {len(first.views)} photos placed" if first
+            report(0.0, (f"Only {first.placed_count()} of {len(first.views)} photos placed" if first
                          else "No pair of photos to start from")
                    + ", so lining up once more with wide-angle features (try 2 of 2, slower)…")
             self._progress = lambda f, m: (report(f, "Try 2 of 2 · " + m) if f < 1.0 else None)
@@ -2554,11 +2569,11 @@ class IncrementalSfM:
             self._progress = report
             self._wide_only = self._reuse_features = self._start_in = None
         second.log.insert(0, f"{note} — retried with wide-angle features")
-        if first is None or len(second.registered_views) > len(first.registered_views):
+        if first is None or second.placed_count() > first.placed_count():
             if report:
                 report(1.0, self._done_message(second) + " · from the wide-angle try")
             return second
-        first.log.insert(0, f"{note} — retried with wide-angle features ({len(second.registered_views)} placed): "
+        first.log.insert(0, f"{note} — retried with wide-angle features ({second.placed_count()} placed): "
                             "kept the first try")
         if report:
             report(1.0, self._done_message(first) + " · kept the first try")
@@ -2571,7 +2586,7 @@ class IncrementalSfM:
         feats = getattr(self, "_features_of", None) or {}
         if first is None or not feats or not first.registered_views:
             return None, None, None
-        placed = {getattr(v, "path", None) for v in first.registered_views} - {None}
+        placed = first.placed_paths()
         if not placed:
             return None, None, None
         left = [k for k, p_ in enumerate(paths) if p_ not in placed]
@@ -2582,8 +2597,9 @@ class IncrementalSfM:
     @staticmethod
     def _done_message(rec: "Reconstruction") -> str:
         st = rec.stats()
+        extra = f", {st['components']} components" if st.get("components", 1) > 1 else ""
         return (f"Done: {st['registered']}/{st['images']} images, {st['points']} points, "
-                f"{st['mean_reprojection_error_px'] or 0:.2f}px mean error")
+                f"{st['mean_reprojection_error_px'] or 0:.2f}px mean error{extra}")
 
     def _run(self, paths: List[str]) -> Reconstruction:
         # OpenCV's random numbers (FLANN trees, RANSAC) are per thread and carry over from
@@ -2669,6 +2685,12 @@ class IncrementalSfM:
         cut = self.split_false_joins(cams, views, tracks)
         if cut:
             self._note(f"took out {cut} photo(s) that look-alike parts had put in the wrong place")
+            self._pnp_tried = {}
+            self._grow(cams, views, tracks)          # they may now fit in the right spot
+            again = self.split_false_joins(cams, views, tracks)
+            if again:
+                self._note(f"took out {again} photo(s) that look-alike parts had put in the wrong place")
+        extras = self._keep_leftover_groups(cams, views, tracks, pairs)
         if getattr(self, "_split_lenses", False):
             self._split_cameras(cams, views)
         self._p(0.96, "Final refinement of all cameras and points…")
@@ -2680,18 +2702,151 @@ class IncrementalSfM:
                 self._note("left out photo(s) hardly any point agreed with")
         self.filter_points(cams, views, tracks)
         self.colorize(views, tracks)
+        for extra in extras:
+            self.bundle_adjust(extra.cameras, extra.views, extra.tracks, max_nfev=40, tol=1e-4)
+            self.filter_points(extra.cameras, extra.views, extra.tracks)
+            self.colorize(extra.views, extra.tracks)
         trim_memory()
         if self._diagnostics is not None:
             self._diagnostics.stage_snapshot('final', tracks, views, cams)
-        rec = Reconstruction(cameras=cams, views=views, tracks=tracks, pairs=pairs, log=self.log)
-        st = rec.stats()
-        unreg = [Path(v.path).name for v in views if not v.registered]
+        rec = Reconstruction(cameras=cams, views=views, tracks=tracks, pairs=pairs, log=self.log, extra=extras)
+        kept = rec.placed_paths()
+        unreg = [Path(v.path).name for v in views if v.path not in kept]
+        if extras:
+            names = []
+            for extra in extras:
+                names.append(", ".join(Path(v.path).name for v in extra.registered_views[:6])
+                             + ("…" if len(extra.registered_views) > 6 else ""))
+            self._note(f"kept {sum(len(e.registered_views) for e in extras)} photo(s) as "
+                       f"{len(extras)} separate component(s) that could not be joined: "
+                       + "; ".join(names))
         if unreg:
             self._note(f"{len(unreg)} image(s) could not be placed: {', '.join(unreg[:10])}{'…' if len(unreg) > 10 else ''}")
         self._p(1.0, self._done_message(rec))
         if self._diagnostics is not None:
             self._diagnostics.finalize(tracks, views, cams, pairs, self.log)
         return rec
+
+    def _groups_among(self, ids, pairs) -> List[List[int]]:
+        """Connected groups of photo ids, linked by verified pairs."""
+        parent = {i: i for i in ids}
+
+        def find(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        inside = set(ids)
+        for p in pairs:
+            if p.i in inside and p.j in inside:
+                ra, rb = find(p.i), find(p.j)
+                if ra != rb:
+                    parent[rb] = ra
+        groups: Dict[int, List[int]] = {}
+        for i in ids:
+            groups.setdefault(find(i), []).append(i)
+        return [g for g in groups.values() if len(g) >= 2]
+
+    def _align_group(self, cams, views, pairs, ids: List[int]) -> Optional[Reconstruction]:
+        """Line up one leftover group from the matches already found. View ids are packed
+        from 0 so the copy is a reconstruction of its own."""
+        ids = sorted(ids)
+        index = {old: new for new, old in enumerate(ids)}
+        sub_views = [View(index[i], views[i].path, views[i].camera_id, views[i].keypoints,
+                          views[i].descriptors, views[i].colors, base=views[i].base) for i in ids]
+        sub_pairs = [replace(p, i=index[p.i], j=index[p.j]) for p in pairs if p.i in index and p.j in index]
+        if not sub_pairs:
+            return None
+        sub_cams = {c: replace(cam) for c, cam in cams.items()}
+        tracks = self.build_tracks(sub_views, sub_pairs)
+        keep = (self._gauge, getattr(self, "_pnp_tried", {}), getattr(self, "_bar", None),
+                self._progress, getattr(self, "_diagnostics", None))
+        self._gauge, self._pnp_tried, self._bar, self._progress, self._diagnostics = None, {}, None, None, None
+        try:
+            if not self.initialize(sub_cams, sub_views, sub_pairs, tracks):
+                return None
+            self._grow(sub_cams, sub_views, tracks)
+            self.split_false_joins(sub_cams, sub_views, tracks)
+            if sum(v.registered for v in sub_views) < 2:
+                return None
+            self._refine_all(sub_cams, sub_views, tracks)
+            self.filter_points(sub_cams, sub_views, tracks)
+            self.colorize(sub_views, tracks)
+            return Reconstruction(cameras=sub_cams, views=sub_views, tracks=tracks, pairs=sub_pairs)
+        finally:
+            self._gauge, self._pnp_tried, self._bar, self._progress, self._diagnostics = keep
+
+    def _reconstruction_from_part(self, part, pairs) -> Optional[Reconstruction]:
+        """A solved leftover part, packed as its own reconstruction."""
+        ids = [i for i in part.ids() if part.views[i].registered]
+        if len(ids) < 2:
+            return None
+        index = {old: new for new, old in enumerate(ids)}
+        sub_views = []
+        for old in ids:
+            v = part.views[old]
+            sub_views.append(View(index[old], v.path, v.camera_id, v.keypoints, v.descriptors, v.colors,
+                                  None if v.rvec is None else np.array(v.rvec, copy=True),
+                                  None if v.tvec is None else np.array(v.tvec, copy=True), v.base))
+        sub_tracks = []
+        for t in part.tracks:
+            obs = {index[vid]: kp for vid, kp in t.obs.items() if vid in index}
+            if len(obs) >= 2:
+                sub_tracks.append(Track(obs=obs, xyz=None if t.xyz is None else np.array(t.xyz, copy=True),
+                                        color=None if t.color is None else np.array(t.color, copy=True),
+                                        error=t.error))
+        sub_pairs = [replace(p, i=index[p.i], j=index[p.j]) for p in pairs if p.i in index and p.j in index]
+        sub_cams = {c: replace(cam) for c, cam in part.cams.items()}
+        self.filter_points(sub_cams, sub_views, sub_tracks)
+        self.colorize(sub_views, sub_tracks)
+        if sum(v.registered for v in sub_views) < 2:
+            return None
+        return Reconstruction(cameras=sub_cams, views=sub_views, tracks=sub_tracks, pairs=sub_pairs)
+
+    def _try_join_part(self, rescue, part) -> bool:
+        """Join a leftover part onto the main model when the object (or the room) holds them."""
+        if len(rescue.ids()) < 2 or len(part.ids()) < 2:
+            return False
+        fit = rescue._fit_onto(part)
+        if fit is None:
+            return False
+        return bool(rescue._attach(part, fit[1]))
+
+    def _keep_leftover_groups(self, cams, views, tracks, pairs) -> List[Reconstruction]:
+        """After a false join is split, keep the photos that were taken out.
+
+        First try to join a rebuilt group onto the main model through the shared object.
+        If that is not certain, keep the group as its own component and say so."""
+        extras: List[Reconstruction] = []
+        if not self.rescue:
+            return extras
+        missing = [v.id for v in views if not v.registered]
+        if len(missing) < 2:
+            return extras
+        self._p(0.94, f"Keeping {len(missing)} photo(s) that were split off or left out")
+        kept_paths = set()
+        rescue = Rescue(self, cams, views, tracks, pairs)
+        try:
+            for part in rescue._solve_parts(set(missing)):
+                if self._try_join_part(rescue, part):
+                    kept_paths.update(views[i].path for i in part.ids() if views[i].registered)
+                    continue
+                extra = self._reconstruction_from_part(part, pairs)
+                if extra is not None:
+                    extras.append(extra)
+                    kept_paths.update(v.path for v in extra.registered_views)
+                    self._note(f"{len(extra.registered_views)} photo(s) fit together as a part of their own")
+        finally:
+            rescue.wide.clear()
+        still = [v.id for v in views if not v.registered and v.path not in kept_paths]
+        for group in self._groups_among(still, pairs):
+            extra = self._align_group(cams, views, pairs, group)
+            if extra is None:
+                continue
+            extras.append(extra)
+            self._note(f"{len(extra.registered_views)} photo(s) fit together as a part of their own")
+        return extras
 
     def _grow(self, cams, views, tracks) -> int:
         """Place photo after photo until none fits; refine along the way."""
@@ -2798,7 +2953,8 @@ def _inner_rect(cam: Camera) -> Tuple[int, int, int, int]:
 
 
 def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: float = 0.005,
-                  copy_images: bool = True, extra_points=None, color_correction=None) -> dict:
+                  copy_images: bool = True, extra_points=None, color_correction=None,
+                  model: int = 0) -> dict:
     """
     Write a COLMAP model Brush / gsplat / Nerfstudio can train on:
 
@@ -2808,6 +2964,9 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
         out_dir/sparse/0/cameras.{bin,txt}
         out_dir/sparse/0/images.{bin,txt}
         out_dir/sparse/0/points3D.{bin,txt}
+
+    Extra components that could not be joined are written beside it as sparse/1,
+    sparse/2, … so those photos are kept instead of dropped.
 
     Cameras are written as PINHOLE (what splat trainers expect). If the
     estimated radial distortion is non-negligible the images are undistorted
@@ -2821,7 +2980,7 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
     """
     out = Path(out_dir)
     img_dir = out / "images"
-    sp = out / "sparse" / "0"
+    sp = out / "sparse" / str(model)
     img_dir.mkdir(parents=True, exist_ok=True)
     sp.mkdir(parents=True, exist_ok=True)
 
@@ -2988,8 +3147,20 @@ def export_colmap(rec: Reconstruction, out_dir: str, *, undistort_threshold: flo
             col = t.color if t.color is not None else (128, 128, 128)
             f.write(f"{t.xyz[0]:.6f} {t.xyz[1]:.6f} {t.xyz[2]:.6f} {int(col[0])} {int(col[1])} {int(col[2])}\n")
 
-    return {"path": str(out), "images": len(image_rows), "points": len(pts), "dense_points": len(ex_p), "cameras": len(used_cams),
-            "undistorted": any(undistort.values())}
+    info = {"path": str(out), "images": len(image_rows), "points": len(pts), "dense_points": len(ex_p), "cameras": len(used_cams),
+            "undistorted": any(undistort.values()), "components": 1}
+    extras = list(getattr(rec, "extra", None) or [])
+    if extras and model == 0:
+        n_img, n_pts = info["images"], info["points"]
+        for k, extra in enumerate(extras, start=1):
+            more = export_colmap(extra, out_dir, undistort_threshold=undistort_threshold,
+                                 copy_images=copy_images, extra_points=None, color_correction=None, model=k)
+            n_img += more["images"]
+            n_pts += more["points"]
+        info["images"] = n_img
+        info["points"] = n_pts
+        info["components"] = 1 + len(extras)
+    return info
 
 
 # ─────────────────────────────────────────────────────────────── reader (for tests / round trips)
