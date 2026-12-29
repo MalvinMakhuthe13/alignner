@@ -115,7 +115,7 @@ def main(argv=None) -> int:
         cloud = densify(rec)
         extra = (cloud.points, cloud.colors)
         Path(a.out).mkdir(parents=True, exist_ok=True)
-        write_ply(str(Path(a.out) / "dense_points.ply"), cloud)
+        write_ply(str(Path(a.out) / "dense_points.ply"), cloud, rec=rec)
         print(f"Dense cloud: {len(cloud):,} points from {cloud.pairs_used} photo pairs")
     if a.brush:
         from src.dense import brush_cloud, write_ply, DenseCloud
@@ -123,7 +123,8 @@ def main(argv=None) -> int:
         P, C, binfo = brush_cloud(rec, cloud if a.dense else None, target=a.brush)
         extra = (P, C)
         Path(a.out).mkdir(parents=True, exist_ok=True)
-        write_ply(str(Path(a.out) / "brush_points.ply"), DenseCloud(points=P, colors=C, support=np.zeros(len(P), np.int32), pairs_used=0))
+        write_ply(str(Path(a.out) / "brush_points.ply"), DenseCloud(points=P, colors=C, support=np.zeros(len(P), np.int32), pairs_used=0),
+                  rec=rec, source=cloud if a.dense else None)
         print(f"Brush-ready cloud: {binfo['points']:,} points ({binfo['gaps_filled']:,} gaps filled)")
     if extra is not None:   # add the dense/Brush points; the photos are already there
         info = export_colmap(rec, a.out, extra_points=extra, copy_images=False)

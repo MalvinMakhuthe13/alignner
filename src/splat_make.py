@@ -44,6 +44,7 @@ class Scene:
     size: List[Tuple[int, int]]  # (w, h)
     xyz: np.ndarray              # (N,3) points3D
     rgb: np.ndarray              # (N,3) uint8
+    normals: Optional[np.ndarray] = None   # (N,3) saved surface normals; zero rows are unknown
 
     def centre(self, i: int) -> np.ndarray:
         return -self.R[i].T @ self.t[i]
@@ -196,13 +197,13 @@ def _bilinear(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
 
 # ───────────────────────────────────────────── splats
 def snap_to_surface(P: np.ndarray, N: np.ndarray, spacing: np.ndarray, k: int = 16,
-                    max_move: float = 1.0) -> np.ndarray:
+                    max_move: float = 1.0, workers: int = -1) -> np.ndarray:
     """Move points along their normal onto the plane through their k neighbours.
 
     Only the off-surface offset is removed (points never slide sideways), and the
     move is capped at max_move x the local spacing so real edges and corners survive."""
     from scipy.spatial import cKDTree
-    _, nb = cKDTree(P).query(P, k=k, workers=-1)
+    _, nb = cKDTree(P).query(P, k=k, workers=workers)
     out = P.copy()
     for a in range(0, len(P), 200_000):
         b = min(len(P), a + 200_000)
@@ -259,16 +260,48 @@ def _fit_view_colour(P, samples, colour, reg1: float = 0.001, reg2: float = 0.00
     return (dc * SH_C0 + 0.5) * 255.0, rest.reshape(n, 3 * (nb - 1))
 
 
+def _given_normals(P: np.ndarray, given: Optional[np.ndarray], workers: int = -1) -> np.ndarray:
+    from .dense import estimate_normals
+    if given is None or np.shape(given) != (len(P), 3):
+        return estimate_normals(P.astype(np.float32), k=16, workers=workers).astype(np.float64)
+    N = np.nan_to_num(np.array(given, np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    ln = np.linalg.norm(N, axis=1)
+    ok = ln > 1e-6
+    if not ok.any():
+        return estimate_normals(P.astype(np.float32), k=16, workers=workers).astype(np.float64)
+    N[ok] /= ln[ok, None]
+    if not ok.all():
+        N[~ok] = estimate_normals(P.astype(np.float32), k=16, workers=workers)[~ok]
+    return N
+
+
+def _carry_normals(src_P: np.ndarray, src_N: np.ndarray, P: np.ndarray) -> np.ndarray:
+    """Normals of the nearest saved point for each of P (zero where none is close)."""
+    from scipy.spatial import cKDTree
+    out = np.zeros((len(P), 3))
+    if len(src_P) < 2 or not len(P):
+        return out
+    tree = cKDTree(src_P)
+    gap = float(np.median(tree.query(src_P[:: max(1, len(src_P) // 20000)], k=2)[0][:, 1]))
+    d, j = tree.query(P, k=1, workers=-1, distance_upper_bound=max(2.0 * gap, 1e-9))
+    ok = np.isfinite(d)
+    out[ok] = src_N[j[ok]]
+    return out
+
+
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.35,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
-                sharpness: float = 2.0, view_colour: bool = False,
+                sharpness: float = 2.0, view_colour: bool = False, normals: Optional[np.ndarray] = None,
+                threads: Optional[int] = None,
                 progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
     """Points → surface discs with colours solved from the training photos.
 
     view_colour: each disc keeps how it looks from each photo's direction (degree-2 spherical
     harmonics fitted to the photos that see it), instead of one colour for all directions. For a
     few photos far apart on an approximate shape: seen from a photo's own direction, the splat
-    then looks like that photo, and in between it blends."""
+    then looks like that photo, and in between it blends.
+    normals (or scene.normals): saved surface normals that orient the discs. Missing or zero normals
+    are worked out from the neighbouring points."""
     from scipy.spatial import cKDTree
     from .dense import estimate_normals
     pr = progress or (lambda f, m: None)
@@ -276,13 +309,14 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     if len(P) < 100:
         raise ValueError("Too few points — export with the dense cloud (Everything / Brush-ready).")
     pr(0.02, "Surface normals")
-    N = estimate_normals(P.astype(np.float32), k=16).astype(np.float64)
-    dist, _ = cKDTree(P).query(P, k=k + 1, workers=-1)
+    workers = int(threads) if threads else -1
+    N = _given_normals(P, normals if normals is not None else getattr(scene, "normals", None), workers)
+    dist, _ = cKDTree(P).query(P, k=k + 1, workers=workers)
     spacing = np.median(dist[:, 1:], axis=1)
     typical = float(np.median(spacing))
     if snap:
         # pull each point onto the local surface of its neighbours (depth noise → a thin, crisp surface)
-        P = snap_to_surface(P, N, spacing)
+        P = snap_to_surface(P, N, spacing, workers=workers)
     lonely = spacing > 3.0 * typical                               # strays in the air: no splat at all
     spacing = np.minimum(spacing, 1.5 * typical)                   # sparse areas don't get huge discs
 
@@ -385,12 +419,48 @@ def write_splat_ply(path: str, s: Dict[str, np.ndarray]) -> None:
 
 
 # ───────────────────────────────────────────── whole pipeline (app + command line)
-def read_point_ply(path: str) -> Tuple[np.ndarray, np.ndarray]:
-    """x y z red green blue binary PLY (Alignner's dense / Brush-ready clouds)."""
+_PLY_TYPES = {"float": "<f4", "float32": "<f4", "double": "<f8", "float64": "<f8", "uchar": "u1", "uint8": "u1",
+              "char": "i1", "int8": "i1", "short": "<i2", "int16": "<i2", "ushort": "<u2", "uint16": "<u2",
+              "int": "<i4", "int32": "<i4", "uint": "<u4", "uint32": "<u4"}
+
+
+def read_point_ply_full(path: str) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """(xyz, rgb, normals or None) from a binary point PLY: Alignner's dense / Brush-ready clouds,
+    with or without nx ny nz."""
     data = Path(path).read_bytes()
     end = data.index(b"end_header\n") + len(b"end_header\n")
-    rec = np.frombuffer(data[end:], dtype=[("p", "<f4", 3), ("c", "u1", 3)])
-    return rec["p"].astype(np.float64), rec["c"].copy()
+    fields, count, in_vertex = [], None, False
+    for line in data[:end].decode("ascii", "replace").splitlines():
+        w = line.split()
+        if w[:1] == ["element"] and len(w) == 3:
+            in_vertex = w[1] == "vertex"
+            if in_vertex:
+                count = int(w[2])
+        elif w[:1] == ["property"] and in_vertex:
+            if len(w) != 3 or w[1] not in _PLY_TYPES:
+                raise ValueError(f"Unsupported PLY property: {line}")
+            fields.append((w[2], _PLY_TYPES[w[1]]))
+    names = [f for f, _ in fields]
+    if not all(a in names for a in "xyz"):
+        raise ValueError("The PLY has no x y z points.")
+    rec = np.frombuffer(data, dtype=fields, count=count, offset=end)
+    P = np.stack([rec[a] for a in "xyz"], 1).astype(np.float64)
+    if all(a in names for a in ("red", "green", "blue")):
+        C = np.stack([rec[a] for a in ("red", "green", "blue")], 1).astype(np.uint8)
+    else:
+        C = np.full((len(P), 3), 128, np.uint8)
+    N = None
+    if all(a in names for a in ("nx", "ny", "nz")):
+        N = np.stack([rec[a] for a in ("nx", "ny", "nz")], 1).astype(np.float64)
+        if not np.any(np.isfinite(N) & (N != 0)):
+            N = None
+    return P, C, N
+
+
+def read_point_ply(path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """x y z red green blue binary PLY (Alignner's dense / Brush-ready clouds)."""
+    P, C, _ = read_point_ply_full(path)
+    return P, C
 
 
 MIN_POINTS = 50_000
@@ -399,20 +469,59 @@ MIN_POINTS = 50_000
 def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = True, clean: bool = True,
                        surroundings: bool = True, polish_width: int = 480, polish_crop: int = 200,
                        max_growth: float = 1.6, structure: float = 0.2, sharpness: float = 2.0,
-                       progress: Optional[Callable[[float, str], None]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
+                       progress: Optional[Callable[[float, str], None]] = None,
+                       splat_budget: Optional[int] = None, sh_degree: Optional[int] = None,
+                       threads: Optional[int] = None, seed_share: float = 0.8, use_normals: bool = True,
+                       guard: Optional[Callable[..., Optional[str]]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
     (splats, info); info["warning"] says when there are too few points to
-    expect good splats."""
+    expect good splats.
+
+    splat_budget: thin the seed cloud evenly and keep the result (surroundings and growth included)
+    within this many splats. seed_share: the part of it given to the seed when surroundings or growth
+    will follow. sh_degree: 0 keeps one colour per splat, 1 or more lets polish learn view colour.
+    threads: limit on worker threads. guard: see splat_polish.polish."""
+    if threads:
+        from .hw_adapt import thread_limit
+        with thread_limit(threads):
+            return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width,
+                                       polish_crop, max_growth, structure, sharpness, progress, splat_budget,
+                                       sh_degree, threads, seed_share, use_normals, guard)
+    return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
+                               max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
+                               seed_share, use_normals, guard)
+
+
+def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
+                        max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
+                        seed_share, use_normals, guard):
     pr = progress or (lambda f, m: None)
     scene = load_colmap(folder)
     info: dict = {"source": "points3D"}
     dense = Path(folder) / "dense_points.ply"
+    saved = None
     if dense.exists():
-        P, C = read_point_ply(str(dense))
+        P, C, N = read_point_ply_full(str(dense))
         if len(P) > len(scene.xyz):
             scene.xyz, scene.rgb = P, C
             info["source"] = "dense cloud"
+            if use_normals:
+                scene.normals = N
+        elif N is not None:
+            saved = (P, N)
+    brush = Path(folder) / "brush_points.ply"
+    if use_normals and info["source"] == "points3D":
+        if saved is None and brush.exists():
+            try:
+                P, _, N = read_point_ply_full(str(brush))
+                saved = (P, N) if N is not None else None
+            except (ValueError, OSError):
+                saved = None
+        if saved is not None:
+            scene.normals = _carry_normals(saved[0], saved[1], scene.xyz)
+    if scene.normals is not None:
+        info["normals"] = "saved"
     info["points"] = len(scene.xyz)
     if len(scene.xyz) < MIN_POINTS:
         info["warning"] = (f"Only {len(scene.xyz):,} points: splats will have gaps. Build the dense cloud in "
@@ -429,17 +538,38 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     train = [i for i in train if not scene.names[i].startswith("closeup_")]
     test = [i for i in test if not scene.names[i].startswith("closeup_")]
     info["train"], info["test"] = len(train), len(test)
+    more = {"threads": threads} if threads else {}
+    if splat_budget:
+        from .splat_seed import cap_with_background, thin_cloud, thin_splats
+        splat_budget = max(100, int(splat_budget))
+        grows = surroundings or (polish_steps and max_growth > 1)
+        seed = max(100, int(splat_budget * (seed_share if grows else 1.0)))
+        if len(scene.xyz) > seed:
+            pr(0.01, f"Thinning {len(scene.xyz):,} points to {seed:,}")
+            scene.xyz, scene.rgb, scene.normals = thin_cloud(scene.xyz, scene.rgb, scene.normals, seed)
+        info["seed_points"], info["splat_budget"] = len(scene.xyz), splat_budget
     sp = make_splats(scene, train, sharpness=sharpness, view_colour=bool(info.get("shot_angles")),
-                     progress=lambda f, m: pr(0.25 * f, m))
+                     progress=lambda f, m: pr(0.25 * f, m), **more)
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
         info["surroundings"] = binfo["added"]
         info["floor_replaced"] = binfo.get("floor_splats_replaced", 0)
+        if splat_budget and len(sp["xyz"]) > splat_budget:
+            sp = cap_with_background(sp, len(sp["xyz"]) - binfo["added"], splat_budget)
     if polish_steps:
         from .splat_polish import polish
+        extra = {}
+        if splat_budget:
+            max_growth = min(max_growth, max(1.0, splat_budget / max(1, len(sp["xyz"]))))
+        if sh_degree is not None and sh_degree <= 0 and "f_rest" not in sp:
+            extra["lr_sh"] = 0.0
+        if guard is not None:
+            extra["guard"] = guard
         sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop, max_growth=max_growth,
                     structure=structure,
-                    progress=lambda f, m: pr(0.3 + 0.65 * f, m))
+                    progress=lambda f, m: pr(0.3 + 0.65 * f, m), **extra)
+        if "lr_sh" in extra:
+            sp.pop("f_rest", None)
     if clean:
         from .splat_clean import clean_splats
         arr = _as_struct(sp)
@@ -451,6 +581,8 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
         from .closeup_place import add_closeups
         sp, parts = add_closeups(folder, scene, sp, progress=lambda f, m: pr(0.96 + 0.03 * f, m))
         info["closeups"] = [p.__dict__ for p in parts]
+        if splat_budget:
+            sp = thin_splats(sp, splat_budget)
     info["splats"] = len(sp["xyz"])
     pr(1.0, f"{len(sp['xyz']):,} splats")
     return sp, info
