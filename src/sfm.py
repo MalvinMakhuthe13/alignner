@@ -1726,7 +1726,12 @@ class IncrementalSfM:
         so the photos can still be placed again, in the right spot."""
         if not self.rescue or len([v for v in views if v.registered]) < 4:
             return 0
-        check = self.cross_check(cams, views, tracks)
+        if self._scale is not None and len(views) > 100:
+            from .scalable_grow import NearCheck
+            ix = TrackIndex(tracks, len(views))
+            check = NearCheck(cams, views, tracks, getattr(self, "_bar", None) or REAL, index=ix if ix.usable else None)
+        else:
+            check = self.cross_check(cams, views, tracks)
         groups = check.false_joins(strict)
         if not strict:
             self._bar = check.real
@@ -2679,7 +2684,13 @@ class IncrementalSfM:
 
     def _grow(self, cams, views, tracks) -> int:
         """Place photo after photo until none fits; refine along the way."""
+        if self._scale is not None and getattr(self, "_may_place", None) is None:
+            return self._scalable_grow(cams, views, tracks)
         return self._indexed(views, tracks, self._grow_steps, cams, views, tracks)
+
+    def _scalable_grow(self, cams, views, tracks) -> int:
+        from .scalable_grow import grow
+        return grow(self, cams, views, tracks, self._scale, workers=getattr(self, "_grow_workers", self._scale.cores))
 
     def _grow_steps(self, cams, views, tracks) -> int:
         n_total, since_global, placed = len(views), 0, 0
