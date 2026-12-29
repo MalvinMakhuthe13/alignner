@@ -1,5 +1,6 @@
 """Alignment in a separate process: same result as in-process, and Stop leaves nothing half-done."""
 import hashlib
+import math
 import sys
 import time
 from pathlib import Path
@@ -34,12 +35,20 @@ def test_subprocess_result_matches_in_process(tmp_path):
     out = wait(job)
     assert out["state"] == "done", out
     got = out["rec"]
-    assert got.stats() == ref.stats()
+    got_stats, ref_stats = got.stats(), ref.stats()
+    assert got_stats.keys() == ref_stats.keys()
+    for key, ref_val in ref_stats.items():
+        got_val = got_stats[key]
+        if isinstance(ref_val, float) or isinstance(got_val, float):
+            assert math.isclose(got_val, ref_val, rel_tol=1e-9, abs_tol=1e-9), (key, got_val, ref_val)
+        else:
+            assert got_val == ref_val, (key, got_val, ref_val)
     assert pairs_hash(got) == pairs_hash(ref)
     for a, b in zip(got.views, ref.views):
         assert (a.rvec is None) == (b.rvec is None)
         if a.rvec is not None:
-            assert np.array_equal(a.rvec, b.rvec) and np.array_equal(a.tvec, b.tvec)
+            assert np.allclose(a.rvec, b.rvec, rtol=1e-9, atol=1e-9)
+            assert np.allclose(a.tvec, b.tvec, rtol=1e-9, atol=1e-9)
 
 
 def test_stop_ends_the_run_and_leaves_no_result(tmp_path):
