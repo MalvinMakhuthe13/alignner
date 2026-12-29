@@ -69,9 +69,9 @@ def splat_ceiling(card: Optional[Card]) -> Optional[int]:
     return int(min(10_000_000, max(300_000, free * 500_000)) // 50_000 * 50_000)
 
 
-def start_kwargs() -> dict:
+def start_kwargs(low: bool = True) -> dict:
     """What to add to Popen so the program starts without a window and behind everything else (Windows)."""
-    return {"creationflags": NO_WINDOW | BELOW_NORMAL} if IS_WIN else {}
+    return {"creationflags": NO_WINDOW | (BELOW_NORMAL if low else 0)} if IS_WIN else {}
 
 
 def step_back(pid: int) -> None:
@@ -162,8 +162,22 @@ class Guard:
             self._rest, self.paused, self.why = self.rested, False, ""
 
 
-def about(card: Optional[Card], hot: Optional[float] = HOT) -> List[str]:
-    """What is being looked after, in short lines for the page."""
+def about(card: Optional[Card], hot: Optional[float] = HOT, plan: Optional[dict] = None) -> List[str]:
+    """What is being looked after, in short lines for the page. plan: the fitted settings (hw_tier.plan)."""
+    if plan is not None:
+        lines = about(card, hot)
+        if not plan.get("low_priority", True):
+            lines[0] = ("Brush runs at normal priority, and other heavy Alignner steps wait while it trains, "
+                        "because this computer has few processor threads.")
+        if card is not None and not plan.get("use_card_ceiling"):
+            lines.pop()
+        if card is None or not plan.get("use_card_ceiling"):
+            lines.append(f"At most {plan['max_splats']:,} splats, to fit this computer.")
+        if plan.get("critical_ram_gb"):
+            lines.append(f"If free memory stays under {plan['critical_ram_gb']:g} GB, Brush is stopped.")
+        lines.append("If Brush runs out of memory, loses the graphics or hangs, Alignner tries again with lighter "
+                     "settings and keeps the last save.")
+        return lines
     if card is None:
         return ["Brush runs behind your other programs.",
                 "This card's temperature can't be read from here (that works on NVIDIA cards), so use Pause if it gets hot."]

@@ -13,7 +13,6 @@ import sys
 import time
 import json
 import shutil
-import tempfile
 import zipfile
 import zlib
 from pathlib import Path
@@ -28,7 +27,7 @@ from src.sfm import IncrementalSfM, camera_center, export_colmap
 from src import scene_tools as T
 from src.dense import densify, write_ply, brush_cloud, DenseCloud
 from src.video import smart_frames
-from src import ignore, pc_guard
+from src import ignore, pc_guard, hw_tier, work_dir
 from src.sections import fmt_time
 from src.safe_names import short_stem
 from src.thumb_grid import thumb_b64, thumbs_for
@@ -373,7 +372,7 @@ def _video_on_disk(vf) -> Path:
     key = _video_key(vf)
     p_ = cache.get(key)
     if not p_ or not Path(p_).exists():
-        d = Path(tempfile.mkdtemp(prefix="alignner_vid_"))
+        d = Path(work_dir.make(prefix="alignner_vid_"))
         p_ = str(d / (short_stem(vf.name) + Path(vf.name).suffix))
         Path(p_).write_bytes(vf.getvalue())
         cache[key] = p_
@@ -605,7 +604,7 @@ def section_picker(vf) -> None:
                              key=f"sec_mkclips_{key}"):
                     from src.sections import clips_zip, cut_clips
                     folder_ = f"{short_stem(vf.name)}_sections"
-                    out_ = Path(tempfile.mkdtemp(prefix="alignner_clips_")) / folder_
+                    out_ = Path(work_dir.make(prefix="alignner_clips_")) / folder_
                     with st.spinner("Cutting the sections out of the video…"):
                         try:
                             clips_ = cut_clips(str(vp), secs, str(out_))
@@ -939,7 +938,7 @@ def _vt_frames_tab(vf, vp, info, ff, k, mode, parts) -> None:
     sig = json.dumps([r.to_dict(), parts, cuts, ff])
     made = ss.get(f"{k}_frames")
     if st.button(f"▶️ Pull {est:,} frames", type="primary", key=f"{k}_pull", disabled=est <= 0):
-        out_ = Path(tempfile.mkdtemp(prefix="alignner_frames_")) / r.name
+        out_ = Path(work_dir.make(prefix="alignner_frames_")) / r.name
         bar = st.progress(0.0, "Starting…")
         t0 = time.time()
         try:
@@ -1003,7 +1002,7 @@ def _vt_frames_tab(vf, vp, info, ff, k, mode, parts) -> None:
 def _vt_to_inputs(paths, replace: bool) -> None:
     """Frames from the video tools become ① Inputs, as if they had been loaded there."""
     if replace or not ss.get("workdir") or not ss.get("inputs"):
-        tmp = Path(tempfile.mkdtemp(prefix="alignner_"))
+        tmp = Path(work_dir.make(prefix="alignner_"))
         ss["workdir"] = str(tmp)
         old = []
         ss["section_boxes"] = {}
@@ -1083,7 +1082,7 @@ def _vt_clips_tab(vf, vp, info, ff, k, mode, parts) -> None:
     label = (f"✂️ Cut {len(want)} clip{'s' if len(want) != 1 else ''}" if not (split == "cuts" and cuts is None)
              else "✂️ Find the cuts and cut the clips")
     if st.button(label, type="primary", key=f"{k}_cut", disabled=(not ff and r.fmt in ("webm", "gif", "m4a"))):
-        out_ = Path(tempfile.mkdtemp(prefix="alignner_clips_")) / r.name
+        out_ = Path(work_dir.make(prefix="alignner_clips_")) / r.name
         bar = st.progress(0.0, "Starting…")
         t0 = time.time()
         try:
@@ -1184,18 +1183,27 @@ def video_splat_tab(vf, vp, info, ff, k, mode, parts) -> None:
     if "brush_exe" not in ss:
         ss["brush_exe"] = brush_run.find_brush()
     exe = ss.get("brush_exe")
+    fit = brush_fit_control(f"{k}_fit")
+    tag = f"{k}_vs_{fit['tier']}_{fit['preset']}"
+    lengths = VS_STEPS if fit["classic_steps"] else {
+        f"{p['preset_label']} · {p['steps']:,}": p["steps"] for p in
+        (hw_tier.settings(fit["tier"], n, fit["ram_gb"], fit["threads"]) for n in hw_tier.config()["presets"])}
+    usual = next((n for n, v in lengths.items() if v == fit["steps"]), None)
+    sizes = sorted({960, 1280, 1600, 1920, fit["max_resolution"]})
     b1, b2 = st.columns([2, 1])
     with b1:
-        steps_label = _choice("Brush training", list(VS_STEPS), f"{k}_vs_steps", default="Standard · 30,000",
+        steps_label = _choice("Brush training", list(lengths), f"{tag}_steps", default=usual,
                               help="More steps give a sharper splat and take longer. Without a graphics card, "
                                    "start with Quick look.")
     with b2:
-        res_px = st.selectbox("Photo size for Brush", [960, 1280, 1600, 1920], index=3, key=f"{k}_vs_res",
+        res_px = st.selectbox("Photo size for Brush", sizes, index=sizes.index(fit["max_resolution"]), key=f"{tag}_res",
                               format_func=lambda v: f"up to {v}px")
     o1, o2 = st.columns(2)
     clean = o1.toggle("Clean the splat afterwards", True, key=f"{k}_vs_clean",
                       help="Needles trimmed, haze and floaters removed (like ⑦). The untouched one is kept too.")
-    use_brush = o2.toggle("Train in Brush", bool(exe), key=f"{k}_vs_brush", disabled=not exe,
+    no_gpu = fit["cpu"] and not fit["auto"]
+    use_brush = o2.toggle("Train in Brush", bool(exe) and not no_gpu, key=f"{k}_vs_brush{'_cpu' if no_gpu else ''}",
+                          disabled=not exe or no_gpu,
                           help="Off: stop at the Brush-ready folder (download it, or train it later in ⑤).")
     if not exe:
         st.info("Brush isn't found on this computer yet, so this stops at the Brush-ready folder. Get it here, "
@@ -1213,7 +1221,7 @@ def video_splat_tab(vf, vp, info, ff, k, mode, parts) -> None:
     if busy:
         st.warning("Brush is training something else right now. Stop it in ⑤ first, or turn off *Train in Brush*.")
     if st.button("🚀 Make a splat from this video", type="primary", key=f"{k}_vs_go", disabled=busy or other is not None,
-                 **FULL):
+                 **FULL) and not cpu_busy():
         frames = ({"how": "smart", "target": int(target),
                    "mode": {"Auto-detect": "auto", "Camera moves round it": "orbit", "Object spins (turntable)": "turntable",
                             "Edited video (reviews, ads)": "footage"}[video_mode],
@@ -1227,10 +1235,11 @@ def video_splat_tab(vf, vp, info, ff, k, mode, parts) -> None:
         al.update(exhaustive_limit=exhaustive_limit, sequential_window=window, focal_px=focal or None,
                   affine={"Auto": "auto", "On": True, "Off": False}[wide],
                   per_image_lens={"Auto": "auto", "On": True, "Off": False}[mixed])
-        opts = {"frames": frames, "align": al, "export": {"brush_points": 300_000, "even_colour": True},
-                "brush": ({"exe": exe, "steps": VS_STEPS[steps_label], "max_resolution": int(res_px), "clean": clean}
+        opts = {"frames": frames, "align": al, "export": {"brush_points": fit["start_points"], "even_colour": True},
+                "brush": ({"exe": exe, "steps": lengths[steps_label], "max_resolution": int(res_px), "clean": clean,
+                           "plan": fit}
                           if use_brush and exe else None)}
-        work = Path(tempfile.mkdtemp(prefix="alignner_vsplat_"))
+        work = Path(work_dir.make(prefix="alignner_vsplat_"))
         try:
             VS.start(_live_id(), vp, str(work), opts)
             ss[f"{k}_open"] = True
@@ -1355,6 +1364,8 @@ def video_splat_result(done: dict, k: str) -> None:
     if b:
         if b.get("stopped"):
             st.warning(f"Stopped at step {b['steps']:,}. This is Brush's last save; train it longer from ⑤.")
+        if b.get("note"):
+            st.info(b["note"])
         pics = [(p_, n_) for p_, n_ in (b.get("pictures") or []) if Path(p_).exists()]
         if pics:
             st.caption("The frame │ the splat Brush made, seen from the same camera")
@@ -1831,6 +1842,76 @@ BRUSH_SLIDER_MAX = 100_000          # the slider's end; the box takes any number
 BRUSH_STEPS_MAX = 1_000_000
 
 
+def brush_plan():
+    """(this computer, the Brush settings fitted to it or chosen by hand)."""
+    hw = hw_tier.detect(ss.get("workdir") or work_dir.root())
+    return hw, hw_tier.plan(hw, ss.get("fit_tier") or hw_tier.default_choice(), ss.get("fit_preset"))
+
+
+def _fit_from(what: str, key: str) -> None:
+    ss[what] = ss[key]
+
+
+def _fit_reset(machine: str) -> None:
+    hw_tier.forget(machine)
+    ss.pop("fit_preset", None)
+
+
+def brush_fit_control(prefix: str = "fit"):
+    """Which computer-sized settings Brush uses: Auto, or a tier and preset picked by hand."""
+    cfg = hw_tier.config()
+    hw, fit = brush_plan()
+    tiers, presets = ["auto"] + cfg["order"][::-1], list(cfg["presets"])
+    ss[f"{prefix}_tier_in"] = ss.get("fit_tier") or hw_tier.default_choice()
+    ss[f"{prefix}_preset_in"] = fit["preset"]
+    c1, c2 = st.columns([3, 2])
+    c1.selectbox("Performance", tiers, key=f"{prefix}_tier_in", on_change=_fit_from,
+                 args=("fit_tier", f"{prefix}_tier_in"),
+                 format_func=lambda t: "Auto (fit to this computer)" if t == "auto" else cfg["tiers"][t]["label"],
+                 help="Auto looks at this computer's graphics and memory and picks settings that run smoothly. "
+                      "A dedicated graphics card gets higher-quality settings by itself.")
+    c2.selectbox("Preset", presets, key=f"{prefix}_preset_in", on_change=_fit_from,
+                 args=("fit_preset", f"{prefix}_preset_in"), format_func=lambda p: cfg["presets"][p],
+                 help="Sets the steps, photo size, view-dependent colour (SH) and the most splats allowed.")
+    st.caption(hw_tier.summary(fit))
+    if fit["why"]:
+        st.button("Try the full settings again", key=f"{prefix}_reset", on_click=_fit_reset, args=(hw.key,))
+    if fit["cpu"]:
+        st.info("Brush needs graphics to train on. Make splats on the processor in ⑥ Make splats instead"
+                + ("." if not fit["auto"] else ", or try Brush anyway with these light settings."))
+    for w in hw_tier.warnings(hw, fit):
+        st.warning(w)
+    return fit
+
+
+def cpu_busy() -> bool:
+    """On a computer with few processor threads, heavy steps wait while Brush trains. Says so when they must."""
+    if (os.cpu_count() or 8) > hw_tier.config()["safety"].get("low_threads", 4):
+        return False
+    from src import brush_job, video_splat
+    if brush_job.running() is None and not video_splat.in_brush():
+        return False
+    st.warning("Brush is training. This computer has few processor threads, so wait for Brush to finish "
+               "(or stop it in ⑤) before starting this.")
+    return True
+
+
+def work_dir_control() -> None:
+    where = work_dir.root()
+    kind = {True: " (SSD)", False: " (hard disk: an SSD is faster)"}.get(work_dir.is_ssd(where), "")
+    st.caption(f"Working files go to {where}{kind}.")
+    if DESKTOP and not os.environ.get("ALIGNNER_WORKDIR"):
+        typed = st.text_input("Folder for working files", work_dir.chosen(), key="work_dir_in",
+                              placeholder="Automatic",
+                              help="Pick a folder on your SSD. It applies to the next photos or video you load. "
+                                   "Empty: automatic.").strip().strip('"')
+        if typed != work_dir.chosen():
+            if work_dir.choose(typed):
+                st.caption("Saved. It applies from the next load.")
+            else:
+                st.caption(r"Alignner can't write there. Give a full path, such as C:\AlignnerWork.")
+
+
 def _steps_from(src: str) -> None:
     """Keep the steps slider and the steps box showing the same number, whichever was moved."""
     v = max(500, min(BRUSH_STEPS_MAX, int(ss.get(src) or 30_000)))
@@ -1857,16 +1938,20 @@ def _rerun_part() -> None:
         st.rerun()
 
 
-def brush_steps_control() -> int:
+def brush_steps_control(fit: Optional[dict] = None) -> int:
     """How many steps Brush trains for: a slider to drag, a box to type any number into, and three
     quick picks. All three always show and always agree."""
     if "brush_steps" not in ss:
-        _steps_pick(30_000)
+        _steps_pick(fit["steps"] if fit else 30_000)
+    lengths = BRUSH_LENGTHS
+    if fit and not fit["classic_steps"]:
+        lengths = {f"{p['preset_label']} · {p['steps']:,}": p["steps"] for p in
+                   (hw_tier.settings(fit["tier"], n, fit["ram_gb"], fit["threads"]) for n in hw_tier.config()["presets"])}
     st.markdown("How many steps to train", help="More steps give sharper splats and take longer. Brush shows "
                 "the time left while it runs. Brush's own default is 30,000; past about 50,000 the gain is small. "
                 "When a run ends you can also carry on training it for more steps.")
-    picks = st.columns(len(BRUSH_LENGTHS))
-    for col, (label, v) in zip(picks, BRUSH_LENGTHS.items()):
+    picks = st.columns(len(lengths))
+    for col, (label, v) in zip(picks, lengths.items()):
         col.button(label, key=f"brush_pick_{v}", on_click=_steps_pick, args=(v,),
                    type="primary" if ss["brush_steps"] == v else "secondary", **FULL)
     # a widget that wasn't on the page in some run loses its number; put the agreed one back first
@@ -1911,10 +1996,11 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
         static_on = bool(st.get_option("server.enableStaticServing"))
         job_ = _watched_job()
         lid = job_.live_id if job_ is not None else _live_id()
+        fit_sh = brush_plan()[1]["sh_degree"]
         try:
-            sh_ = int(float(ss.get("brush_opt_--sh-degree") or 3))
+            sh_ = int(float((ss.get("brush_all") and ss.get(f"brush_opt_--sh-degree_{fit_sh}")) or fit_sh))
         except ValueError:
-            sh_ = 3
+            sh_ = fit_sh
         sp_ = {"base": splat_live.url(lid, "") if static_on else "", "cams": _studio_cameras(out_dir),
                "height": 480, "sh": sh_, "start": 0}
         res_ = ss.get("brush_out")
@@ -1959,8 +2045,18 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
             except brush_run.BrushError as e:
                 st.error(str(e))
     with set_col:
-        steps = brush_steps_control()
-        res = st.select_slider("Photo size Brush trains on", [960, 1280, 1600, 1920, 2560, 3840], 1920, key="brush_res",
+        fit = brush_fit_control()
+        sizes = sorted({800, 960, 1024, 1200, 1280, 1600, 1920, 2560, 3840, fit["max_resolution"]})
+        # a new tier or preset resets the steps and size; changes by hand stay until then
+        sig = (fit["tier"], fit["preset"], fit["steps"], fit["max_resolution"])
+        if ss.get("fit_sig") != sig:
+            ss["fit_sig"] = sig
+            _steps_pick(fit["steps"])
+            ss["fit_res"] = fit["max_resolution"]
+        steps = brush_steps_control(fit)
+        ss["brush_res"] = ss.get("fit_res") if ss.get("fit_res") in sizes else fit["max_resolution"]
+        res = st.select_slider("Photo size Brush trains on", sizes, key="brush_res",
+                               on_change=_fit_from, args=("fit_res", "brush_res"),
                                format_func=lambda v: f"up to {v}px",
                                help="Brush shrinks larger photos to this width. Larger keeps more detail and "
                                     "needs more graphics memory.")
@@ -1973,8 +2069,9 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
                                help="Above this Brush stands still until the card is 10 °C cooler, then carries on by "
                                     "itself. Needs an NVIDIA card. Laptops often run warm: 80 is gentler and slower.")
         with st.expander("How your PC is looked after"):
-            for line in pc_guard.about(_card_now(), hot or None):
+            for line in pc_guard.about(_card_now(), hot or None, fit):
                 st.caption(line)
+            work_dir_control()
         hold = st.toggle("Score on unseen photos", False, key="brush_hold",
                          help="Keeps every 8th photo out of training and checks the splat against it at the end "
                               "(the same photos ⑥ uses). With few photos, leave this off so Brush sees every side.")
@@ -1996,29 +2093,34 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
         extra = []
         if info and st.toggle("Set every Brush setting myself", False, key="brush_all",
                               help="All of Brush's own training settings, read from the Brush you have. Leave a box "
-                                   "as it is to keep Brush's default; only the ones you change are passed on."):
+                                   "as it is to keep Brush's default or the value fitted to this computer."):
             from src import brush_run
             opts_ = brush_run.options(info)
+            fitted = hw_tier.brush_args(fit, steps, info.flags, card_cap=pc_guard.splat_ceiling(_card_now()))
+            fitted = dict(zip(fitted[::2], fitted[1::2]))
             vals = {}
             for grp in dict.fromkeys(o.group for o in opts_):
                 st.markdown(f"**{grp}**")
                 cols = st.columns(2)
                 for k_, o in enumerate([o for o in opts_ if o.group == grp]):
                     name = o.flag[2:].replace("-", " ").capitalize()
-                    v = cols[k_ % 2].text_input(name, o.default or "", key=f"brush_opt_{o.flag}", help=o.help or None,
+                    base = fitted.get(o.flag, o.default or "")
+                    key_ = f"brush_opt_{o.flag}" + (f"_{base}" if o.flag in fitted else "")
+                    v = cols[k_ % 2].text_input(name, base, key=key_, help=o.help or None,
                                                 placeholder="not set" if o.default is None else None)
-                    if v.strip() and v.strip() != (o.default or ""):
+                    if v.strip() and v.strip() != base:
                         try:
                             float(v)
                             vals[o.flag] = v.strip()
                         except ValueError:
                             cols[k_ % 2].caption(f"{name} needs a number; Brush's default is used.")
-            extra = brush_run.changed_args(opts_, vals)
+            extra = brush_run.changed_args(opts_, {f: v for f, v in vals.items() if f not in fitted})
+            extra += [x for f, v in vals.items() if f in fitted for x in (f, v)]
             if extra:
                 st.caption("Passed to Brush: `" + " ".join(extra) + "`")
     return {"exe": ss.get("brush_exe"), "steps": steps, "max_resolution": res,
             "hold_out": hold, "clean": clean, "own": own, "viewer": viewer, "extra": extra,
-            "grow": grow, "hot": hot or None}
+            "grow": grow, "hot": hot or None, "plan": fit}
 
 
 def build_in_brush(out_dir: Path, opts: dict) -> bool:
@@ -2058,7 +2160,9 @@ def brush_job_panel() -> None:
         if c2.button("⏹ Stop Brush", key="brush_stop", help="Ends training. The last saved splat is kept."):
             job.stop()
         st.caption(("Brush's window shows it too. " if job.opts.get("viewer") else "")
-                   + "Brush keeps training while you use the rest of Alignner; only Stop ends it.")
+                   + "Brush keeps training while you use the rest of Alignner; only Stop ends it."
+                   + (" Heavy steps such as aligning wait until it is done."
+                      if (job.opts.get("plan") or {}).get("one_job_at_a_time") else ""))
         return
     # finished: bring the result to this page once, then the whole page shows it
     if job.result is not None:
@@ -2110,6 +2214,8 @@ def show_brush_result(opts: Optional[dict] = None, out_dir: Optional[Path] = Non
                    f"This is Brush's last save: {res['splats']:,} splats{score}. You can carry on from here below.")
     else:
         st.success(f"Brush made {res['splats']:,} splats in {res['steps']:,} steps ({mins:.0f} min)" + score)
+    if res.get("note"):
+        st.info(res["note"])
     b4 = res.get("before")
     if b4:
         was = f"PSNR {b4['psnr']:.2f} → {res['psnr']:.2f}" if b4.get("psnr") and res.get("psnr") else ""
@@ -2317,7 +2423,7 @@ with t_live:
         if c1.button("📱 Start live capture", type="primary"):
             from src.live import LiveCapture
             from src.capture_server import CaptureServer
-            tmp = Path(tempfile.mkdtemp(prefix="alignner_live_"))
+            tmp = Path(work_dir.make(prefix="alignner_live_"))
             sess = LiveCapture(str(tmp / "input"), has_inside=has_inside, has_under=has_under,
                                span={"All": 360, "Hal": 180, "Fro": 90}[goal[:3]])
             anywhere = reach.startswith("Anywhere")
@@ -2480,8 +2586,8 @@ with t_in:
             video_tools_panel(vf_)
     if ss.get("vt_note"):
         st.success(ss.pop("vt_note"))
-    if st.button("Load inputs", type="primary", disabled=not (image_files or video_files)):
-        tmp = Path(tempfile.mkdtemp(prefix="alignner_"))
+    if st.button("Load inputs", type="primary", disabled=not (image_files or video_files)) and not cpu_busy():
+        tmp = Path(work_dir.make(prefix="alignner_"))
         src = tmp / "input"; src.mkdir()
         paths = []
         with st.spinner("Preparing…"):
@@ -2609,7 +2715,7 @@ with t_align:
         if ss.pop("auto_align", False):
             go_btn = True                    # capture finished on the phone: align straight away
             st.info("Started automatically: the phone finished the capture.")
-        if go_btn:
+        if go_btn and not cpu_busy():
             paths = [x for x in inputs if Path(x).name not in set(exclude)]
             bar = st.progress(0.0); msg = st.empty()
 
@@ -2710,12 +2816,12 @@ with t_inspect:
         st.caption("A fast spin-around preview of this alignment to show a client (a few minutes on the CPU; uses "
                    "the dense cloud from ④ Scene if you built one). The full-quality model still comes from "
                    "⑤ Export → Brush or ⑥ Make splats.")
-        if st.button("Make quick preview", key="ins_pv"):
+        if st.button("Make quick preview", key="ins_pv") and not cpu_busy():
             from src.quick_preview import make_quick_preview
             bar = st.progress(0.0, "Starting…")
             try:
                 ss["inspect_preview"] = make_quick_preview(
-                    rec, str(Path(ss.get("workdir") or tempfile.mkdtemp()) / "quick_preview"), dense=ss.get("dense"),
+                    rec, str(Path(ss.get("workdir") or work_dir.make()) / "quick_preview"), dense=ss.get("dense"),
                     progress=lambda f, m: bar.progress(min(1.0, f), m))
             except Exception as e:
                 st.error(f"Preview failed: {e}")
@@ -2818,7 +2924,7 @@ with t_scene:
         dq = st.radio("Detail", ["Preview", "Normal", "High"], index=1, horizontal=True)
         precise = st.toggle("Precise surfaces (photo-consistency refinement)", True,
                             help="About 5× more accurate surfaces; takes a few times longer.")
-        if st.button("Build dense cloud", type="primary"):
+        if st.button("Build dense cloud", type="primary") and not cpu_busy():
             # (photo size, pixel step, point spacing across the scene)
             side, step, vox_n = {"Preview": (700, 2, 500), "Normal": (1000, 1, 1000), "High": (1600, 1, 1400)}[dq]
             bar = st.progress(0.0)
@@ -2923,8 +3029,10 @@ with t_export:
             "Everything: sparse + full dense cloud",
             "Sparse points only"], index=0,
             help="Brush trains faster and cleaner from evenly spread points that already cover the object.")
-        target = st.select_slider("Brush-ready size", [100_000, 200_000, 300_000, 500_000, 800_000], 300_000,
-                                  format_func=lambda n: f"{n // 1000}k points") if start.startswith("Brush") else None
+        fit_pts = brush_plan()[1]["start_points"]
+        target = st.select_slider("Brush-ready size",
+                                  sorted({80_000, 100_000, 120_000, 150_000, 200_000, 300_000, 500_000, 800_000, fit_pts}),
+                                  fit_pts, format_func=lambda n: f"{n // 1000}k points") if start.startswith("Brush") else None
         if dense is None and not start.startswith("Sparse"):
             st.caption("Tip: build the dense cloud in ④ Scene first — the Brush-ready cloud uses it to fill the surface.")
         add_dense = dense is not None and start.startswith("Everything")
@@ -2945,7 +3053,8 @@ with t_export:
         prep = b_[0].button("Prepare export", help="Writes the COLMAP folder to download or open in Brush yourself.")
         from src import brush_job as _bj
         busy_ = _bj.running() is not None
-        build = b_[1].button("🖌️ Build the splat", type="primary", disabled=not brush_opts["exe"] or busy_,
+        build = b_[1].button("🖌️ Build the splat", type="primary", disabled=not brush_opts["exe"] or busy_
+                             or (brush_opts["plan"]["cpu"] and not brush_opts["plan"]["auto"]),
                              help="Prepares the export if anything changed, trains it in Brush on this computer's "
                                   "graphics and brings the splat back here. No exporting or importing in between.")
         in_app = b_[2].button("🪟 Open in the Brush app", disabled=not (brush_opts["exe"] and DESKTOP),
@@ -3102,7 +3211,9 @@ with t_splat:
             st.warning("This export has no dense cloud — splats will be thin. Build the dense cloud in ④ Scene and "
                        "prepare the export again.")
         c1, c2 = st.columns(2)
-        quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"], index=1,
+        cpu_fit = brush_plan()[1]
+        quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"],
+                           index=0 if cpu_fit["cpu"] and cpu_fit["cpu_profile"] == "Quick preview" else 1,
                            help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
         profiles = {
             "Quick preview": (0, 480, 200, 1.0),
@@ -3148,7 +3259,7 @@ with t_splat:
                                        help="Higher is more discriminating but takes longer on the CPU. Keep fixed across comparisons.")
         other = st.file_uploader("Compare with another splat (.ply from Brush, Postshot, …) — optional", type=["ply"],
                                  key="cmp_ply")
-        if st.button("Make splats", type="primary"):
+        if st.button("Make splats", type="primary") and not cpu_busy():
             from src.splat_make import splats_from_export, write_splat_ply, load_colmap
             from src.splat_eval import score
             bar = st.progress(0.0)
@@ -3240,7 +3351,7 @@ with t_clean:
     floaters = c2.toggle("Remove floaters", True, help="Splats hanging in the air away from the object.")
     if (up is not None or use_made) and st.button("Clean splats", type="primary"):
         with st.spinner("Cleaning…"):
-            tmpd = Path(tempfile.mkdtemp(prefix="alignner_clean_"))
+            tmpd = Path(work_dir.make(prefix="alignner_clean_"))
             stem = "brush_splat" if use_made else Path(up.name).stem
             src_p, dst_p = tmpd / "in.ply", tmpd / f"{stem}_clean.ply"
             src_p.write_bytes(Path(made).read_bytes() if use_made else up.getvalue())

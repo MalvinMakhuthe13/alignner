@@ -59,10 +59,11 @@ On synthetic scenes with known cameras it recovers poses to <0.02 % of the scene
 4. **Scene** — level (Y-up for Fumoca/Brush, Z-up for RealityScan/Blender) and centre; georeference from photo GPS (metres, east-north-up); define a known distance; clean stray points / crop to the main region
    - **Dense cloud** — stereo matching between neighbouring photos fused into a dense, clean, coloured cloud that already looks like the object (covers ~98 % of the surface in the test scene, median error 0.1 % of its size)
 5. **Export** — COLMAP folder for Brush (.zip), point clouds (.ply), report (.json). Starting points for Brush:
-   - **Brush-ready (default)** — dense surface plus reliable sparse points, cleaned, evenly spaced to a size you pick (100k–800k) and with small holes closed: Brush starts from an even, object-shaped cloud and trains faster and cleaner
+   - **Brush-ready (default)** — dense surface plus reliable sparse points, cleaned, evenly spaced to a size you pick (80k–800k) and with small holes closed: Brush starts from an even, object-shaped cloud and trains faster and cleaner
    - **Everything** — sparse + the full dense cloud
    - **Sparse only**
    - **🖌️ Build the splat** — runs [Brush](https://github.com/ArthurBrussee/brush) for you, without its window: Alignner prepares the export (only if something changed), trains it in Brush on this computer's graphics, shows the time left, then brings the splat back with your photos and the splat side by side, a spin-round view, ⑦'s clean-up and downloads. Brush is found on its own (or use **Get Brush**, or paste where `brush_app` is; it's remembered). It learns on small photos first and larger ones after (*Small photos first, then larger*), so the same number of steps takes less time. Brush runs behind your other programs; on NVIDIA cards it pauses itself above a temperature you pick (85 °C to start with), carries on once the card has cooled, and is limited to as many splats as the card's memory holds. **⏸ Pause** rests the card on any computer. You can use the rest of the page while it trains; only **⏹ Stop** ends it, and keeps the last save.
+   - **Performance: Auto** fits Brush's steps, photo size, SH degree and splat limit to this computer's graphics and memory, and retries with lighter settings if Brush runs out of memory. See [BRUSH_AUTO_ADAPT.md](BRUSH_AUTO_ADAPT.md).
 
 ## Command line
 

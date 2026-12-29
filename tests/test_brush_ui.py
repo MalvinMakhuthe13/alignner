@@ -16,7 +16,7 @@ from streamlit.testing.v1 import AppTest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from src import brush_run  # noqa: E402
+from src import brush_run, hw_tier  # noqa: E402
 from src.sfm import IncrementalSfM  # noqa: E402
 from tests.synthetic_scene import make_scene  # noqa: E402
 
@@ -31,7 +31,14 @@ def rec(tmp_path_factory):
     return IncrementalSfM().run(sorted(str(p) for p in d.iterdir() if p.suffix == ".jpg"))
 
 
-def app(tmp_path, rec, monkeypatch):
+MID_PC = hw_tier.Hardware([hw_tier.adapter("NVIDIA GeForce RTX 3060 Ti", "NVIDIA", 8)], 16, 10, 8, machine="T")
+IGPU_PC = hw_tier.Hardware([hw_tier.adapter("Intel(R) HD Graphics 630", "Intel", 0.125)], 15.9, 10, 4, machine="T")
+
+
+def app(tmp_path, rec, monkeypatch, pc=MID_PC):
+    monkeypatch.setattr(hw_tier, "_FOUND", pc)                        # the same made-up computer everywhere
+    monkeypatch.setattr(hw_tier, "free_ram_gb", lambda: 10.0)
+    monkeypatch.delenv("ALIGNNER_TIER", raising=False)
     monkeypatch.setenv("ALIGNNER_BRUSH", FAKE)
     monkeypatch.setattr(brush_run, "SETTINGS", tmp_path / "home" / "settings.json")
     monkeypatch.setattr(brush_run, "BRUSH_DIR", tmp_path / "home" / "brush")
@@ -208,4 +215,37 @@ def test_carry_on_training_from_where_it_stopped(tmp_path, rec, monkeypatch):
     assert at.session_state["brush_out"]["steps"] == 13_000
     assert at.session_state["brush_out"]["before"]["steps"] == 8_000
     import shutil
+    shutil.rmtree(ROOT / "static" / "live" / at.session_state["live_id"], ignore_errors=True)
+
+
+def test_settings_fit_built_in_graphics_and_can_be_overridden(tmp_path, rec, monkeypatch):
+    import json
+    import shutil
+    record = tmp_path / "record.json"
+    monkeypatch.setenv("FAKE_BRUSH_RECORD", str(record))
+    monkeypatch.setenv("FAKE_BRUSH_MORE", "1")
+    at = app(tmp_path, rec, monkeypatch, IGPU_PC)
+    assert not at.exception, at.exception
+    assert any("Auto: Integrated graphics" in c.value and "HD Graphics 630" in c.value for c in at.caption)
+    assert steps_widgets(at)[1].value == 8_000
+    size = lambda a: [s for s in a.select_slider if s.key == "brush_res"][0]   # noqa: E731
+    pick = lambda a, k: [s for s in a.selectbox if s.key == k][0]              # noqa: E731
+    assert size(at).value == 1024
+    at = pick(at, "fit_tier_in").set_value("mid").run()
+    assert steps_widgets(at)[1].value == 30_000 and size(at).value == 1920
+    at = pick(at, "fit_tier_in").set_value("cpu").run()
+    assert button(at, "🖌️ Build the splat").disabled
+    at = pick(at, "fit_tier_in").set_value("auto").run()
+    at = size(at).set_value(1280).run()
+    assert size(at.run()).value == 1280                                # a change by hand stays
+    at = pick(at, "fit_preset_in").set_value("fast").run()
+    assert steps_widgets(at)[1].value == 3_000 and size(at).value == 800
+    at = [t for t in at.toggle if t.key == "brush_all"][0].set_value(True).run()
+    assert not at.exception, at.exception
+    at = button(at, "🖌️ Build the splat").click().run()
+    at = wait_for_splat(at)
+    assert at.session_state["brush_out"]["steps"] == 3_000
+    a = json.loads(record.read_text())["args"]
+    got = [a[a.index(f) + 1] for f in ("--max-resolution", "--sh-degree", "--max-splats", "--growth-stop-iter")]
+    assert got == ["800", "0", "250000", "2250"]
     shutil.rmtree(ROOT / "static" / "live" / at.session_state["live_id"], ignore_errors=True)

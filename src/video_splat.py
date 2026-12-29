@@ -244,7 +244,8 @@ class VideoSplatJob:
                                         max_resolution=int(bo.get("max_resolution", 1920)), hold_out=False,
                                         progress=lambda f, m: self._bar("brush", f, m),
                                         should_stop=self._stop.is_set, live=live.update,
-                                        grow=bool(bo.get("grow", True)))
+                                        grow=bool(bo.get("grow", True)), plan=bo.get("plan"))
+                    halted = False
                 except brush_run.BrushStopped as e:
                     if not e.ply:
                         raise StopJob("Stopped.")
@@ -252,8 +253,10 @@ class VideoSplatJob:
                     final = run_dir / "brush_splat.ply"
                     shutil.copy2(e.ply, final)
                     r = brush_run.BrushResult(ply=str(final), steps=e.step, seconds=e.seconds,
-                                              splats=brush_run._count(final), version=e.version, log=e.log)
-                stopped = r.steps < int(bo["steps"])
+                                              splats=brush_run._count(final), version=e.version, log=e.log,
+                                              note=e.note)
+                    halted = True
+                stopped = halted or r.steps < int(r.planned or bo["steps"])
                 self._end("brush", t0)
                 if stopped:
                     self.state["clean"] = "skipped"
@@ -265,6 +268,8 @@ class VideoSplatJob:
                 if bo.get("clean"):
                     self._end("clean", t0)
                 b["stopped"] = stopped
+                if r.note:
+                    b["note"] = r.note
                 res["brush"] = b
                 live.update({"state": "done", "iter": r.steps, "steps": r.steps, "seconds": r.seconds, "left": 0,
                              "splats": b.get("splats_clean") or r.splats, "psnr": r.psnr,

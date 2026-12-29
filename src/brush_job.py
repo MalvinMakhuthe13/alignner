@@ -88,7 +88,7 @@ class BrushJob:
                                     resume_ply=str(resume) if resume else None,
                                     start_iter=int(before["steps"]) if before else 0,
                                     grow=o.get("grow", True), hot=o.get("hot", pc_guard.HOT),
-                                    paused=self._pause.is_set)
+                                    paused=self._pause.is_set, plan=o.get("plan"))
                 stopped = None
             except brush_run.BrushStopped as e:
                 if not e.ply or (before and e.step <= int(before["steps"])):
@@ -98,10 +98,13 @@ class BrushJob:
                 final = run_dir / "brush_splat.ply"
                 shutil.copy2(e.ply, final)
                 r = brush_run.BrushResult(ply=str(final), steps=e.step, seconds=e.seconds,
-                                          splats=brush_run._count(final), version=e.version, log=e.log)
+                                          splats=brush_run._count(final), version=e.version, log=e.log,
+                                          note=e.note)
                 stopped = e.step
             res = finish(out_dir, run_dir, r, o, self._progress)
-            res["planned"] = int(o["steps"])
+            res["planned"] = int(r.planned or o["steps"])
+            if r.note:
+                res["note"] = r.note
             if stopped:
                 res["stopped_at"] = stopped
             if before:

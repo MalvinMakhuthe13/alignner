@@ -21,6 +21,7 @@ import platform
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -31,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from . import pc_guard
+from . import hw_tier, pc_guard
 
 HOME = Path(os.environ.get("ALIGNNER_HOME", Path.home() / ".alignner"))
 SETTINGS = HOME / "settings.json"
@@ -339,7 +340,7 @@ PARTS = ((0.25, 0.20), (0.5, 0.30), (1.0, 0.50))
 SMALLEST = 160                                     # px: smaller photos show too little to learn from
 
 
-def small_to_large(steps: int, max_resolution: int, widest: int = 0) -> List[Tuple[int, int]]:
+def small_to_large(steps: int, max_resolution: int, widest: int = 0, split=None) -> List[Tuple[int, int]]:
     """[(last step, photo size)]: train on small photos first, then on larger ones.
 
     Small photos train many times faster and settle where everything is and what colour it has; the large ones
@@ -348,7 +349,7 @@ def small_to_large(steps: int, max_resolution: int, widest: int = 0) -> List[Tup
     parts: List[Tuple[int, int]] = []
     done = 0.0
     round_to = 100 if steps >= 2000 else 1
-    for size, share in PARTS:
+    for size, share in split or PARTS:
         done += share
         px = max_resolution if size == 1.0 else int(round(full * size))
         end = steps if size == 1.0 else int(round(steps * done / round_to)) * round_to
@@ -367,10 +368,10 @@ def _widest(export_dir: str) -> int:
         return 0
 
 
-def preview_every(steps: int) -> int:
+def preview_every(steps: int, saves: int = 60) -> int:
     """How often Brush saves when the splat is watched live: about 60 saves a run, never under 100 steps,
     and a whole number of times into the steps so the last step is saved too."""
-    target = max(100, steps // 60)
+    target = max(100, steps // max(1, saves))
     for e in range(target, max(99, target // 2), -1):
         if steps % e == 0:
             return e
@@ -403,6 +404,8 @@ class BrushResult:
     ssim: Optional[float] = None
     version: str = ""
     log: List[str] = field(default_factory=list)
+    planned: int = 0                # steps the run that finished was aiming for (lower after a retry)
+    note: str = ""                  # what changed along the way, in plain words
 
 
 class BrushStopped(BrushError):
@@ -412,6 +415,17 @@ class BrushStopped(BrushError):
                  version: str = "", log: Optional[List[str]] = None):
         super().__init__(msg)
         self.step, self.ply, self.seconds, self.version, self.log = step, ply, seconds, version, log or []
+        self.note = ""
+
+
+class BrushFailed(BrushError):
+    """Brush ended with an error. kind: 'memory' when lighter settings may help (see hw_tier.failure_kind)."""
+
+    def __init__(self, msg: str, kind: str = "", step: int = 0, ply: Optional[str] = None, seconds: float = 0.0,
+                 version: str = "", log: Optional[List[str]] = None, why: str = ""):
+        super().__init__(msg)
+        self.kind, self.step, self.ply, self.seconds = kind, step, ply, seconds
+        self.version, self.log, self.why = version, log or [], why
 
 
 _REFINE = re.compile(r"Refine iter (\d+), (\d+) splats")
@@ -455,7 +469,7 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
           extra: Optional[List[str]] = None, live: Optional[Callable[[dict], None]] = None,
           resume_ply: Optional[str] = None, start_iter: int = 0, grow: bool = False,
           hot: Optional[float] = pc_guard.HOT, paused: Optional[Callable[[], bool]] = None,
-          _part: Optional[dict] = None) -> BrushResult:
+          _part: Optional[dict] = None, plan: Optional[dict] = None) -> BrushResult:
     """Train the export in Brush and return the finished splat.
 
     viewer: also open Brush's own window, so the splat can be watched forming step by step (orbit,
@@ -470,23 +484,31 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     learning rates yourself.
     hot: pause while the graphics card is above this temperature (None: don't). paused: returns True while
     the person wants training to stand still.
+    plan: settings fitted to this computer (hw_tier.plan). Adds SH degree, a splat ceiling and a growth
+    window, watches for hangs and low memory, and tries again with lighter settings when Brush runs out.
     _part: used by small_to_large runs for each part: {"planned", "before" (seconds), "last", "ahead"}."""
     p = progress or (lambda f, m: None)
     exe = exe or find_brush()
     if not exe:
         raise BrushError("Brush isn't installed on this computer yet. Use “Get Brush”, or pick brush_app yourself.")
     info = inspect(exe)
+    if plan is not None and _part is None and not plan.get("_inner"):
+        return _train_planned(plan, info, export_dir, run_dir, steps=steps, max_resolution=max_resolution,
+                              exe=exe, hold_out=hold_out, progress=progress, should_stop=should_stop, poll=poll,
+                              start_ply=start_ply, viewer=viewer, extra=extra, live=live, resume_ply=resume_ply,
+                              start_iter=start_iter, grow=grow, hot=hot, paused=paused)
     if _part is None and "--max-splats" in info.flags and "--max-splats" not in (extra or []):
         top = pc_guard.splat_ceiling(pc_guard.read_card())     # don't let a long run fill the card's memory
-        if top:
-            extra = list(extra or []) + ["--max-splats", str(top)]
+        if not top:                                            # no NVIDIA card: a ceiling all the same
+            top = max(_fallback_cap(), _start_count(export_dir, start_ply, resume_ply))
+        extra = list(extra or []) + ["--max-splats", str(top)]
     if grow and _part is None and not resume_ply and not (viewer and info.viewer) and "--start-iter" in info.flags \
             and "--max-resolution" in info.flags and not any(str(e).startswith("--lr-") for e in extra or []):
-        parts = small_to_large(steps, max_resolution, _widest(export_dir))
+        parts = small_to_large(steps, max_resolution, _widest(export_dir), (plan or {}).get("small_first"))
         if len(parts) > 1:
             return _train_parts(parts, export_dir, run_dir, exe=exe, hold_out=hold_out, progress=progress,
                                 should_stop=should_stop, poll=poll, start_ply=start_ply, extra=extra, live=live,
-                                hot=hot, paused=paused)
+                                hot=hot, paused=paused, plan=plan)
     part = _part or {}
     planned, before = int(part.get("planned") or steps), float(part.get("before") or 0.0)
     run = Path(run_dir).resolve()          # Brush runs in its own folder, so its paths must be whole
@@ -506,12 +528,14 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     cmd = build_command(info, str(data), str(out), steps=steps - offset,
                         max_resolution=max_resolution, eval_every_nth_photo=8 if hold_out else 0,
                         extra=more + list(extra or []), score=bool(part.get("last", True)),
-                        export_every=preview_every(steps - start_iter) if live else 0)
+                        export_every=preview_every(steps - start_iter, _saves(plan, steps - start_iter, planned))
+                        if live else 0)
     viewer = bool(viewer and info.viewer)
     if viewer:
         cmd.append("--with-viewer")
     env = dict(os.environ, RUST_LOG="warn,brush_cli=info,brush_process=info,brush_dataset=info", NO_COLOR="1")
-    kw = pc_guard.start_kwargs()
+    low = (plan or {}).get("low_priority", True)
+    kw = pc_guard.start_kwargs() if low else pc_guard.start_kwargs(low=False)
     BRUSH_DIR.mkdir(parents=True, exist_ok=True)   # Brush keeps its graphics tuning here, so later runs start sooner
     t0 = time.time()
     try:
@@ -519,7 +543,14 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
                                 text=True, errors="replace", bufsize=1, env=env, cwd=str(BRUSH_DIR), **kw)
     except OSError as e:
         raise BrushError(f"Brush didn't start ({e}).") from e
-    pc_guard.step_back(proc.pid)
+    if low:
+        pc_guard.step_back(proc.pid)
+    watch = None
+    if plan is not None:
+        # with its own window open the person may be holding Brush there, so only memory is watched
+        watch = hw_tier.Watch(0.0 if viewer else plan.get("stall_seconds", 0.0), plan.get("critical_ram_gb", 0.0),
+                              plan.get("critical_seconds", 30.0))
+    raw: List[str] = []                           # the last lines, cubecl's too, to tell why Brush failed
     guard = pc_guard.Guard(proc, hot, paused)
     lines: "queue.Queue[str]" = queue.Queue()
     reader = threading.Thread(target=lambda: [lines.put(l.rstrip()) for l in proc.stdout], daemon=True)
@@ -536,6 +567,9 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
                 line = re.sub(r"\x1b\[[0-9;]*m", "", lines.get_nowait())
             except queue.Empty:
                 return
+            if line.strip():
+                raw.append(line[-500:])
+                del raw[:-60]
             if not line.strip() or "cubecl" in line:
                 continue
             log.append(line)
@@ -548,7 +582,7 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
                 st["loading"] = False
 
     offset0 = 0 if _part else start_iter          # where the progress bar starts
-    stopped = False
+    stopped, trouble = False, ""
     first = None                                  # (time, step) when steps started: loading isn't counted
     try:
         p(0.01, f"Starting {info.version} on your graphics…")
@@ -566,6 +600,10 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
                 break
             still = guard.check() if not done else False
             now, it = time.time() - guard.rested, st["iter"]       # time standing still isn't training time
+            if watch is not None and not done and not still:
+                trouble = watch.update(now, (it, len(ex)))
+                if trouble:
+                    break
             if it and first is None:
                 first = (now, it)
             left = None
@@ -573,6 +611,8 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
                 rate = (now - first[0]) / (it - first[1])
                 left = rate * (max(0, steps - it) + float(part.get("ahead") or 0))
             heat = f" · card {guard.card.temp:.0f} °C" if guard.card else ""
+            if watch is not None and watch.free is not None:
+                heat += f" · {watch.free:.1f} GB memory free"
             if it:
                 msg = f"Brush: step {it:,} of {planned:,}" + (f" · {st['splats']:,} splats" if st["splats"] else "")
                 msg += f" · {_fmt(before + now - t0)} so far"
@@ -622,9 +662,18 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
         raise BrushStopped("Stopped." + (f" The last saved splat (step {last:,}) is in {out}." if ex else ""),
                            step=last, ply=str(ex[last]) if ex else None, seconds=time.time() - t0,
                            version=info.version, log=log)
-    if (proc.returncode not in (0, None)) or not ex:
+    if trouble or (proc.returncode not in (0, None)) or not ex:
         tail = "\n".join(log)[-1500:]
-        raise BrushError(f"Brush stopped before finishing (exit code {proc.returncode}).\n{tail}")
+        msg = (f"Brush was stopped: {trouble}." if trouble else
+               f"Brush stopped before finishing (exit code {proc.returncode}).") + f"\n{tail}"
+        if plan is None:
+            raise BrushError(msg)
+        # -9 is the system ending a program that took too much memory
+        kind = "memory" if trouble or proc.returncode == -9 else hw_tier.failure_kind("\n".join(raw[-25:]))
+        whole = {k: f for k, f in ex.items() if _whole(f)}
+        last = max(whole) if whole else 0
+        raise BrushFailed(msg, kind, last, str(whole[last]) if whole else None, time.time() - t0,
+                          info.version, log, trouble or "Brush ran out of memory or lost the graphics")
     final_iter = max(ex)
     final = run / "brush_splat.ply"
     shutil.copy2(ex[final_iter], final)
@@ -659,6 +708,10 @@ def _train_parts(parts: List[Tuple[int, int]], export_dir: str, run_dir: str, **
                           resume_ply=str(keep) if k else None, start_iter=done, progress=progress,
                           _part={"planned": planned, "before": time.time() - t0, "last": k == len(parts) - 1,
                                  "ahead": ahead, "splats": r.splats if r else 0}, **kw)
+            except BrushFailed as e:
+                if not e.ply and k:
+                    e.step, e.ply = done, str(keep)
+                raise
             except BrushStopped as e:
                 if e.ply or not k:
                     e.seconds = time.time() - t0
@@ -676,6 +729,124 @@ def _train_parts(parts: List[Tuple[int, int]], export_dir: str, run_dir: str, **
         if e.ply != str(keep):
             keep.unlink(missing_ok=True)
         raise
+
+
+def _saves(plan: Optional[dict], steps: int, planned: int) -> int:
+    """How many in-between saves this stretch gets, so a whole run in parts gets about the plan's number."""
+    if plan is None or plan.get("preview_saves", 60) >= 60:
+        return 60
+    return max(2, round(plan["preview_saves"] * steps / max(1, planned)))
+
+
+def _fallback_cap() -> int:
+    try:
+        return int(hw_tier.plan(hw_tier.detect())["max_splats"])
+    except Exception:  # noqa: BLE001
+        return 350_000
+
+
+def _start_count(export_dir: str, start_ply: Optional[str], resume_ply: Optional[str]) -> int:
+    """About how many splats Brush will start with (0 when unknown)."""
+    sp = Path(export_dir) / "sparse" / "0"
+    try:
+        if resume_ply:
+            return _count(Path(resume_ply))
+        if start_ply:
+            return min(80_000, _count(Path(start_ply)))
+        if (sp / "points3D.bin").exists():
+            with open(sp / "points3D.bin", "rb") as f:
+                return struct.unpack("<Q", f.read(8))[0]
+        with open(sp / "points3D.txt", "rb") as f:
+            return sum(1 for line in f if line.strip() and not line.startswith(b"#"))
+    except (OSError, struct.error):
+        return 0
+
+
+def _fitted(plan: dict, info: BrushInfo, export_dir: str, steps: int, extra, card_cap, start_ply, resume_ply,
+            start_iter: int) -> List[str]:
+    given = list(extra or [])
+    n = _start_count(export_dir, start_ply, resume_ply)
+    cap = card_cap if card_cap and plan.get("use_card_ceiling") else min(plan["max_splats"], card_cap or 10 ** 9)
+    if not resume_ply and n > cap and "--subsample-points" in info.flags \
+            and not {"--subsample-points", "--max-splats"} & set(given):
+        every = -(-n // max(1, cap // 2))             # start with at most half the ceiling, leaving room to grow
+        given += ["--subsample-points", str(every)]
+        n = -(-n // every)
+    offset = start_iter if resume_ply and "--start-iter" not in info.flags else 0
+    return given + hw_tier.brush_args(plan, steps, info.flags, given, card_cap, n, offset)
+
+
+def _train_planned(plan: dict, info: BrushInfo, export_dir: str, run_dir: str, *, steps: int,
+                   max_resolution: int, **kw) -> BrushResult:
+    """train() with fitted settings: checks free memory first, tries again lighter when Brush runs out of
+    memory, loses the graphics or hangs, and remembers what worked."""
+    safety = hw_tier.config()["safety"]
+    say = kw.pop("progress", None) or (lambda f, m: None)
+    extra, resume = kw.pop("extra", None), kw.get("resume_ply")
+    run = Path(run_dir).resolve()
+    run.mkdir(parents=True, exist_ok=True)
+    spare = run / "brush_splat_spare.ply"             # the best save of an earlier try
+    spare.unlink(missing_ok=True)
+    card_cap = pc_guard.splat_ceiling(pc_guard.read_card())
+    first, note, tries, t0 = plan, "", 0, time.time()
+    kept: Optional[BrushFailed] = None
+
+    def step_down(why: str) -> bool:
+        nonlocal plan, steps, max_resolution, note
+        nxt = hw_tier.lighter(plan)
+        if nxt is None:
+            return False
+        plan = nxt
+        max_resolution = min(max_resolution, plan["max_resolution"])
+        if not resume:
+            steps = min(steps, plan["steps"])
+        note = f"{why[0].upper()}{why[1:]}, so Alignner used lighter settings: {plan['label']}, {plan['preset_label']}."
+        return True
+
+    free = hw_tier.free_ram_gb() if plan.get("critical_ram_gb") else None
+    if free is not None and free < safety.get("lower_below_free_ram_gb", 0):
+        step_down(f"Only {free:.1f} GB of memory was free")
+
+    def give_back(e, why: str) -> BrushStopped:
+        """End with the save kept from an earlier try."""
+        out = BrushStopped(str(e), kept.step, kept.ply, time.time() - t0, kept.version, kept.log)
+        out.note = why
+        return out
+
+    while True:
+        args = _fitted(plan, info, export_dir, steps, extra, card_cap, kw.get("start_ply"), resume,
+                       kw.get("start_iter", 0))
+        try:
+            r = train(export_dir, run_dir, steps=steps, max_resolution=max_resolution, extra=args,
+                      progress=lambda f, m: say(f, m + (" · " + note if note else "")),
+                      plan=dict(plan, _inner=True), **kw)
+        except BrushStopped as e:
+            if kept is not None and not e.ply:
+                raise give_back(e, note) from e
+            e.note = note
+            raise
+        except BrushFailed as e:
+            if e.ply and e.kind and (kept is None or e.step >= kept.step):
+                shutil.copy2(e.ply, spare)
+                e.ply, kept = str(spare), e
+            if e.kind == "memory" and tries < safety.get("max_retries", 2) and step_down(e.why):
+                tries += 1
+                say(0.0, note)
+                continue
+            if e.kind in ("memory", "unsupported"):
+                hint = ("Brush couldn't run on this computer's graphics." if e.kind == "unsupported"
+                        else f"Brush couldn't finish: {e.why}.")
+                hint += " Updating the graphics driver may help, or make splats without it in ⑥ Make splats."
+                if kept is not None:
+                    raise give_back(e, hint + " This is the last save.") from e
+                raise BrushError(f"{hint}\n{e}") from e
+            if kept is not None:
+                raise give_back(e, f"{note} That try failed too, so this is the last save.") from e
+            raise
+        r.planned, r.note, r.seconds = steps, note, time.time() - t0
+        spare.unlink(missing_ok=True)
+        hw_tier.remember(plan, lowered=tries > 0, lighter_preset=tries > 0 and plan["preset"] != first["preset"])
+        return r
 
 
 def open_app(export_dir: str, run_dir: str, *, exe: Optional[str] = None, start_ply: Optional[str] = None) -> Path:
@@ -768,8 +939,10 @@ def download_brush(progress: Optional[Progress] = None, dest: Path = BRUSH_DIR) 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("export", help="Alignner export folder (images/ and sparse/0/)")
-    ap.add_argument("--steps", type=int, default=30_000)
-    ap.add_argument("--max-resolution", type=int, default=1920)
+    ap.add_argument("--steps", type=int, help="default: 30000, or fitted to this computer with --tier")
+    ap.add_argument("--max-resolution", type=int, help="default: 1920, or fitted to this computer with --tier")
+    ap.add_argument("--tier", choices=["auto"] + hw_tier.config()["order"], help="fit the settings to this computer")
+    ap.add_argument("--preset", choices=list(hw_tier.config()["presets"]), default="balanced")
     ap.add_argument("--hold-out", action="store_true", help="keep every 8th photo out and score it at the end")
     ap.add_argument("--brush", help="path to brush_app (default: found automatically)")
     ap.add_argument("--run-dir", help="where Brush works (default: EXPORT_brush)")
@@ -782,8 +955,12 @@ def main(argv=None) -> int:
             last[0] = time.time()
             print(f"{f * 100:5.1f}%  {m}", flush=True)
     try:
-        r = train(a.export, run, exe=a.brush, steps=a.steps, max_resolution=a.max_resolution,
-                  hold_out=a.hold_out, progress=say)
+        fit = hw_tier.plan(hw_tier.detect(run), a.tier, a.preset) if a.tier else None
+        if fit:
+            print(hw_tier.summary(fit), flush=True)
+        r = train(a.export, run, exe=a.brush, steps=a.steps or (fit["steps"] if fit else 30_000),
+                  max_resolution=a.max_resolution or (fit["max_resolution"] if fit else 1920),
+                  hold_out=a.hold_out, progress=say, plan=fit, grow=bool(fit))
     except BrushError as e:
         print(e, file=sys.stderr)
         return 1

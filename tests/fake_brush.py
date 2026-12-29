@@ -5,6 +5,9 @@ FAKE_BRUSH_STYLE=old   → Brush 0.3 flag names (--total-steps), else newer (--t
 FAKE_BRUSH_FAIL=1      → stops with an error halfway
 FAKE_BRUSH_SLOW=s      → seconds per logged step (to test stopping)
 FAKE_BRUSH_NO_RESUME=1 → a Brush without --start-iter (can't count on from an earlier run)
+FAKE_BRUSH_OOM_ABOVE=px → runs out of memory when asked for photos larger than px
+FAKE_BRUSH_HANG=1      → stops moving after the first logged step
+FAKE_BRUSH_MORE=1      → also offers --growth-stop-iter and --subsample-points
 Writes what it was given to FAKE_BRUSH_RECORD (json) if set. Exports small but real
 splat .ply files (one splat per starting point) so Alignner can read them back.
 """
@@ -22,6 +25,8 @@ FLAGS = [STEPS, "--max-resolution", "--eval-split-every", "--eval-every", "--exp
 RESUME = not os.environ.get("FAKE_BRUSH_NO_RESUME")
 if RESUME:
     FLAGS.append("--start-iter")
+if os.environ.get("FAKE_BRUSH_MORE"):
+    FLAGS += ["--growth-stop-iter", "--subsample-points"]
 
 
 def points(data: Path):
@@ -96,6 +101,12 @@ def main(a):
             print(f"[INFO  brush_cli] Refine iter {it}, {len(pts) * (1 + it // 1000)} splats.", flush=True)
             if slow:
                 time.sleep(slow)
+            if os.environ.get("FAKE_BRUSH_HANG"):
+                time.sleep(60)
+        oom = int(os.environ.get("FAKE_BRUSH_OOM_ABOVE") or 0)
+        if oom and int(opt.get("--max-resolution", 0)) > oom and it == start + 450:
+            print("thread 'main' panicked at cubecl-wgpu: Out of Memory", flush=True)
+            return 101
         if os.environ.get("FAKE_BRUSH_FAIL") and it == steps // 2:
             print("❌ Encountered an error", flush=True)
             print("Error: out of graphics memory", flush=True)
