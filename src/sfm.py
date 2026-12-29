@@ -318,7 +318,15 @@ class IncrementalSfM:
         rescue: bool = True,
         flann_checks: Optional[int] = None,
         guided_checks: Optional[int] = None,
+        scalable=None,
+        scale_from: Optional[int] = None,
+        feature_cap: Optional[int] = None,
+        disk_features=None,
+        clusters=None,
     ):
+        # scalable methods for big sets (src/scale_plan.py); None leaves the choice to the environment
+        self._scale_args = dict(scalable=scalable, scale_from=scale_from, feature_cap=feature_cap,
+                                disk_features=disk_features, clusters=clusters)
         self.detector_name = detector.lower()
         self.max_features = max_features
         self.feature_max_side = feature_max_side
@@ -579,10 +587,15 @@ class IncrementalSfM:
         reuse = getattr(self, "_reuse_features", None) or {}
         wide_only = getattr(self, "_wide_only", None)
 
+        store = self._store
+
         def one(path):
             if path in reuse:
                 return reuse[path]
-            return self._features_one(path) if wide_only is None else self._features_one(path, path in wide_only)
+            r = self._features_one(path) if wide_only is None else self._features_one(path, path in wide_only)
+            if store is not None and not isinstance(r, str):
+                r["desc"] = store.put(r["desc"])
+            return r
         with ThreadPoolExecutor(max_workers=workers) as ex:
             for n, (path, r) in enumerate(zip(paths, ex.map(one, paths))):
                 results.append(r)
@@ -675,8 +688,21 @@ class IncrementalSfM:
         keep = best == q
         return np.stack([q[keep], t[keep]], axis=1)
 
+    def _look_alikes(self, views):
+        sig = (len(views), tuple(len(v.descriptors) for v in views[:8]))
+        if self._look is None or self._look[0] != sig:
+            from .pair_select import LookAlikes, global_vectors
+            self._look = (sig, LookAlikes(global_vectors([v.descriptors for v in views])))
+        return self._look[1]
+
     def candidate_pairs(self, n: int, views: Optional[List[View]] = None) -> List[Tuple[int, int]]:
         """Exhaustive for small sets; otherwise sequential neighbours + visual retrieval."""
+        if self._scale is not None and views is not None and n > 2:
+            from .pair_select import PairChooser, exif_meta
+            self._p(0.15, f"Finding which of the {n} photos look alike, to choose the pairs to match…")
+            self._chooser = PairChooser(self._look_alikes(views), self._scale,
+                                        [exif_meta(v.path) for v in views], [self._shot_of(v.path) for v in views])
+            return self._chooser.first()
         if n <= self.exhaustive_limit:
             return [(i, j) for i in range(n) for j in range(i + 1, n)]
         pairs = set()
@@ -707,6 +733,9 @@ class IncrementalSfM:
         Bag-of-visual-words image retrieval (TF-IDF, cosine) so photos taken
         out of order, revisits and flyover strips still get matched.
         """
+        if self._scale is not None and len(views) > 2:
+            look = self._look_alikes(views)
+            return [(i, j) for i in range(len(views)) for j in look.nb[i, :k].tolist()]
         rng = np.random.default_rng(0)
         sample = np.concatenate([_as_f32(v.descriptors[rng.choice(len(v.descriptors), min(300, len(v.descriptors)), replace=False)])
                                  for v in views])
@@ -934,9 +963,10 @@ class IncrementalSfM:
             import os
             from .cpu_threads import WorkerPool as ThreadPoolExecutor
             used = sorted({k for pair in cand for k in pair})
-            # an index is about 1.5x its photo's descriptors as float32 (4 bytes a number)
+            if self._scale is not None:
+                used = list(range(len(views)))
             per_index = 1.5 * sum(len(views[k].descriptors) * 128 * 4 for k in used) / max(1, len(used))
-            lazy = per_index * len(used) > self.index_memory
+            lazy = per_index * len(used) > self.index_memory or self._store is not None
             if lazy:
                 # big set: indexes built as the pairs need them, only the recent ones kept
                 entry = _IndexCache({k: views[k].descriptors for k in used},
@@ -991,6 +1021,21 @@ class IncrementalSfM:
                         out.append(g)
                     if k % 8 == 0 or k == len(cand):
                         self._p(0.15 + 0.35 * k / len(cand), f"Matching {k}/{len(cand)} pairs")
+                if self._scale is not None and self._chooser is not None:
+                    cand = list(cand)
+                    for rnd in range(self._scale.extra_rounds):
+                        extra = self._chooser.more({(g.i, g.j): g.inliers for g in out}, rnd)
+                        if not extra:
+                            break
+                        self._p(0.5, f"Looking further for weakly linked photos: {len(extra)} more pairs")
+                        got = [g for g in ex.map(work, extra) if g is not None]
+                        out += got
+                        cand += extra
+                        self._note(f"weakly linked photos: {len(got)} of {len(extra)} extra pairs verified")
+                    out.sort(key=lambda g: (g.i, g.j))
+                    if self._store is not None:
+                        for g in out:
+                            g.matches = self._store.put(g.matches)
         self._note(f"{len(out)} of {len(cand)} candidate pairs verified")
         self._verified = list(out)               # before the loop check: read again if the lens moves
         if self.loop_check:
@@ -2333,11 +2378,57 @@ class IncrementalSfM:
     def _feature_cap(self, n: int) -> int:
         return self._feature_plan(n)[1]
 
+    _scale = None
+    _scale_args: dict = {}
+    _store = None
+    _chooser = None
+    _look = None
+
+    def _scale_plan(self, n: int):
+        if type(self) is not IncrementalSfM or self.detector_name == "orb" or self.diagnostics_dir:
+            return None
+        from .scale_plan import make_plan
+        return make_plan(n, max_features=self.max_features, exhaustive_limit=self.exhaustive_limit, **self._scale_args)
+
     def run(self, paths: List[str]) -> Reconstruction:
+        """Align the photos. Big sets (100 photos and more) take the scalable route."""
+        plan = self._scale_plan(len(paths))
+        if plan is None:
+            return self._run_sized(paths)
+        keep = {k: self.__dict__.get(k) for k in ("max_features", "feature_max_side", "index_memory", "index_memory_kept")}
+        try:
+            self._scale = plan
+            self._p(0.0, plan.describe())
+            if plan.feature_cap:
+                self.max_features = plan.feature_cap
+            if plan.feature_side:
+                self.feature_max_side = min(self.feature_max_side, plan.feature_side)
+            self.index_memory = min(self.index_memory, plan.index_bytes)
+            self.index_memory_kept = min(self.index_memory_kept, plan.index_bytes)
+            if plan.disk:
+                from .disk_store import DiskStore
+                try:
+                    self._store = DiskStore()
+                except OSError:
+                    self._store = None
+            rec = self._run_sized(paths)
+            rec.log.append(plan.describe())
+            return rec
+        finally:
+            for k, v in keep.items():
+                if v is None:
+                    self.__dict__.pop(k, None)
+                else:
+                    self.__dict__[k] = v
+            self._scale = self._store = self._chooser = self._look = None
+
+    def _run_sized(self, paths: List[str]) -> Reconstruction:
         """Align the photos (see _run_sets); big sets with compact features, and fewer
         per photo only when even compact ones wouldn't fit."""
         full = self.max_features
         compact, cap = self._feature_plan(len(paths))
+        if self._store is not None:
+            compact, cap = True, full           # on disk: bytes, and no need to drop features for RAM
         note = None
         if compact:
             gb = len(paths) * cap * 128 / 1e9
