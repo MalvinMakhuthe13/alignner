@@ -38,11 +38,12 @@ import copy
 import os
 import threading
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from .cpu_threads import WorkerPool as ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from . import cpu_threads
 from .track_diagnostics import TrackDiagnostics
 from . import ignore
 from .cross_check import REAL, CrossCheck
@@ -51,6 +52,8 @@ from .rescue import Rescue, cells, pose_is_real
 
 import cv2
 import numpy as np
+
+cpu_threads.apply_override()
 
 logger = logging.getLogger(__name__)
 
@@ -536,7 +539,7 @@ class IncrementalSfM:
 
     def extract(self, paths: List[str]) -> Tuple[Dict[int, Camera], List[View]]:
         import os
-        from concurrent.futures import ThreadPoolExecutor
+        from .cpu_threads import WorkerPool as ThreadPoolExecutor
         cameras: Dict[Tuple, Camera] = {}
         views: List[View] = []
         # photos in parallel (OpenCV releases the GIL); results and progress in order, on this thread
@@ -898,7 +901,7 @@ class IncrementalSfM:
         else:
             # one FLANN index per photo, pairs matched in parallel (OpenCV releases the GIL)
             import os
-            from concurrent.futures import ThreadPoolExecutor
+            from .cpu_threads import WorkerPool as ThreadPoolExecutor
             used = sorted({k for pair in cand for k in pair})
             # an index is about 1.5x its photo's descriptors as float32 (4 bytes a number)
             per_index = 1.5 * sum(len(views[k].descriptors) * 128 * 4 for k in used) / max(1, len(used))

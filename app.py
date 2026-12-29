@@ -18,6 +18,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
+import src  # noqa: F401,E402  (sizes maths threads before NumPy loads)
 import cv2
 import numpy as np
 import plotly.graph_objects as go

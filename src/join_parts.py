@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 import os
-from concurrent.futures import ThreadPoolExecutor
+from .cpu_threads import WorkerPool as ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
 
 import cv2

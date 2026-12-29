@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from .cpu_threads import WorkerPool as ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Set, Tuple
 
