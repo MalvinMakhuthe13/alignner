@@ -33,6 +33,7 @@ def rec(tmp_path_factory):
 
 def app(tmp_path, rec, monkeypatch):
     monkeypatch.setenv("ALIGNNER_BRUSH", FAKE)
+    monkeypatch.setenv("ALIGNNER_HW_AUTO", "0")      # these check the manual settings; Auto is in test_hw_ui.py
     monkeypatch.setattr(brush_run, "SETTINGS", tmp_path / "home" / "settings.json")
     monkeypatch.setattr(brush_run, "BRUSH_DIR", tmp_path / "home" / "brush")
     monkeypatch.chdir(ROOT)

@@ -1184,19 +1184,38 @@ def video_splat_tab(vf, vp, info, ff, k, mode, parts) -> None:
     if "brush_exe" not in ss:
         ss["brush_exe"] = brush_run.find_brush()
     exe = ss.get("brush_exe")
-    b1, b2 = st.columns([2, 1])
-    with b1:
-        steps_label = _choice("Brush training", list(VS_STEPS), f"{k}_vs_steps", default="Standard · 30,000",
-                              help="More steps give a sharper splat and take longer. Without a graphics card, "
-                                   "start with Quick look.")
-    with b2:
-        res_px = st.selectbox("Photo size for Brush", [960, 1280, 1600, 1920], index=3, key=f"{k}_vs_res",
-                              format_func=lambda v: f"up to {v}px")
+    from src import hw_adapt, hw_ui
+    vs_auto = None
+    if exe and ss.get("hw_auto", hw_ui.auto_default()) and st.toggle(
+            "Use Auto settings for this computer", True, key=f"{k}_vs_auto",
+            help="Brush steps, photo size and splat limit picked for this computer's hardware."):
+        try:
+            from src import hw_detect
+            hs = hw_adapt.get_state()
+            vs_auto = hw_adapt.choose(hs["hw"], hs["table"], hs["bench"], preset=ss.get("hw_preset"), backend="brush-gpu")
+            if vs_auto["backend"] != "brush-gpu":
+                vs_auto = None
+            else:
+                st.caption(f"Detected: {hw_detect.describe(hs['hw'])}. Using: {hw_adapt.summary(vs_auto)}.")
+        except Exception:  # noqa: BLE001
+            vs_auto = None
+    if not vs_auto:
+        b1, b2 = st.columns([2, 1])
+        with b1:
+            steps_label = _choice("Brush training", list(VS_STEPS), f"{k}_vs_steps", default="Standard · 30,000",
+                                  help="More steps give a sharper splat and take longer. Without a graphics card, "
+                                       "start with Quick look.")
+        with b2:
+            res_px = st.selectbox("Photo size for Brush", [960, 1280, 1600, 1920], index=3, key=f"{k}_vs_res",
+                                  format_func=lambda v: f"up to {v}px")
     o1, o2 = st.columns(2)
     clean = o1.toggle("Clean the splat afterwards", True, key=f"{k}_vs_clean",
                       help="Needles trimmed, haze and floaters removed (like ⑦). The untouched one is kept too.")
     use_brush = o2.toggle("Train in Brush", bool(exe), key=f"{k}_vs_brush", disabled=not exe,
                           help="Off: stop at the Brush-ready folder (download it, or train it later in ⑤).")
+    vs_dense = st.toggle("Build a dense cloud to start from", True, key=f"{k}_vs_dense",
+                         help="Finds the surfaces between the lined-up points, so the splat starts from a fuller "
+                              "shape. Takes a few extra minutes. Turn off for a quicker start from sparse points.")
     if not exe:
         st.info("Brush isn't found on this computer yet, so this stops at the Brush-ready folder. Get it here, "
                 "or point to it in ⑤ Export.")
@@ -1227,9 +1246,16 @@ def video_splat_tab(vf, vp, info, ff, k, mode, parts) -> None:
         al.update(exhaustive_limit=exhaustive_limit, sequential_window=window, focal_px=focal or None,
                   affine={"Auto": "auto", "On": True, "Off": False}[wide],
                   per_image_lens={"Auto": "auto", "On": True, "Off": False}[mixed])
-        opts = {"frames": frames, "align": al, "export": {"brush_points": 300_000, "even_colour": True},
-                "brush": ({"exe": exe, "steps": VS_STEPS[steps_label], "max_resolution": int(res_px), "clean": clean}
-                          if use_brush and exe else None)}
+        opts = {"frames": frames, "align": al,
+                "export": {"brush_points": 300_000, "even_colour": True, "dense": bool(vs_dense)},
+                "brush": None}
+        if use_brush and exe and vs_auto:
+            vb = hw_adapt.brush_kwargs(vs_auto, hw_adapt.get_state()["table"])
+            opts["brush"] = {"exe": exe, "steps": vb["steps"], "max_resolution": vb["max_resolution"], "clean": clean,
+                             "auto": vs_auto}
+            opts["export"]["brush_points"] = min(300_000, vb["max_splats"])
+        elif use_brush and exe:
+            opts["brush"] = {"exe": exe, "steps": VS_STEPS[steps_label], "max_resolution": int(res_px), "clean": clean}
         work = Path(tempfile.mkdtemp(prefix="alignner_vsplat_"))
         try:
             VS.start(_live_id(), vp, str(work), opts)
@@ -1312,6 +1338,8 @@ def _adopt_video_splat(job) -> None:
     rec = res.get("rec")
     if rec is not None:
         set_rec(rec, str(Path(res["work_dir"]) / "colmap"))
+        if res.get("dense") is not None:
+            ss["dense"], ss["dense_log_len"] = res["dense"], 0
         s_ = res.get("stats") or {}
         done["stats"] = {"placed": s_.get("registered"), "of": len(paths), "points": s_.get("points"),
                          "error": s_.get("mean_reproj_error")}
@@ -1323,6 +1351,8 @@ def _adopt_video_splat(job) -> None:
         ss["export_info"] = res.get("export_info") or {}
         if (out / "brush_points.ply").exists():
             ss["export_brush"] = (out / "brush_points.ply").read_bytes()
+        if (out / "dense_points.ply").exists():
+            ss["export_dense"] = (out / "dense_points.ply").read_bytes()
         ss.pop("export_sig", None)
     b = res.get("brush")
     if b and Path(b.get("ply", "")).exists():
@@ -1959,11 +1989,21 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
             except brush_run.BrushError as e:
                 st.error(str(e))
     with set_col:
-        steps = brush_steps_control()
-        res = st.select_slider("Photo size Brush trains on", [960, 1280, 1600, 1920, 2560, 3840], 1920, key="brush_res",
-                               format_func=lambda v: f"up to {v}px",
-                               help="Brush shrinks larger photos to this width. Larger keeps more detail and "
-                                    "needs more graphics memory.")
+        from src import hw_adapt, hw_ui
+        auto_cfg, auto_pick = hw_ui.panel("brush", "brush-gpu")
+        if auto_cfg and auto_cfg["backend"] == "brush-gpu":
+            if auto_pick["backend"] == "cpu":
+                st.info("For this computer Auto recommends the CPU maker in ⑥ Make splats. "
+                        "Brush still works here with lighter settings.")
+            b_auto = hw_adapt.brush_kwargs(auto_cfg, hw_adapt.get_state()["table"])
+            steps, res = b_auto["steps"], b_auto["max_resolution"]
+        else:
+            auto_cfg = None
+            steps = brush_steps_control()
+            res = st.select_slider("Photo size Brush trains on", [960, 1280, 1600, 1920, 2560, 3840], 1920, key="brush_res",
+                                   format_func=lambda v: f"up to {v}px",
+                                   help="Brush shrinks larger photos to this width. Larger keeps more detail and "
+                                        "needs more graphics memory.")
         grow = st.toggle("Small photos first, then larger", True, key="brush_grow",
                          help="Brush learns the shape and colours on small photos, which is much quicker, then adds the "
                               "fine detail at full size. Same number of steps, less time. Turn it off to train at "
@@ -1986,6 +2026,11 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
                         help="When ⑥ has made splats for this export, Brush starts from them instead of loose points. "
                              "The car keeps its shape and colour, and Brush sharpens it, which matters most with "
                              "few photos. Make them in ⑥ first.")
+        seed = False
+        if auto_cfg:
+            seed = st.toggle("Seed Brush with discs from the dense cloud", False, key="brush_seed",
+                             help="When ⑥ hasn't made splats yet, first turn the dense cloud into evenly spread "
+                                  "surface discs and start Brush from those. Adds a short CPU step.")
         can_view = bool(info and info.viewer)
         viewer = st.toggle("Also open Brush's own window while it trains", False, key="brush_viewer",
                            disabled=not can_view,
@@ -2016,9 +2061,12 @@ def brush_settings(out_dir: Optional[Path] = None) -> dict:
             extra = brush_run.changed_args(opts_, vals)
             if extra:
                 st.caption("Passed to Brush: `" + " ".join(extra) + "`")
-    return {"exe": ss.get("brush_exe"), "steps": steps, "max_resolution": res,
-            "hold_out": hold, "clean": clean, "own": own, "viewer": viewer, "extra": extra,
-            "grow": grow, "hot": hot or None}
+    out = {"exe": ss.get("brush_exe"), "steps": steps, "max_resolution": res,
+           "hold_out": hold, "clean": clean, "own": own, "viewer": viewer, "extra": extra,
+           "grow": grow, "hot": hot or None}
+    if auto_cfg:
+        out.update(auto=auto_cfg, seed=seed)
+    return out
 
 
 def build_in_brush(out_dir: Path, opts: dict) -> bool:
@@ -2117,6 +2165,8 @@ def show_brush_result(opts: Optional[dict] = None, out_dir: Optional[Path] = Non
                    + "The earlier splat is kept below.")
     if res.get("clean"):
         st.caption(f"Cleaned: {res['clean']}")
+    for note_ in res.get("adapt_notes") or []:
+        st.caption(note_)
     if res["pictures"]:
         st.caption("Your photo │ the splat Brush made, seen from the same camera"
                    + (" (photos Brush never trained on)" if res.get("psnr") else ""))
@@ -2259,6 +2309,10 @@ def set_rec(rec, out_dir):
 
 
 # ─────────────────────────────────────────── tabs
+from src import hw_adapt as _hw_adapt, hw_ui as _hw_ui  # noqa: E402
+if _hw_ui.auto_default():
+    _hw_adapt.start_background()                    # look at the hardware while the page is drawn
+
 t_live, t_in, t_align, t_inspect, t_scene, t_export, t_splat, t_clean = st.tabs(
     ["⓪ Live capture", "① Inputs", "② Align", "③ Inspect", "④ Scene", "⑤ Export", "⑥ Make splats", "⑦ Clean splats"])
 
@@ -2974,8 +3028,10 @@ with t_export:
                         rec_out.points = [t_ for t_, k_ in zip(rec_out.points, keep) if k_]
                     if dense is not None:
                         km = keep_near(dense.points.astype(np.float64), obj, rad)
+                        n_ = getattr(dense, "normals", None)
                         dense = DenseCloud(points=dense.points[km], colors=dense.colors[km],
-                                           support=dense.support[km], pairs_used=dense.pairs_used)
+                                           support=dense.support[km], pairs_used=dense.pairs_used,
+                                           normals=n_[km] if n_ is not None and len(n_) == len(km) else None)
                 rec_main, rec = rec, rec_out
                 if start.startswith("Brush"):
                     try:
@@ -2997,14 +3053,16 @@ with t_export:
                 rec = rec_main
                 if corr:
                     info["colour"] = cinfo
+                if dense is not None:
+                    write_ply(str(out_dir / "dense_points.ply"), dense, rec=rec)
                 if binfo:
-                    write_ply(str(out_dir / "brush_points.ply"), DenseCloud(points=extra[0], colors=extra[1], support=np.zeros(len(extra[0]), np.int32), pairs_used=0))
+                    write_ply(str(out_dir / "brush_points.ply"), DenseCloud(points=extra[0], colors=extra[1], support=np.zeros(len(extra[0]), np.int32), pairs_used=0),
+                              rec=rec, source=dense)
                     ss["export_brush"] = (out_dir / "brush_points.ply").read_bytes()
                     info["brush"] = binfo
                 else:
                     ss.pop("export_brush", None)
                 if dense is not None:
-                    write_ply(str(out_dir / "dense_points.ply"), dense)
                     ss["export_dense"] = (out_dir / "dense_points.ply").read_bytes()
                 else:
                     ss.pop("export_dense", None)
@@ -3101,28 +3159,37 @@ with t_splat:
         if not (exp_dir / "dense_points.ply").exists() and not (exp_dir / "shot_angles.json").exists():
             st.warning("This export has no dense cloud — splats will be thin. Build the dense cloud in ④ Scene and "
                        "prepare the export again.")
+        from src import hw_ui
+        auto_cpu, auto_pick = hw_ui.panel("cpu", "cpu")
+        if auto_cpu and auto_pick["backend"] == "brush-gpu":
+            st.info("This computer has graphics that suit Brush: 🖌️ Build the splat in ⑤ is the faster choice. "
+                    "The CPU maker here still works with the settings above.")
         c1, c2 = st.columns(2)
-        quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"], index=1,
-                           help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
-        profiles = {
-            "Quick preview": (0, 480, 200, 1.0),
-            "Balanced": (300, 480, 200, 1.4),
-            "High quality": (1000, 480, 240, 1.6),
-            # best measured on held-out photos of a real capture (~1.5 h on a laptop)
-            "Photo finish": (800, 640, 256, 1.6),
-            "Maximum": (1800, 560, 280, 1.8),
-        }
-        steps, polish_width, polish_crop, max_growth = profiles[quality]
-        with st.expander("CPU performance and quality controls"):
-            polish_width = st.select_slider("Refinement image width", [320, 400, 480, 560, 640],
-                                            value=polish_width,
-                                            help="Lower widths are faster and use less RAM. Keep this identical when comparing refinement settings.")
-            polish_crop = st.select_slider("Random training crop", [160, 200, 240, 280, 320],
-                                           value=polish_crop,
-                                           help="Smaller crops reduce CPU work per step. Larger crops give each step more scene context.")
-            max_growth = st.select_slider("Maximum splat growth", [1.0, 1.2, 1.4, 1.6, 1.8],
-                                          value=max_growth,
-                                          help="Caps CPU densification relative to the initial splat count. Higher values use more RAM.")
+        if auto_cpu:
+            steps, polish_width, polish_crop, max_growth = (auto_cpu["steps"], auto_cpu["resolution"],
+                                                            auto_cpu["crop"], auto_cpu["max_growth"])
+        else:
+            quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"], index=1,
+                               help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
+            profiles = {
+                "Quick preview": (0, 480, 200, 1.0),
+                "Balanced": (300, 480, 200, 1.4),
+                "High quality": (1000, 480, 240, 1.6),
+                # best measured on held-out photos of a real capture (~1.5 h on a laptop)
+                "Photo finish": (800, 640, 256, 1.6),
+                "Maximum": (1800, 560, 280, 1.8),
+            }
+            steps, polish_width, polish_crop, max_growth = profiles[quality]
+            with st.expander("CPU performance and quality controls"):
+                polish_width = st.select_slider("Refinement image width", [320, 400, 480, 560, 640],
+                                                value=polish_width,
+                                                help="Lower widths are faster and use less RAM. Keep this identical when comparing refinement settings.")
+                polish_crop = st.select_slider("Random training crop", [160, 200, 240, 280, 320],
+                                               value=polish_crop,
+                                               help="Smaller crops reduce CPU work per step. Larger crops give each step more scene context.")
+                max_growth = st.select_slider("Maximum splat growth", [1.0, 1.2, 1.4, 1.6, 1.8],
+                                              value=max_growth,
+                                              help="Caps CPU densification relative to the initial splat count. Higher values use more RAM.")
         by_angle_exp = (exp_dir / "shot_angles.json").exists()
         hold = c2.toggle("Score on unseen photos", not by_angle_exp, disabled=by_angle_exp,
                          help="Every 8th photo is kept out of splat making and used to score the result "
@@ -3140,6 +3207,8 @@ with t_splat:
                 n_pts = len(read_point_ply(str(exp_dir / "dense_points.ply"))[0])
         except Exception:  # noqa: BLE001
             pass
+        if auto_cpu and n_pts:
+            n_pts = min(n_pts, auto_cpu["splat_budget"])
         if steps and n_pts:
             est = steps * 3.3 * max(0.3, n_pts / 1_000_000) * (polish_width / 480) ** 2 * (polish_crop / 200) ** 2 / max(1, (os.cpu_count() or 2) / 2)
             c1.caption(f"About {est / 60:.0f} min for {n_pts:,} points (rough CPU estimate) · {polish_width}px · {steps:,} steps")
@@ -3153,10 +3222,15 @@ with t_splat:
             from src.splat_eval import score
             bar = st.progress(0.0)
             try:
-                sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
-                                               surroundings=surround, polish_width=polish_width,
-                                               polish_crop=polish_crop, max_growth=max_growth,
-                                               progress=lambda f, m: bar.progress(min(1.0, f), m))
+                if auto_cpu:
+                    sp, sinfo = hw_ui.make_cpu_splats(str(exp_dir), auto_cpu, hold_out=hold, clean=cleanup,
+                                                      surroundings=surround,
+                                                      progress=lambda f, m: bar.progress(min(1.0, f), m))
+                else:
+                    sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
+                                                   surroundings=surround, polish_width=polish_width,
+                                                   polish_crop=polish_crop, max_growth=max_growth,
+                                                   progress=lambda f, m: bar.progress(min(1.0, f), m))
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)
                 ss["splat_out"] = {"path": str(out_ply), "info": sinfo}
@@ -3175,6 +3249,10 @@ with t_splat:
                     ss["splat_out"]["cmp_dir"] = str(cmp_dir)
             except ValueError as e:
                 st.error(str(e))
+            except MemoryError:
+                if not auto_cpu:
+                    raise
+                st.error("Not enough memory to make these splats, even with lighter settings. Close other programs and try again.")
         res = ss.get("splat_out")
         if res:
             info = res["info"]
@@ -3183,6 +3261,10 @@ with t_splat:
             st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
+            if info.get("auto"):
+                st.caption(f"Auto settings: {info['auto']}.")
+            for note_ in info.get("adapt_notes") or []:
+                st.caption(note_)
             for c_ in info.get("closeups") or []:
                 if c_.get("placed"):
                     st.caption(f"Close-up {Path(c_['file']).name}: added ({'matched' if c_['placed'] == 'matched' else 'from your box'}, "
