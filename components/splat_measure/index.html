@@ -1,0 +1,262 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+  Alignner · measure viewer.
+  Draws the thinned pick cloud (dense points with normals, or splat centres) and lets you
+  click to snap a point onto that surface. Drag turns, right-drag moves, wheel zooms.
+  Clicks send the camera ray to Python, which snaps on the cached KD-tree.
+-->
+<style>
+  :root { --bg:#1b1b1b; --line:#2a2a2a; --txt:#d8d8d8; --mut:#8c8c8c; --acc:#c8ff00; }
+  html, body { margin:0; background:transparent; color:var(--txt); font:13px/1.35 system-ui, sans-serif; }
+  .wrap { position:relative; background:var(--bg); border:1px solid var(--line); }
+  canvas { display:block; width:100%; outline:none; cursor:crosshair; }
+  .hud { position:absolute; left:8px; bottom:8px; right:8px; display:flex; gap:6px; flex-wrap:wrap; pointer-events:none; }
+  .pill { background:rgba(0,0,0,.55); border:1px solid #333; border-radius:6px; padding:3px 8px; font-size:12px; }
+  .empty { position:absolute; left:10px; top:8px; color:var(--mut); pointer-events:none; }
+</style>
+</head>
+<body>
+<div class="wrap" id="wrap">
+  <canvas id="c" tabindex="0"></canvas>
+  <div class="empty" id="empty">Build the dense cloud to measure on real geometry.</div>
+  <div class="hud">
+    <span class="pill" id="mode">Distance</span>
+    <span class="pill" id="hint">Click the surface. Drag to turn.</span>
+    <span class="pill" id="scale">No real-world scale yet</span>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var A = { height: 420, mode: "distance", scaled: false, unit: "cm", snap_px: 14, picks: [], saved: [] };
+  var canvas = $("c"), gl = canvas.getContext("webgl2", { antialias: false });
+  var xyz = null, nPts = 0, centre = [0,0,0], radius = 1, cloudSig = "";
+  var cam = { yaw: 0.6, pitch: 0.35, dist: 3, target: [0,0,0] };
+  var started = false, drag = null, hover = null;
+
+  function post(type, data) {
+    var m = { isStreamlitMessage: true, type: type };
+    for (var k in (data || {})) m[k] = data[k];
+    window.parent.postMessage(m, "*");
+  }
+  function b64ToBuf(s) {
+    if (!s) return null;
+    var bin = atob(s), u = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return u.buffer;
+  }
+
+  var VS = "#version 300 es\nprecision highp float;\nin vec3 p; uniform mat4 MVP; uniform float psz;\nvoid main(){ gl_Position = MVP * vec4(p,1.0); gl_PointSize = psz; }";
+  var FS = "#version 300 es\nprecision highp float;\nuniform vec3 col; out vec4 o;\nvoid main(){ vec2 d=gl_PointCoord-0.5; if(dot(d,d)>0.25) discard; o=vec4(col,1.0); }";
+  var prog, vao, buf, locP, locM, locS, locC;
+
+  function shader(t, src) {
+    var s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  function setup() {
+    prog = gl.createProgram();
+    gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+    gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog);
+    vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+    buf = gl.createBuffer();
+    locP = gl.getAttribLocation(prog, "p");
+    locM = gl.getUniformLocation(prog, "MVP");
+    locS = gl.getUniformLocation(prog, "psz");
+    locC = gl.getUniformLocation(prog, "col");
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  function eye() {
+    var cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    var cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+    return [cam.target[0] + cam.dist * cp * sy, cam.target[1] + cam.dist * sp, cam.target[2] + cam.dist * cp * cy];
+  }
+  function lookAt(e, t, up) {
+    var z0 = e[0]-t[0], z1 = e[1]-t[1], z2 = e[2]-t[2];
+    var zl = Math.hypot(z0,z1,z2) || 1; z0/=zl; z1/=zl; z2/=zl;
+    var x0 = up[1]*z2 - up[2]*z1, x1 = up[2]*z0 - up[0]*z2, x2 = up[0]*z1 - up[1]*z0;
+    var xl = Math.hypot(x0,x1,x2) || 1; x0/=xl; x1/=xl; x2/=xl;
+    var y0 = z1*x2 - z2*x1, y1 = z2*x0 - z0*x2, y2 = z0*x1 - z1*x0;
+    return [x0,y0,z0,0, x1,y1,z1,0, x2,y2,z2,0, -(x0*e[0]+x1*e[1]+x2*e[2]), -(y0*e[0]+y1*e[1]+y2*e[2]), -(z0*e[0]+z1*e[1]+z2*e[2]), 1];
+  }
+  function persp(fovy, aspect, near, far) {
+    var f = 1 / Math.tan(fovy/2), nf = 1/(near-far);
+    return [f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0];
+  }
+  function mul(a,b) {
+    var o = new Array(16);
+    for (var c=0;c<4;c++) for (var r=0;r<4;r++) o[c*4+r] = a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3];
+    return o;
+  }
+  function mvp() {
+    var W = canvas.width, H = canvas.height;
+    return mul(persp(0.9, W/Math.max(H,1), Math.max(radius*0.01, 0.001), radius*40), lookAt(eye(), cam.target, [0,1,0]));
+  }
+  function project(p, M) {
+    var x = M[0]*p[0]+M[4]*p[1]+M[8]*p[2]+M[12];
+    var y = M[1]*p[0]+M[5]*p[1]+M[9]*p[2]+M[13];
+    var z = M[2]*p[0]+M[6]*p[1]+M[10]*p[2]+M[14];
+    var w = M[3]*p[0]+M[7]*p[1]+M[11]*p[2]+M[15];
+    if (w <= 1e-8) return null;
+    return [(x/w*0.5+0.5)*canvas.width, (1-(y/w*0.5+0.5))*canvas.height, z/w];
+  }
+  function unproject(px, py) {
+    var e = eye();
+    var W = canvas.clientWidth, H = A.height;
+    var ndcX = (px / W) * 2 - 1, ndcY = 1 - (py / H) * 2;
+    var fovy = 0.9, aspect = W / Math.max(H, 1);
+    var tan = Math.tan(fovy/2);
+    var camX = ndcX * tan * aspect, camY = ndcY * tan, camZ = -1;
+    // camera basis from lookAt
+    var t = cam.target;
+    var z0 = e[0]-t[0], z1 = e[1]-t[1], z2 = e[2]-t[2];
+    var zl = Math.hypot(z0,z1,z2)||1; z0/=zl; z1/=zl; z2/=zl;
+    var up = [0,1,0];
+    var x0 = up[1]*z2-up[2]*z1, x1 = up[2]*z0-up[0]*z2, x2 = up[0]*z1-up[1]*z0;
+    var xl = Math.hypot(x0,x1,x2)||1; x0/=xl; x1/=xl; x2/=xl;
+    var y0 = z1*x2-z2*x1, y1 = z2*x0-z0*x2, y2 = z0*x1-z1*x0;
+    var dx = x0*camX + y0*camY + z0*camZ;
+    var dy = x1*camX + y1*camY + z1*camZ;
+    var dz = x2*camX + y2*camY + z2*camZ;
+    var dl = Math.hypot(dx,dy,dz)||1;
+    return { origin: e, dir: [dx/dl, dy/dl, dz/dl], focal: (H/2) / tan };
+  }
+
+  function loadCloud(bufXYZ) {
+    if (!bufXYZ) { nPts = 0; xyz = null; $("empty").style.display = "block"; return; }
+    var next = new Float32Array(bufXYZ);
+    var n = Math.floor(next.length / 3);
+    var sig = n + ":" + (n ? next[0] + "," + next[n*3-1] : "");
+    var keepCam = sig === cloudSig && nPts;
+    xyz = next; nPts = n; cloudSig = sig;
+    $("empty").style.display = nPts ? "none" : "block";
+    if (!nPts) return;
+    var mn = [Infinity,Infinity,Infinity], mx = [-Infinity,-Infinity,-Infinity];
+    for (var i=0;i<nPts;i++) for (var k=0;k<3;k++) {
+      var v = xyz[i*3+k]; if (v<mn[k]) mn[k]=v; if (v>mx[k]) mx[k]=v;
+    }
+    centre = [(mn[0]+mx[0])/2, (mn[1]+mx[1])/2, (mn[2]+mx[2])/2];
+    radius = Math.max(mx[0]-mn[0], mx[1]-mn[1], mx[2]-mn[2], 1e-3) * 0.6;
+    if (!keepCam) { cam.target = centre.slice(); cam.dist = radius * 2.4; }
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, xyz, gl.STATIC_DRAW);
+    gl.bindVertexArray(vao);
+    gl.enableVertexAttribArray(locP);
+    gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 0, 0);
+  }
+
+  function draw() {
+    var W = canvas.clientWidth, H = A.height;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (canvas.width !== Math.round(W*dpr) || canvas.height !== Math.round(H*dpr)) {
+      canvas.width = Math.round(W*dpr); canvas.height = Math.round(H*dpr); canvas.style.height = H + "px";
+    }
+    if (!gl) return;
+    gl.viewport(0,0,canvas.width,canvas.height);
+    gl.clearColor(0.105,0.105,0.105,1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    var M = mvp();
+    if (nPts) {
+      gl.useProgram(prog); gl.bindVertexArray(vao);
+      gl.uniformMatrix4fv(locM, false, new Float32Array(M));
+      gl.uniform1f(locS, Math.max(2.0, 2.4 * dpr));
+      gl.uniform3f(locC, 0.78, 0.82, 0.55);
+      gl.drawArrays(gl.POINTS, 0, nPts);
+    }
+    drawOverlay(M);
+  }
+
+  var overlay = document.createElement("canvas");
+  overlay.style.cssText = "position:absolute;left:0;top:0;width:100%;pointer-events:none;";
+  $("wrap").appendChild(overlay);
+
+  function drawOverlay(M) {
+    overlay.width = canvas.width; overlay.height = canvas.height;
+    overlay.style.height = A.height + "px";
+    var ctx = overlay.getContext("2d");
+    ctx.clearRect(0,0,overlay.width,overlay.height);
+    function mark(p, col, r) {
+      var q = project(p, M); if (!q) return;
+      ctx.beginPath(); ctx.arc(q[0], q[1], r, 0, Math.PI*2); ctx.fillStyle = col; ctx.fill();
+    }
+    function line(a,b,col) {
+      var A_ = project(a,M), B_ = project(b,M); if (!A_||!B_) return;
+      ctx.beginPath(); ctx.moveTo(A_[0],A_[1]); ctx.lineTo(B_[0],B_[1]);
+      ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke();
+    }
+    (A.saved || []).forEach(function (m) {
+      var pts = m.points || [];
+      for (var i=1;i<pts.length;i++) line(pts[i-1], pts[i], "rgba(200,255,0,0.7)");
+      if (m.kind === "area" && pts.length > 2) line(pts[pts.length-1], pts[0], "rgba(200,255,0,0.7)");
+      pts.forEach(function (p) { mark(p, "#c8ff00", 4); });
+    });
+    var cur = A.picks || [];
+    for (var i=1;i<cur.length;i++) line(cur[i-1], cur[i], "#4a8fd4");
+    cur.forEach(function (p) { mark(p, "#4a8fd4", 5); });
+    if (hover) mark(hover, "#ffffff", 4);
+  }
+
+  function frame() { requestAnimationFrame(frame); draw(); }
+
+  canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  canvas.addEventListener("pointerdown", function (e) {
+    drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey, moved: false };
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (!drag) return;
+    var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx)+Math.abs(dy) > 3) drag.moved = true;
+    drag.x = e.clientX; drag.y = e.clientY;
+    if (!drag.moved) return;
+    if (drag.pan) {
+      var s = cam.dist * 0.002;
+      cam.target[0] -= dx * s; cam.target[1] += dy * s;
+    } else {
+      cam.yaw -= dx * 0.008; cam.pitch = Math.max(-1.2, Math.min(1.2, cam.pitch + dy * 0.008));
+    }
+  });
+  canvas.addEventListener("pointerup", function (e) {
+    var was = drag; drag = null;
+    if (!was || was.moved || !nPts) return;
+    var rect = canvas.getBoundingClientRect();
+    var ray = unproject(e.clientX - rect.left, e.clientY - rect.top);
+    post("streamlit:setComponentValue", { value: {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2,6),
+      origin: ray.origin, dir: ray.dir, focal: ray.focal, snap_px: A.snap_px
+    }, dataType: "json" });
+  });
+  canvas.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    cam.dist = Math.max(radius * 0.15, Math.min(radius * 20, cam.dist * Math.exp(e.deltaY * 0.0012)));
+  }, { passive: false });
+
+  function onRender(ev) {
+    var a = ev.data.args || {};
+    for (var k in a) A[k] = a[k];
+    $("mode").textContent = (A.mode || "distance");
+    $("scale").textContent = A.scaled ? ("Scale set · " + (A.unit || "cm")) : "No real-world scale yet";
+    $("hint").textContent = A.hint || "Click the surface. Drag to turn.";
+    canvas.style.height = A.height + "px";
+    if (a.xyz) loadCloud(b64ToBuf(a.xyz));
+    if (!started) {
+      started = true;
+      try { setup(); } catch (err) { $("empty").textContent = "This browser can't draw the measure view."; gl = null; }
+      requestAnimationFrame(frame);
+    }
+    post("streamlit:setFrameHeight", { height: document.body.scrollHeight + 4 });
+  }
+  if (!gl) { $("empty").textContent = "This browser can't draw the measure view (no WebGL2)."; }
+  window.addEventListener("message", function (ev) { if (ev.data && ev.data.type === "streamlit:render") onRender(ev); });
+  post("streamlit:componentReady", { apiVersion: 1 });
+  window.addEventListener("resize", function () { draw(); });
+})();
+</script>
+</body>
+</html>

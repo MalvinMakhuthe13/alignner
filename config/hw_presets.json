@@ -114,6 +114,8 @@
       "ram_cap_gb": 5,
       "step_down": null,
       "fallback_tier": "igpu",
+      "pick_points": 40000,
+      "pick_snap_px": 16,
       "bench": {
         "up_above": 60,
         "up_to": "cpu_mid",
@@ -160,6 +162,8 @@
       "ram_cap_gb": 10,
       "step_down": "cpu_low",
       "fallback_tier": "igpu",
+      "pick_points": 80000,
+      "pick_snap_px": 14,
       "bench": {
         "down_below": 5,
         "down_to": "cpu_low"
@@ -202,6 +206,8 @@
       "ram_cap_gb": 20,
       "step_down": "cpu_mid",
       "fallback_tier": "igpu",
+      "pick_points": 150000,
+      "pick_snap_px": 12,
       "bench": {
         "down_below": 8,
         "down_to": "cpu_mid"
@@ -244,6 +250,8 @@
       "ram_cap_gb": 10,
       "step_down": null,
       "fallback_tier": "auto-cpu",
+      "pick_points": 80000,
+      "pick_snap_px": 14,
       "presets": {
         "quick": {
           "steps": 1500,
@@ -276,6 +284,8 @@
       "ram_cap_gb": 12,
       "step_down": "igpu",
       "fallback_tier": "auto-cpu",
+      "pick_points": 120000,
+      "pick_snap_px": 12,
       "presets": {
         "quick": {
           "steps": 1500,
@@ -308,6 +318,8 @@
       "ram_cap_gb": 16,
       "step_down": "dgpu_entry",
       "fallback_tier": "auto-cpu",
+      "pick_points": 200000,
+      "pick_snap_px": 12,
       "presets": {
         "quick": {
           "steps": 2000,
@@ -340,6 +352,8 @@
       "ram_cap_gb": 32,
       "step_down": "dgpu_mainstream",
       "fallback_tier": "auto-cpu",
+      "pick_points": 300000,
+      "pick_snap_px": 10,
       "presets": {
         "quick": {
           "steps": 3000,
