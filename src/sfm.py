@@ -2533,7 +2533,7 @@ class IncrementalSfM:
         first, err = None, None
         try:
             first = self._run(paths)
-            if first.placed_count() >= (0.5 if self.rescue else 0.95) * len(first.views) or len(paths) > retry_max:
+            if len(first.registered_views) >= (0.5 if self.rescue else 0.95) * len(first.views) or len(paths) > retry_max:
                 if report and first_end:
                     report(*first_end[-1])
                 return first
@@ -2544,14 +2544,14 @@ class IncrementalSfM:
         if len(paths) > retry_max:
             raise err
         self.affine = True
-        note = (f"only {first.placed_count()}/{len(first.views)} photos placed" if first else "no start pair")
+        note = (f"only {len(first.registered_views)}/{len(first.views)} photos placed" if first else "no start pair")
         # Only the photos the first try left out (and their neighbours, to bridge to them) get
         # the slow wide-angle features; the rest keep the features they have, and the second
         # try starts from photos the first one placed. Shoe set (92 photos): same 70 placed,
         # the whole line-up about half the time.
         self._wide_only, self._reuse_features, self._start_in = self._retry_plan(paths, first)
         if report:
-            report(0.0, (f"Only {first.placed_count()} of {len(first.views)} photos placed" if first
+            report(0.0, (f"Only {len(first.registered_views)} of {len(first.views)} photos placed" if first
                          else "No pair of photos to start from")
                    + ", so lining up once more with wide-angle features (try 2 of 2, slower)…")
             self._progress = lambda f, m: (report(f, "Try 2 of 2 · " + m) if f < 1.0 else None)
@@ -2569,11 +2569,11 @@ class IncrementalSfM:
             self._progress = report
             self._wide_only = self._reuse_features = self._start_in = None
         second.log.insert(0, f"{note} — retried with wide-angle features")
-        if first is None or second.placed_count() > first.placed_count():
+        if first is None or len(second.registered_views) > len(first.registered_views):
             if report:
                 report(1.0, self._done_message(second) + " · from the wide-angle try")
             return second
-        first.log.insert(0, f"{note} — retried with wide-angle features ({second.placed_count()} placed): "
+        first.log.insert(0, f"{note} — retried with wide-angle features ({len(second.registered_views)} placed): "
                             "kept the first try")
         if report:
             report(1.0, self._done_message(first) + " · kept the first try")
@@ -2586,7 +2586,7 @@ class IncrementalSfM:
         feats = getattr(self, "_features_of", None) or {}
         if first is None or not feats or not first.registered_views:
             return None, None, None
-        placed = first.placed_paths()
+        placed = {getattr(v, "path", None) for v in first.registered_views} - {None}
         if not placed:
             return None, None, None
         left = [k for k, p_ in enumerate(paths) if p_ not in placed]
