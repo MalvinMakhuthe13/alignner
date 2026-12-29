@@ -113,6 +113,16 @@ def test_disk_store_round_trip(tmp_path):
     assert np.array_equal(g, big) and not g.flags.writeable
 
 
+def test_disk_store_falls_back_to_ram(tmp_path, monkeypatch):
+    s = DiskStore(root=str(tmp_path))
+
+    def full(n):
+        raise OSError("no space")
+    monkeypatch.setattr(s, "_grow", full)
+    a = np.ones((4, 4))
+    assert s.put(a) is a
+
+
 def test_guidance_goes_to_weak_pairs_and_each_photos_best():
     from src.pair_select import needs_guidance
     links = {(i, j): 500 + i + j for i in range(10) for j in range(i + 1, 10)}

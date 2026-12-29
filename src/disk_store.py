@@ -8,6 +8,7 @@ is unlinked at once on Linux/macOS (freed with the last array) and removed at ex
 from __future__ import annotations
 
 import atexit
+import errno
 import mmap
 import os
 import shutil
@@ -34,13 +35,21 @@ class DiskStore:
         self._used = 0
         self._count = 0
         self.bytes = 0
+        self._full = False
 
     def _grow(self, need: int):
         size = max(self.chunk, need)
         path = os.path.join(self.folder, f"{self._count}.bin")
         self._count += 1
         with open(path, "w+b") as fh:
-            fh.truncate(size)
+            try:
+                os.posix_fallocate(fh.fileno(), 0, size)   # a full disk fails here, not mid-write
+            except AttributeError:
+                fh.truncate(size)
+            except OSError as e:
+                if e.errno not in (errno.EOPNOTSUPP, errno.EINVAL):
+                    raise
+                fh.truncate(size)
             self._map = mmap.mmap(fh.fileno(), size)
         if os.name == "posix":
             os.unlink(path)                  # freed by the system even if we crash
@@ -53,7 +62,13 @@ class DiskStore:
             return a
         with self._lock:
             if self._map is None or self._used + a.nbytes > len(self._map):
-                self._grow(a.nbytes)
+                if self._full:
+                    return a
+                try:
+                    self._grow(a.nbytes)
+                except (OSError, ValueError):
+                    self._full = True                # no room on disk: keep the rest in RAM
+                    return a
             view = np.ndarray(a.shape, a.dtype, buffer=self._map, offset=self._used)
             self._used += (a.nbytes + 63) // 64 * 64
             self.bytes += a.nbytes
