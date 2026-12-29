@@ -318,7 +318,15 @@ class IncrementalSfM:
         rescue: bool = True,
         flann_checks: Optional[int] = None,
         guided_checks: Optional[int] = None,
+        scalable=None,
+        scale_from: Optional[int] = None,
+        feature_cap: Optional[int] = None,
+        disk_features=None,
+        clusters=None,
     ):
+        # scalable methods for big sets (src/scale_plan.py); None leaves the choice to the environment
+        self._scale_args = dict(scalable=scalable, scale_from=scale_from, feature_cap=feature_cap,
+                                disk_features=disk_features, clusters=clusters)
         self.detector_name = detector.lower()
         self.max_features = max_features
         self.feature_max_side = feature_max_side
@@ -579,10 +587,15 @@ class IncrementalSfM:
         reuse = getattr(self, "_reuse_features", None) or {}
         wide_only = getattr(self, "_wide_only", None)
 
+        store = self._store
+
         def one(path):
             if path in reuse:
                 return reuse[path]
-            return self._features_one(path) if wide_only is None else self._features_one(path, path in wide_only)
+            r = self._features_one(path) if wide_only is None else self._features_one(path, path in wide_only)
+            if store is not None and not isinstance(r, str):
+                r["desc"] = store.put(r["desc"])
+            return r
         with ThreadPoolExecutor(max_workers=workers) as ex:
             for n, (path, r) in enumerate(zip(paths, ex.map(one, paths))):
                 results.append(r)
@@ -675,8 +688,21 @@ class IncrementalSfM:
         keep = best == q
         return np.stack([q[keep], t[keep]], axis=1)
 
+    def _look_alikes(self, views):
+        sig = (len(views), tuple(len(v.descriptors) for v in views[:8]))
+        if self._look is None or self._look[0] != sig:
+            from .pair_select import LookAlikes, global_vectors
+            self._look = (sig, LookAlikes(global_vectors([v.descriptors for v in views])))
+        return self._look[1]
+
     def candidate_pairs(self, n: int, views: Optional[List[View]] = None) -> List[Tuple[int, int]]:
         """Exhaustive for small sets; otherwise sequential neighbours + visual retrieval."""
+        if self._scale is not None and views is not None and n > 2:
+            from .pair_select import PairChooser, exif_meta
+            self._p(0.15, f"Finding which of the {n} photos look alike, to choose the pairs to match…")
+            self._chooser = PairChooser(self._look_alikes(views), self._scale,
+                                        [exif_meta(v.path) for v in views], [self._shot_of(v.path) for v in views])
+            return self._chooser.first()
         if n <= self.exhaustive_limit:
             return [(i, j) for i in range(n) for j in range(i + 1, n)]
         pairs = set()
@@ -707,6 +733,9 @@ class IncrementalSfM:
         Bag-of-visual-words image retrieval (TF-IDF, cosine) so photos taken
         out of order, revisits and flyover strips still get matched.
         """
+        if self._scale is not None and len(views) > 2:
+            look = self._look_alikes(views)
+            return [(i, j) for i in range(len(views)) for j in look.nb[i, :k].tolist()]
         rng = np.random.default_rng(0)
         sample = np.concatenate([_as_f32(v.descriptors[rng.choice(len(v.descriptors), min(300, len(v.descriptors)), replace=False)])
                                  for v in views])
@@ -934,9 +963,10 @@ class IncrementalSfM:
             import os
             from .cpu_threads import WorkerPool as ThreadPoolExecutor
             used = sorted({k for pair in cand for k in pair})
-            # an index is about 1.5x its photo's descriptors as float32 (4 bytes a number)
+            if self._scale is not None:
+                used = list(range(len(views)))
             per_index = 1.5 * sum(len(views[k].descriptors) * 128 * 4 for k in used) / max(1, len(used))
-            lazy = per_index * len(used) > self.index_memory
+            lazy = per_index * len(used) > self.index_memory or self._store is not None
             if lazy:
                 # big set: indexes built as the pairs need them, only the recent ones kept
                 entry = _IndexCache({k: views[k].descriptors for k in used},
@@ -975,13 +1005,14 @@ class IncrementalSfM:
                 else:
                     mm = self._flann_matches(ix[j], desc[i], ix[i], desc[j])
                 g = self._verify_pair(cameras, views, i, j, mm)
-                if g is not None and self.guided:
+                if g is not None and self.guided and not defer:
                     try:
                         g = self._guided(views, g, ix, desc, knn_ij=knn)
                     except cv2.error:
                         pass                     # keep the pair as verified, without extra matches
                 return g
 
+            defer = self._scale is not None and self._chooser is not None and not self.affine
             workers = max(1, min(8, (os.cpu_count() or 2)))
             # progress is reported here, on the calling thread: UIs such as
             # Streamlit can only be updated from the thread that runs the app
@@ -991,6 +1022,37 @@ class IncrementalSfM:
                         out.append(g)
                     if k % 8 == 0 or k == len(cand):
                         self._p(0.15 + 0.35 * k / len(cand), f"Matching {k}/{len(cand)} pairs")
+                if self._scale is not None and self._chooser is not None:
+                    cand = list(cand)
+                    for rnd in range(self._scale.extra_rounds):
+                        extra = self._chooser.more({(g.i, g.j): g.inliers for g in out}, rnd)
+                        if not extra:
+                            break
+                        self._p(0.5, f"Looking further for weakly linked photos: {len(extra)} more pairs")
+                        got = [g for g in ex.map(work, extra) if g is not None]
+                        out += got
+                        cand += extra
+                        self._note(f"weakly linked photos: {len(got)} of {len(extra)} extra pairs verified")
+                    out.sort(key=lambda g: (g.i, g.j))
+                    if self.guided and defer:
+                        from .pair_select import needs_guidance
+                        at = {(g.i, g.j): n for n, g in enumerate(out)}
+                        todo = needs_guidance({(g.i, g.j): g.inliers for g in out}, [len(v.keypoints) for v in views])
+
+                        def guide(pair):
+                            (i, j), g = pair, out[at[pair]]
+                            try:
+                                (a, da), (b, db) = entry[i], entry[j]
+                                return self._guided(views, g, {i: a, j: b}, {i: da, j: db})
+                            except cv2.error:
+                                return g
+                        self._p(0.5, f"Guided matching on {len(todo)} of {len(out)} pairs")
+                        for pair, g in zip(todo, list(ex.map(guide, todo))):
+                            out[at[pair]] = g
+                        self._note(f"guided matching on {len(todo)} of {len(out)} pairs (the others were rich already)")
+                    if self._store is not None:
+                        for g in out:
+                            g.matches = self._store.put(g.matches)
         self._note(f"{len(out)} of {len(cand)} candidate pairs verified")
         self._verified = list(out)               # before the loop check: read again if the lens moves
         if self.loop_check:
@@ -1664,7 +1726,12 @@ class IncrementalSfM:
         so the photos can still be placed again, in the right spot."""
         if not self.rescue or len([v for v in views if v.registered]) < 4:
             return 0
-        check = self.cross_check(cams, views, tracks)
+        if self._scale is not None and len(views) > 100:
+            from .scalable_grow import NearCheck
+            ix = TrackIndex(tracks, len(views))
+            check = NearCheck(cams, views, tracks, getattr(self, "_bar", None) or REAL, index=ix if ix.usable else None)
+        else:
+            check = self.cross_check(cams, views, tracks)
         groups = check.false_joins(strict)
         if not strict:
             self._bar = check.real
@@ -1967,6 +2034,19 @@ class IncrementalSfM:
             # the poses just as well; the rest are re-triangulated afterwards
             pts.sort(key=lambda t: -len(t.obs))
             pts = pts[:max_points]
+        if self._scale is not None and len(free_views) >= 24:
+            from .sparse_ba import sparse_bundle_adjust
+            budget = self._scale.ba_obs
+            if view_ids is not None:
+                budget = min(budget, 400 * len(free_views))
+            fam = self._lens_family(cams, views) if refine_intrinsics and len(cams) >= 3 else None
+            rms, left = sparse_bundle_adjust(cams, views, pts, free_ids=free_set, fixed_ids=fixed,
+                                             scale_view=fix_scale_view, refine_intrinsics=refine_intrinsics,
+                                             iters=max(3, max_nfev // 2), tol=tol, delta=delta, budget=budget,
+                                             track_limit=self._scale.ba_track, family=fam)
+            if left and view_ids is None:
+                self.triangulate(cams, views, left, only_new=False)
+            return rms
         rest: List[Track] = []
         n_obs = sum(len(t.obs) for t in pts)
         if self.ba_max_obs and n_obs > self.ba_max_obs:
@@ -2333,11 +2413,61 @@ class IncrementalSfM:
     def _feature_cap(self, n: int) -> int:
         return self._feature_plan(n)[1]
 
+    _scale = None
+    _scale_args: dict = {}
+    _store = None
+    _chooser = None
+    _look = None
+
+    def _scale_plan(self, n: int):
+        if type(self) is not IncrementalSfM or self.detector_name == "orb" or self.diagnostics_dir:
+            return None
+        from .scale_plan import make_plan
+        plan = make_plan(n, max_features=self.max_features, exhaustive_limit=self.exhaustive_limit, **self._scale_args)
+        if plan is not None and self.sequential_window != 12 and self.sequential_window > 0:
+            w = self.sequential_window              # the user's own reach: same spread, scaled to it
+            plan.near = tuple(sorted({max(1, round(d * w / 8)) for d in plan.near} | {1, 2}))
+        return plan
+
     def run(self, paths: List[str]) -> Reconstruction:
+        """Align the photos. Big sets (100 photos and more) take the scalable route."""
+        plan = self._scale_plan(len(paths))
+        if plan is None:
+            return self._run_sized(paths)
+        keep = {k: self.__dict__.get(k) for k in ("max_features", "feature_max_side", "index_memory", "index_memory_kept")}
+        try:
+            self._scale = plan
+            self._p(0.0, plan.describe())
+            if plan.feature_cap:
+                self.max_features = plan.feature_cap
+            if plan.feature_side:
+                self.feature_max_side = min(self.feature_max_side, plan.feature_side)
+            self.index_memory = min(self.index_memory, plan.index_bytes)
+            self.index_memory_kept = min(self.index_memory_kept, plan.index_bytes)
+            if plan.disk:
+                from .disk_store import DiskStore
+                try:
+                    self._store = DiskStore()
+                except OSError:
+                    self._store = None
+            rec = self._run_sized(paths)
+            rec.log.append(plan.describe())
+            return rec
+        finally:
+            for k, v in keep.items():
+                if v is None:
+                    self.__dict__.pop(k, None)
+                else:
+                    self.__dict__[k] = v
+            self._scale = self._store = self._chooser = self._look = None
+
+    def _run_sized(self, paths: List[str]) -> Reconstruction:
         """Align the photos (see _run_sets); big sets with compact features, and fewer
         per photo only when even compact ones wouldn't fit."""
         full = self.max_features
         compact, cap = self._feature_plan(len(paths))
+        if self._store is not None:
+            compact, cap = True, full           # on disk: bytes, and no need to drop features for RAM
         note = None
         if compact:
             gb = len(paths) * cap * 128 / 1e9
@@ -2481,7 +2611,10 @@ class IncrementalSfM:
             if self.loop_check and self._lens_moved(guess, cams):
                 pairs = self._recheck_pairs(cams, views)
                 tracks = self.build_tracks(views, pairs, diagnostics=self._diagnostics)
-        if not pairs or not self.initialize(cams, views, pairs, tracks):
+        built = False
+        if pairs and self._scale is not None and self._scale.clusters:
+            built = self._build_in_parts(cams, views, tracks, pairs)
+        if not built and (not pairs or not self.initialize(cams, views, pairs, tracks)):
             raise ValueError("Could not find a pair of photos with enough overlap and parallax to start. "
                              "Capture with more overlap (60–80 %) and move between shots instead of rotating in place.")
         if self._diagnostics is not None:
@@ -2558,7 +2691,17 @@ class IncrementalSfM:
 
     def _grow(self, cams, views, tracks) -> int:
         """Place photo after photo until none fits; refine along the way."""
+        if self._scale is not None and getattr(self, "_may_place", None) is None:
+            return self._scalable_grow(cams, views, tracks)
         return self._indexed(views, tracks, self._grow_steps, cams, views, tracks)
+
+    def _build_in_parts(self, cams, views, tracks, pairs) -> bool:
+        from .hier_sfm import reconstruct
+        return reconstruct(self, cams, views, tracks, pairs, self._scale)
+
+    def _scalable_grow(self, cams, views, tracks) -> int:
+        from .scalable_grow import grow
+        return grow(self, cams, views, tracks, self._scale, workers=getattr(self, "_grow_workers", self._scale.cores))
 
     def _grow_steps(self, cams, views, tracks) -> int:
         n_total, since_global, placed = len(views), 0, 0

@@ -33,6 +33,14 @@ def main(argv=None) -> int:
     ap.add_argument("--focal", type=float, default=None, help="focal length in pixels (default: EXIF, then refined)")
     ap.add_argument("--exhaustive-limit", type=int, default=60)
     ap.add_argument("--window", type=int, default=12)
+    ap.add_argument("--scalable", choices=["auto", "on", "off"], default=None,
+                    help="scalable route for big sets (auto: from 100 photos)")
+    ap.add_argument("--feature-cap", type=int, default=None,
+                    help="features per photo on the scalable route (default: chosen automatically, 0: no cap)")
+    ap.add_argument("--disk-features", choices=["auto", "on", "off"], default=None,
+                    help="keep features on disk on the scalable route")
+    ap.add_argument("--clusters", choices=["auto", "on", "off"], default=None,
+                    help="build the model in overlapping parts and join them")
     ap.add_argument("--level", choices=["y", "z"], help="level the scene: y-up (Fumoca/Brush) or z-up (RealityScan/Blender), and centre it")
     ap.add_argument("--gps", action="store_true", help="scale to metres and orient east-north-up from photo GPS")
     ap.add_argument("--clean", action="store_true", help="drop stray sparse points (statistical outliers)")
@@ -80,7 +88,8 @@ def main(argv=None) -> int:
     print(f"Aligning {len(paths)} photos from {folder} ...")
     sfm = IncrementalSfM(detector=a.detector, max_features=a.features, ratio=a.ratio, min_inliers=a.min_inliers,
                          focal_px=a.focal, exhaustive_limit=a.exhaustive_limit, sequential_window=a.window,
-                         diagnostics_dir=a.diagnostics)
+                         diagnostics_dir=a.diagnostics, scalable=a.scalable, feature_cap=a.feature_cap,
+                         disk_features=a.disk_features, clusters=a.clusters)
     try:
         rec = sfm.run(paths)
     except ValueError as e:
