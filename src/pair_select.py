@@ -150,6 +150,26 @@ def components(n: int, edges: Iterable[Pair]) -> np.ndarray:
     return np.array([find(i) for i in range(n)], np.int64)
 
 
+def needs_guidance(links: Dict[Pair, int], n_feat: Sequence[int], rich: float = 0.12,
+                   floor: int = 150, core: int = 1, thin: int = 6) -> List[Pair]:
+    """Pairs worth the slow guided matching: every pair that isn't rich in matches already,
+    all pairs of thinly linked photos, and each photo's strongest pair."""
+    adj: Dict[int, List[Tuple[int, Pair]]] = {}
+    for p, w in links.items():
+        for v in p:
+            adj.setdefault(v, []).append((w, p))
+    out = set()
+    for v, ps in adj.items():
+        if len(ps) < thin:
+            out.update(p for _, p in ps)
+        else:
+            out.update(p for _, p in sorted(ps, reverse=True)[:core])
+    for (i, j), w in links.items():
+        if w < min(400, max(floor, rich * min(n_feat[i], n_feat[j]))):
+            out.add((i, j))
+    return sorted(out)
+
+
 class PairChooser:
     def __init__(self, look: LookAlikes, plan, meta=None, shots=None):
         self.look, self.plan = look, plan

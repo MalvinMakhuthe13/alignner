@@ -111,3 +111,13 @@ def test_disk_store_round_trip(tmp_path):
     del s
     assert all(np.array_equal(a, b) and b.dtype == a.dtype for a, b in zip(arrs, got))
     assert np.array_equal(g, big) and not g.flags.writeable
+
+
+def test_guidance_goes_to_weak_pairs_and_each_photos_best():
+    from src.pair_select import needs_guidance
+    links = {(i, j): 500 + i + j for i in range(10) for j in range(i + 1, 10)}
+    links[(0, 1)] = 40
+    links[(9, 10)] = 600
+    got = set(needs_guidance(links, [2000] * 11))
+    assert (0, 1) in got and (9, 10) in got and (8, 9) in got
+    assert (2, 3) not in got and len(got) < len(links) / 2

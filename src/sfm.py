@@ -1005,13 +1005,14 @@ class IncrementalSfM:
                 else:
                     mm = self._flann_matches(ix[j], desc[i], ix[i], desc[j])
                 g = self._verify_pair(cameras, views, i, j, mm)
-                if g is not None and self.guided:
+                if g is not None and self.guided and not defer:
                     try:
                         g = self._guided(views, g, ix, desc, knn_ij=knn)
                     except cv2.error:
                         pass                     # keep the pair as verified, without extra matches
                 return g
 
+            defer = self._scale is not None and self._chooser is not None and not self.affine
             workers = max(1, min(8, (os.cpu_count() or 2)))
             # progress is reported here, on the calling thread: UIs such as
             # Streamlit can only be updated from the thread that runs the app
@@ -1033,6 +1034,22 @@ class IncrementalSfM:
                         cand += extra
                         self._note(f"weakly linked photos: {len(got)} of {len(extra)} extra pairs verified")
                     out.sort(key=lambda g: (g.i, g.j))
+                    if self.guided and defer:
+                        from .pair_select import needs_guidance
+                        at = {(g.i, g.j): n for n, g in enumerate(out)}
+                        todo = needs_guidance({(g.i, g.j): g.inliers for g in out}, [len(v.keypoints) for v in views])
+
+                        def guide(pair):
+                            (i, j), g = pair, out[at[pair]]
+                            try:
+                                (a, da), (b, db) = entry[i], entry[j]
+                                return self._guided(views, g, {i: a, j: b}, {i: da, j: db})
+                            except cv2.error:
+                                return g
+                        self._p(0.5, f"Guided matching on {len(todo)} of {len(out)} pairs")
+                        for pair, g in zip(todo, list(ex.map(guide, todo))):
+                            out[at[pair]] = g
+                        self._note(f"guided matching on {len(todo)} of {len(out)} pairs (the others were rich already)")
                     if self._store is not None:
                         for g in out:
                             g.matches = self._store.put(g.matches)
