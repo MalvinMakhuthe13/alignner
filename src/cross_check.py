@@ -37,14 +37,38 @@ def _f32(d: np.ndarray) -> np.ndarray:
     return d.astype(np.float32) / 255.0 if d.dtype == np.uint8 else d
 
 
+class _LazySets(dict):
+    """photo -> set of point numbers, filled in when first asked for."""
+
+    def __init__(self, arrays: Dict[int, np.ndarray]):
+        super().__init__()
+        self._arrays = arrays
+
+    def __missing__(self, vid):
+        s = self[vid] = set(self._arrays[vid].tolist())
+        return s
+
+    def __contains__(self, vid):
+        return vid in self._arrays
+
+
 class CrossCheck:
-    def __init__(self, cams, views, tracks, real: float = REAL):
+    def __init__(self, cams, views, tracks, real: float = REAL, index=None):
+        """index: an optional TrackIndex of these tracks (src/track_index.py). It gives the
+        same tables faster and keeps each photo's search tree for the next check."""
         self.cams, self.views, self.real = cams, views, real
-        pts = [t for t in tracks if t.xyz is not None]
         # only first-pass features: every photo has those, the rescue adds its own just here and there
         self.base = {v.id: v.base or len(v.keypoints) for v in views}
-        self.X = np.array([t.xyz for t in pts]) if pts else np.zeros((0, 3))
         self.see: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+        self._side: Dict[int, tuple] = {}
+        if index is not None:
+            self._from_index(index)
+            self.centre = {vid: self._centre(views[vid].rvec, views[vid].tvec) for vid in self.see}
+            self._tree = index.trees
+            self._bounds()
+            return
+        pts = [t for t in tracks if t.xyz is not None]
+        self.X = np.array([t.xyz for t in pts]) if pts else np.zeros((0, 3))
         raw: Dict[int, Tuple[list, list]] = {}
         self.points: Dict[int, set] = {}                # photo -> every solved point it sees
         for n, t in enumerate(pts):
@@ -58,6 +82,82 @@ class CrossCheck:
             self.see[vid] = (np.array(n, np.int64), np.array(k, np.int64))
         self.centre = {vid: self._centre(views[vid].rvec, views[vid].tvec) for vid in self.see}
         self._tree: Dict[int, cKDTree] = {}
+        self._bounds()
+
+    def _from_index(self, index):
+        solved = index.solved()
+        live = np.flatnonzero(solved)
+        tr = index.tracks
+        self.X = np.array([tr[i].xyz for i in live.tolist()]) if len(live) else np.zeros((0, 3))
+        num = np.cumsum(solved) - 1
+        sel = np.flatnonzero(solved[index.ti] & index.placed(self.views)[index.vid])
+        vid, n, k = index.vid[sel], num[index.ti[sel]], index.kp[sel]
+        self.points = _LazySets({v: n[g] for v, g in index.groups(vid)})
+        limit = np.array([self.base[v.id] for v in self.views], np.int64)
+        first = k < limit[vid]
+        vid, n, k = vid[first], n[first], k[first]
+        for v, g in index.groups(vid):
+            self.see[v] = (n[g], k[g])
+
+    def _a_side(self, a: int):
+        """What depends on photo a alone: its points, their features, and how a looks at them."""
+        got = self._side.get(a)
+        if got is None:
+            n, k = self.see[a]
+            if len(n) > 1500:                               # plenty for a verdict
+                pick = np.linspace(0, len(n) - 1, 1500).astype(int)
+                n, k = n[pick], k[pick]
+            X = self.X[n]
+            va = self.centre[a] - X
+            da = np.linalg.norm(va, axis=1) + 1e-12
+            got = self._side[a] = (k, X, va, da)
+        return got
+
+    def _bounds(self):
+        """Per photo, a ball around its points and a cone around the directions it sees them
+        from. A camera that can't be near any of those directions is passed over without
+        looking at the points; the bounds are generous, so no camera that counts is lost."""
+        self._ids = list(self.see)
+        self._row = {a: r for r, a in enumerate(self._ids)}
+        m = len(self._ids)
+        self._mid, self._rad = np.zeros((m, 3)), np.full(m, np.inf)
+        self._axis, self._spread = np.zeros((m, 3)), np.full(m, np.inf)
+        self._far = np.full(m, np.inf)
+        self._near = np.zeros(m)
+        for r, a in enumerate(self._ids):
+            _, X, va, da = self._a_side(a)
+            if len(X) < 10:
+                self._rad[r] = -1.0                          # can never have 10 points
+                continue
+            if not (np.isfinite(X).all() and np.isfinite(da).all()):
+                continue
+            lo, hi = X.min(0), X.max(0)
+            mid = (lo + hi) / 2
+            u = va / da[:, None]
+            axis = u.mean(0)
+            size = np.linalg.norm(axis)
+            self._mid[r] = mid
+            self._rad[r] = np.linalg.norm(X - mid, axis=1).max() * (1 + 1e-6) + 1e-9
+            self._far[r], self._near[r] = da.max(), da.min()
+            if size > 1e-6:
+                axis = axis / size
+                self._axis[r] = axis
+                self._spread[r] = np.arccos(np.clip((u @ axis).min(), -1, 1))
+
+    def _maybe(self, C, rows=slice(None)) -> np.ndarray:
+        """For the photos in rows: False where _expected is sure to find fewer than 10 points."""
+        rad = self._rad[rows]
+        d = np.asarray(C, np.float64) - self._mid[rows]
+        dist = np.linalg.norm(d, axis=1)
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            out = rad < 0
+            out |= (dist - rad) > SCALE * self._far[rows] * 1.001 + 1e-9
+            out |= self._near[rows] > SCALE * (dist + rad) * 1.001 + 1e-9
+            outside = dist > rad * 1.001
+            cone = np.arcsin(np.clip(rad / np.where(outside, dist, 1.0), 0, 1))
+            ang = np.arccos(np.clip((d * self._axis[rows]).sum(1) / np.where(outside, dist, 1.0), -1, 1))
+            out |= outside & (ang > self._spread[rows] + cone + np.radians(NEAR_DEG + 1.0))
+        return ~out
 
     @staticmethod
     def _centre(rvec, tvec):
@@ -67,13 +167,9 @@ class CrossCheck:
         """Points photo a sees that photo b, at this pose, must see too: their features in a,
         and where each should land in b."""
         from .sfm import project
-        n, k = self.see[a]
-        if len(n) > 1500:                                   # plenty for a verdict
-            pick = np.linspace(0, len(n) - 1, 1500).astype(int)
-            n, k = n[pick], k[pick]
-        X = self.X[n]
-        va, vb = self.centre[a] - X, C - X
-        da, db = np.linalg.norm(va, axis=1) + 1e-12, np.linalg.norm(vb, axis=1) + 1e-12
+        k, X, va, da = self._a_side(a)
+        vb = C - X
+        db = np.linalg.norm(vb, axis=1) + 1e-12
         ok = (np.einsum("ij,ij->i", va, vb) > np.cos(np.radians(NEAR_DEG)) * da * db) \
             & (db < SCALE * da) & (da < SCALE * db)
         if ok.sum() < 10:
@@ -119,7 +215,8 @@ class CrossCheck:
         slack: how many times further off a point may land (a rough position, not refined yet)."""
         C = self._centre(rvec, tvec)
         n = hit = 0
-        for a in self.see:
+        for r in np.flatnonzero(self._maybe(C)).tolist():
+            a = self._ids[r]
             if a == b:
                 continue
             k, px = self._expected(a, b, rvec, tvec, C)
@@ -149,8 +246,10 @@ class CrossCheck:
     def table(self) -> Dict[Tuple[int, int], Tuple[int, int]]:
         """(should see, does see) for every two placed photos close enough to compare."""
         out: Dict[Tuple[int, int], List[int]] = {}
-        for a in self.see:
-            for b in self.see:
+        Cs = np.array([self.centre[a] for a in self._ids]).reshape(-1, 3)
+        for r, a in enumerate(self._ids):
+            for q in np.flatnonzero(self._maybe(Cs, r)).tolist():
+                b = self._ids[q]
                 if a == b:
                     continue
                 v = self.views[b]
