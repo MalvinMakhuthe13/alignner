@@ -2029,6 +2029,19 @@ class IncrementalSfM:
             # the poses just as well; the rest are re-triangulated afterwards
             pts.sort(key=lambda t: -len(t.obs))
             pts = pts[:max_points]
+        if self._scale is not None and len(free_views) >= 24:
+            from .sparse_ba import sparse_bundle_adjust
+            budget = self._scale.ba_obs
+            if view_ids is not None:
+                budget = min(budget, 400 * len(free_views))
+            fam = self._lens_family(cams, views) if refine_intrinsics and len(cams) >= 3 else None
+            rms, left = sparse_bundle_adjust(cams, views, pts, free_ids=free_set, fixed_ids=fixed,
+                                             scale_view=fix_scale_view, refine_intrinsics=refine_intrinsics,
+                                             iters=max(3, max_nfev // 2), tol=tol, delta=delta, budget=budget,
+                                             track_limit=self._scale.ba_track, family=fam)
+            if left and view_ids is None:
+                self.triangulate(cams, views, left, only_new=False)
+            return rms
         rest: List[Track] = []
         n_obs = sum(len(t.obs) for t in pts)
         if self.ba_max_obs and n_obs > self.ba_max_obs:
