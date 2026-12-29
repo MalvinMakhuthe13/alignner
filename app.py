@@ -2803,12 +2803,23 @@ with t_scene:
             if st.button("Level scene"):
                 info = T.level_scene(rec, up_axis="y" if up.startswith("Y") else "z", center=centre)
                 log.append(f"Levelled ({info['up_axis']}-up){' and centred' if centre else ''}")
+                from src.measure_ui import current_scale, store_scale
+                sc_ = current_scale()
+                sc_.up_axis = info["up_axis"]
+                store_scale(sc_)
             st.markdown("**Georeference from photo GPS**")
             st.caption("Drone and phone photos carry GPS. This scales the model to metres and orients it east-north-up.")
             if st.button("Use GPS"):
                 try:
                     info = T.georeference_from_gps(rec)
                     log.append(f"Georeferenced from {info['images_with_gps']} GPS photos · fit {info['rms_m']:.2f} m RMS")
+                    from src.splat_measure import scale_from_gps
+                    from src.measure_ui import store_scale
+                    span = 1.0
+                    if rec.points:
+                        X_ = np.array([t_.xyz for t_ in rec.points])
+                        span = float(np.linalg.norm(np.percentile(X_, 95, 0) - np.percentile(X_, 5, 0)))
+                    store_scale(scale_from_gps(info["rms_m"], span, up_axis="z"))
                 except ValueError as e:
                     st.error(str(e))
             st.markdown("**Real size from the scale sheet**")
@@ -2824,6 +2835,9 @@ with t_scene:
                     m = MS.scale_from_sheet(rec, progress=lambda f, msg: bar.progress(min(1.0, f), msg))
                     ss["measurement"] = m
                     log.append(m.summary())
+                    from src.splat_measure import scale_from_sheet_result
+                    from src.measure_ui import store_scale
+                    store_scale(scale_from_sheet_result(m.error_mm, up_axis="z"))
                 except MS.SheetNotFound as e:
                     st.error(str(e))
                 bar.empty()
@@ -2851,6 +2865,9 @@ with t_scene:
                     try:
                         sc = T.define_distance(rec, reg[ia].id, reg[ib].id, metres)
                         log.append(f"Scaled ×{sc:.4f} so {names[ia]} ↔ {names[ib]} = {metres} m")
+                        from src.splat_measure import scale_from_camera_distance
+                        from src.measure_ui import current_scale, store_scale
+                        store_scale(scale_from_camera_distance(sc, metres, up_axis=current_scale().up_axis))
                     except ValueError as e:
                         st.error(str(e))
             st.markdown("**Clean sparse cloud**")
@@ -2897,8 +2914,12 @@ with t_scene:
                 ss.pop("export_zip", None)          # scene changed → export must be prepared again
         if st.button("↺ Reset scene edits"):
             ss["rec"] = copy.deepcopy(ss["rec_aligned"]); ss["scene_log"] = []; ss.pop("export_zip", None); ss.pop("dense", None)
+            for k_ in ("scale_record", "measurements", "pick_index", "pick_index_key", "measurement"):
+                ss.pop(k_, None)
             st.rerun()
         st.plotly_chart(scene_figure(rec, True, True, 40000, 1.6, ss.get("dense")), key="scene_tab_chart", **FULL)
+        from src.measure_ui import panel as measure_panel
+        measure_panel(rec, ss.get("dense"), ss.get("out_dir"), key="scene")
 
         # ── mask the main object (the product) once → cut out in every photo
         st.markdown("**🎯 Mask the main object**")
@@ -3083,6 +3104,9 @@ with t_export:
                     except ValueError as e:
                         st.warning(f"Couldn't fill the hidden side: {e}")
                 (out_dir / "alignner_report.json").write_text(json.dumps(report, indent=2))
+                from src.measure_ui import current_scale
+                from src.splat_measure import write_export_sidecars
+                write_export_sidecars(out_dir, current_scale(), ss.get("measurements"))
                 ss["export_zip"] = zip_folder(out_dir)
                 ss["export_ply"] = (out_dir / "sparse_points.ply").read_bytes()
                 ss["export_info"] = info
@@ -3306,6 +3330,8 @@ with t_splat:
                 open_folder(dst)
             if ss.get("saved_splats"):
                 st.info(f"Saved to {ss['saved_splats']} — opens in Fumoca, SuperSplat or Brush.")
+        from src.measure_ui import panel as measure_panel
+        measure_panel(ss.get("rec"), ss.get("dense"), exp_dir, key="splat")
 
 with t_clean:
     st.markdown('<div class="an-step">After Brush has trained (in ⑤ or on its own), clean its splat here. Spikes and needles are trimmed, '

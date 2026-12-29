@@ -38,6 +38,7 @@ BUILTIN = {
     "rules": {"default_tier": "cpu_low", "default_preset": "balanced"},
     "select": [],
     "tiers": {"cpu_low": {"label": "Light CPU", "backend": "cpu", "threads": {"max": 4}, "ram_cap_gb": 5,
+                          "pick_points": 40000, "pick_snap_px": 16,
                           "presets": {"quick": {"steps": 0, "resolution": 400, "splat_budget": 300000, "sh_degree": 0},
                                       "balanced": {"steps": 150, "resolution": 400, "splat_budget": 300000, "sh_degree": 0},
                                       "quality": {"steps": 400, "resolution": 480, "splat_budget": 400000, "sh_degree": 1}}}},
@@ -208,6 +209,8 @@ def choose(hw: dict, table: Optional[dict] = None, bench: Optional[dict] = None,
            "preset_label": preset_label(table, key), "steps": int(p["steps"]), "resolution": int(p["resolution"]),
            "splat_budget": budget, "sh_degree": int(p["sh_degree"]), "threads": _threads(t.get("threads"), have),
            "ram_cap_gb": round(cap, 2), "crop": int(p.get("crop", 200)), "max_growth": float(p.get("max_growth", 1.4)),
+           "pick_points": int(t.get("pick_points") or p.get("pick_points") or 80000),
+           "pick_snap_px": int(t.get("pick_snap_px") or p.get("pick_snap_px") or 14),
            "notes": notes, "manual": manual, "level": 0}
     for k, v in (override or {}).items():
         if k in ("steps", "resolution", "splat_budget", "sh_degree", "threads", "crop", "max_growth", "ram_cap_gb") \
