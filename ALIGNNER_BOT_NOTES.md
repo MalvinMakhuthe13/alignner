@@ -2,6 +2,37 @@
 
 ## Performance bottlenecks (Alignner Performance Optimizer, 2026-12-29)
 
+### Progress log (perf/i5-safe-wins)
+
+Branch `perf/i5-safe-wins`, started from `perf-notes` at f99e8ae.
+
+**Step 1, guided matching reuse: not committed, stopped as risky.**
+
+The affine path shares one search because its first matching and its guided matching use the same search: k=8, checks=64 (`src/sfm.py:936-940`, `:723`). The non-affine first matching uses k=2, checks=48 (`src/sfm.py:710`), while guided matching uses k=8, checks=64 (`src/sfm.py:762`). FLANN is approximate, and the checks value changes which neighbours it returns.
+
+Measured on the 24-photo synthetic scene, all 276 pairs:
+- First two neighbours from k=8, checks=48 were identical to k=2, checks=48 in every row (0 differences).
+- First two neighbours from k=8, checks=64 differed from k=2, checks=48 in 837,454 of 3,006,273 rows (about 28 %).
+- So the guided search cannot be reused for the first matching, and the first matching cannot be reused for guided matching, without changing one of them.
+
+Trial change (not committed): do the k=8, checks=64 search once and use its first two neighbours for the non-affine first matching, then reuse it in guided matching.
+
+| Run | Wall (s) | Matching (s) | Placed | Points | Mean error (px) | Verified pairs | Matches | Pairs hash |
+|---|---|---|---|---|---|---|---|---|
+| Before, run 1 | 74.32 | 30.91 | 24/24 | 43,112 | 0.21937 | 183 | 227,865 | 3a59c529 |
+| Before, run 2 | 73.05 | 30.64 | 24/24 | 43,112 | 0.21937 | 183 | 227,865 | 3a59c529 |
+| Trial reuse | 66.69 | 26.70 | 24/24 | 43,076 | 0.21936 | 180 | 227,269 | 035e8cb0 |
+
+Timings are noisy because the CPU is shared. The trial lost 3 verified pairs (1-14, 11-22, 16-20), and all 180 common pairs had different match lists. The quality numbers stayed close and within the existing test tolerances (for example mean reprojection error < 1.0 px), but the matches are not identical, so the result is not the same. Not committed. `src/sfm.py` was restored to f99e8ae.
+
+**Steps 2-3:** not started, because step 1 was stopped for review.
+
+**Next steps:**
+- Decide whether a small, non-identical matching change is acceptable. If yes, the trial above is the candidate, after checking it on real photo sets.
+- Step 2: run alignment in a separate process with a Stop button.
+- Step 3: trim memory between stages.
+- Still on hold for quality risk: reduced-size JPEG decoding, pair-selection changes, focal-search changes.
+
 ### Auto-adaptation (hardware detection and automatic settings)
 
 Implemented on `perf-notes`. New module `src/hw_profile.py`. It detects the hardware once per session and picks settings by rules on cores and RAM, not by machine name. Upgrades (more RAM, a new GPU, another PC or laptop) are picked up on the next start without code changes.
