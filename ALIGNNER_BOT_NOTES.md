@@ -25,13 +25,63 @@ Trial change (not committed): do the k=8, checks=64 search once and use its firs
 
 Timings are noisy because the CPU is shared. The trial lost 3 verified pairs (1-14, 11-22, 16-20), and all 180 common pairs had different match lists. The quality numbers stayed close and within the existing test tolerances (for example mean reprojection error < 1.0 px), but the matches are not identical, so the result is not the same. Not committed. `src/sfm.py` was restored to f99e8ae.
 
-**Steps 2-3:** not started, because step 1 was stopped for review.
+**Update after the quality decision (quality must stay the same):**
 
-**Next steps:**
+- **Guided matching reuse: opt-in only, commit 2e9116f.** `ALIGNNER_FAST_GUIDED=1`, or `"fast_guided": true` in the settings file. Off by default.
+  - Default run: 24/24 placed, 43,112 points, 0.21937 px, pairs_sha1 `3a59c529f8745829f880347e3d3f3ee21c021638`, identical to the baseline.
+  - With the flag on: 24/24, 43,076 points, 0.21936 px, 180 pairs, pairs_sha1 `035e8cb0...`, the same as the earlier trial.
+  - Timings were under heavy shared load (load average about 30), so they are not comparable.
+- **Step 2, alignment in a separate process with Stop: commit b4cd276.**
+  - New `src/align_job.py`. The UI starts `python -m src.align_job <job folder>`, which works with Windows spawn because only a folder path is passed and the inputs are read from `job.pkl`.
+  - The child applies the hw_profile settings and runs at below-normal priority when the settings say so, using the Brush helpers in `src/pc_guard.py`.
+  - Progress goes to `progress.json`; the UI polls it every second in a fragment and shows a Stop button.
+  - The result is written only when the alignment finished. Stop terminates, then kills after 5 s, and deletes any result. A failed or crashed run is reported, never shown as finished.
+  - `align.py` is unchanged.
+  - 24-photo run after this step: 24/24, 43,112 points, 0.21937 px, pairs_sha1 `3a59c529...`.
+  - `tests/test_align_job.py`: 3 passed (subprocess result equals in-process result, Stop ends the run and leaves no result, failure is reported).
+- **Step 3, memory trim between stages: commit f8727a5.** `src/mem_trim.py`: gc plus `malloc_trim` on Linux, `HeapCompact` on Windows, gc elsewhere. `ALIGNNER_TRIM=0` turns it off. Called after extraction, after track building, and at the end.
+  - RSS on the 24-photo run, with trim: after extraction 1,697 MB, after matching 580 MB, end 388 MB.
+  - Without trim (`ALIGNNER_TRIM=0`): 1,820 MB, 2,007 MB, 1,542 MB.
+  - Result: 24/24, 43,112 points, 0.21937 px, pairs_sha1 `3a59c529...`.
+- **Image-count caps: commit 9c0cee4.** Searched `src/`, `app.py`, `align.py`, `desktop/`, `components/` and `.streamlit/config.toml`. No hard refusal or truncation of photo lists was found. The limits found are listed below.
+
+| Where | What it does | Kind | Change |
+|---|---|---|---|
+| `.streamlit/config.toml:10` `maxUploadSize = 4096` | upload size per file, 4 GB | size limit, not a count | kept |
+| `app.py:2510-2512` photo/video uploaders | no count limit | none | none |
+| `app.py:99` frames per video slider, 12-300, default 80 | user choice of frames from a video | user setting | kept |
+| `src/video.py:79-83`, `src/subject.py:51` | thin video frames to the chosen count | user setting | kept |
+| `src/sfm.py:669` exhaustive up to 60 photos | switches to sequential + retrieval | strategy switch | kept |
+| `src/sfm.py:2284` wide-angle features from the start for 10 or fewer photos | strategy switch | strategy switch | kept |
+| `src/sfm.py:2293-2318` wide-angle retry only up to 120 photos (160 for edited video) | skips a second full run on big sets | strategy switch, time guard | kept |
+| `src/sfm.py:2449` track completion only up to 50 photos | skips a slow optional step | strategy switch, time guard | kept |
+| `src/sfm.py:2439` thin-link settling for 5-60 photos | strategy switch | strategy switch | kept |
+| `src/sfm.py` feature plan and index budgets | compact descriptors, fewer features only when memory needs it, indexes built as needed | memory scaling | kept |
+| `src/thumb_grid.py:20` 48 thumbnails per page | display paging, all photos kept | UI paging | kept |
+| `src/capture_server.py:26` 40 MB per phone photo | size limit per upload | size limit | kept |
+
+  - `tests/test_large_sets_no_cap.py`: 3 passed. 1,000-2,000 photos keep compact features (at least 2,000 per photo), pair selection for 1,500 photos includes every photo and is not exhaustive, and the estimated memory stays under 10 GB available.
+  - Estimated memory on 16 GB, from descriptor sizes: 1,000 photos at 15,500 compact features is about 2.0 GB of descriptors; 2,000 photos at 7,500 is about 1.9 GB. Plus indexes kept (about 1 GB), BA (up to about 1.5 GB) and base memory. Rough peak about 5-6 GB, under 16 GB. Fewer features per photo on very large sets can reduce detail; that is existing behaviour.
+- **Next:** validate the opt-in guided reuse on real photos before considering it as a default. Still on hold: reduced-size JPEG decoding, pair-selection changes, focal-search changes.
+
+**Steps 2-3:** done later, after the quality decision. See the update above (commits b4cd276 and f8727a5).
+
+**Next steps (at the time of the step 1 review):**
 - Decide whether a small, non-identical matching change is acceptable. If yes, the trial above is the candidate, after checking it on real photo sets.
 - Step 2: run alignment in a separate process with a Stop button.
 - Step 3: trim memory between stages.
 - Still on hold for quality risk: reduced-size JPEG decoding, pair-selection changes, focal-search changes.
+
+**Final check at branch HEAD (9c0cee4 plus this notes commit):**
+- 24-photo synthetic scene, default settings: 24/24 placed, 43,112 points, 0.21937 px, 183 verified pairs, 227,865 matches, pairs_sha1 `3a59c529f8745829f880347e3d3f3ee21c021638`. The saved pairs file is byte-identical to the baseline run (`before1`).
+- Tests at HEAD: `test_align_job` (3), `test_large_sets_no_cap` (3), `test_hw_profile` (9), `test_same_but_faster` (5), `test_sfm` (14), `test_big_sets` (8), `test_ba_memory` (2), `test_loop_check` (5): 49 passed, 0 failed, 0 skipped, 0 errors (534 s).
+- Image-count caps: no code change was needed. No hard refusal or truncation of photo lists exists in the code, so there was nothing to replace with hw_profile scaling. Commit 9c0cee4 only adds `tests/test_large_sets_no_cap.py`. Display-only slices stay: `app.py:975` shows 24 preview frames spread through a video's frames, `app.py:1124` plays the first 12 clips (the zip has all), `app.py:2929` shows up to 18 mask overlays. None of them changes which photos are aligned.
+- Scaling estimate for the user's PC (16 GB, i5-7500), **estimated, not measured**: 1,000 photos about 2.0 GB of compact descriptors (15,500 per photo); 2,000 photos about 1.9 GB (7,500 per photo). With kept indexes (about 1 GB), BA (up to about 1.5 GB) and base memory, the rough peak is about 5-6 GB, which fits in 16 GB with room for the UI and the OS. Time for 1,000-2,000 photos was not measured; matching grows faster than linearly with the number of pairs.
+- Next steps:
+  - Validate the opt-in guided reuse (`ALIGNNER_FAST_GUIDED`) on real photo sets before considering it as a default. It stays off by default.
+  - Measure real 1,000 and 2,000 photo runs on the i5-7500 to replace the memory and time estimates.
+  - Try the Stop button and progress display in the Streamlit UI by hand on Windows.
+  - Still on hold for quality risk: reduced-size JPEG decoding, pair-selection changes, focal-search changes.
 
 ### Auto-adaptation (hardware detection and automatic settings)
 
