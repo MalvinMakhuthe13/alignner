@@ -2,6 +2,115 @@
 
 ## Performance bottlenecks (Alignner Performance Optimizer, 2026-12-29)
 
+### Primary target: user's PC (i5-7500)
+
+The user's PC: **Intel Core i5-7500** (Kaby Lake, 4 cores / 4 threads, no hyper-threading, AVX2 but no AVX-512), about **16 GB RAM**, an **SSD**, and **no dedicated GPU**. Assume Intel HD 630 integrated graphics at best, so treat it as **CPU-only**. Every fix must make Alignner run well **and stay responsive** on this machine: the Streamlit UI and the OS must not freeze during a run.
+
+This section comes before the general consumer-PC ranking below, which still applies where it doesn't conflict. All speed and RAM figures here are **estimated** unless marked measured. The audit ran on an 8-core box shared with other test runs, not on this PC.
+
+#### What the code does today on 4 cores
+
+- **Thread pools follow the core count, so they use all 4 cores:**
+  - Extraction: `min(6, cpu_count)` = 4 (`src/sfm.py:543`, pool at `:554`).
+  - Matching: `min(8, cpu_count)` = 4 (`src/sfm.py:951`, pool at `:954`).
+  - Rotation re-reads: up to 4 (`src/sfm.py:1030`).
+  - Focal search: `min(6 tries, cpu_count)` = 4 (`src/sfm.py:1368`).
+  - Rescue sizes its pool from free RAM as well, capped at 8 and the core count (`src/rescue.py:214`).
+- **Nothing sets OpenCV's thread count.** There is no `cv2.setNumThreads` anywhere in `src/`, `app.py`, `align.py` or `desktop/`. OpenCV defaults to one thread per logical CPU, 4 here. OpenCV releases the GIL, so its own pool can run inside each Python worker.
+- **Nothing sets the BLAS thread count.** There are no `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS` or `MKL_NUM_THREADS` settings in the repo or the desktop launchers. NumPy's bundled OpenBLAS is built with OpenMP and uses up to the core count. BA calls `np.linalg.solve` (`src/sfm.py:2090`) and `inv` on small matrices, and the focal-search tries run BA in parallel (`:1368`).
+- **Oversubscription (inferred):** 4 workers × up to 4 OpenCV threads is up to 16 compute threads on 4 cores, and BLAS adds more during the parallel focal search. That costs throughput through cache and context-switch overhead, and it leaves no core for the UI or the OS.
+- **The alignment runs inside the Streamlit script, in the same process.** `app.py:2618-2622` builds `IncrementalSfM`, and `app.py:2644` calls `rec = sfm.run(paths)` directly. `desktop/alignner_desktop.py:358` starts Streamlit as a server process, but the alignment still runs in that server's script thread. While it runs, that session can't react to other clicks.
+- **Progress** is reported through the `progress` callback (`src/sfm.py:321-324`) into `st.progress` (`app.py:2614-2617`). It is sent from the calling thread on purpose (`src/sfm.py:952-953`), and matching reports every 8 pairs (`src/sfm.py:958`).
+- **No cancellation for alignment.** There is no Stop button or cancel check in `sfm.run`. Brush and video-to-splat runs do have Stop (`app.py:1283`, `app.py:2058`), and Brush runs in its own process at lower priority (`src/pc_guard.py:6`, `:74`, `:78-81`). Alignment has neither.
+- **No disk cache.** `src/sfm.py` and `src/rescue.py` have no `np.memmap`, `.npz` or feature cache. Features live in memory, and `_features_of` (`src/sfm.py:559`) keeps them only for a retry within the same run. Streamlit's `st.cache_data` in `app.py` (`:383`, `:714-726`) is for UI data, not features.
+
+#### Recommended defaults on this PC
+
+| Setting | Today on 4 cores | Recommended |
+|---|---|---|
+| Extraction workers (`src/sfm.py:543`) | 4 | **3**, leaving one core for the UI and OS |
+| Matching workers (`src/sfm.py:951`) | 4 | **3** |
+| Rotation re-read workers (`src/sfm.py:1030`) | 4 | **3** |
+| Focal-search tries at once (`src/sfm.py:1368`) | 4 | **3** (the 6 tries run in two rounds) |
+| Rescue workers (`src/rescue.py:214`) | up to 4 | **3** |
+| `cv2.setNumThreads` | unset (4) | **1** while worker pools run. Allow up to 3 only in single-threaded stages such as export undistortion. |
+| `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS` | unset | **1**, set before NumPy is imported (top of `app.py`, `align.py`, and the desktop launcher environment) |
+| Process priority during alignment | normal | **below normal**: Windows `BELOW_NORMAL_PRIORITY_CLASS`, as Brush does (`src/pc_guard.py:74`); Linux/macOS `nice 10` (`src/pc_guard.py:78-81`) |
+| Quality preset | Normal, 16,000 features (`app.py:67`) | **Keep Normal (16,000) and the 2400 px side.** Use Preview (6,000) for quick checks. |
+| GPU | none used | stays CPU-only |
+
+Why 3 workers and not 4: with one core free, and the process at below-normal priority, the browser UI and the OS stay responsive even when a stage runs hot. The throughput cost is estimated at about 10-20 % against a perfectly tuned 4-thread run, and less against today's oversubscribed run, which may even be slower than 3 threads. Why BLAS at 1: the BA matrices are small (about 140 unknowns for 24 photos), so extra BLAS threads add overhead rather than speed, especially next to parallel focal-search tries.
+
+Set the environment variables before NumPy loads, because OpenBLAS reads them at import. `cv2.setNumThreads(1)` can be set at the start of `run` (`src/sfm.py:2227`).
+
+#### Re-ranked for the i5-7500
+
+1. **Stop oversubscribing: 3 workers, OpenCV and BLAS at 1 thread, below-normal priority.** Refs above.
+   - Fix: one place that picks worker counts as `max(1, min(cap, cpu_count - 1))`, `cv2.setNumThreads(1)` during pooled stages, BLAS env vars set to 1 at startup, and lower priority while aligning.
+   - Estimated effect: 0-25 % faster end to end if the machine is oversubscribed today, and a clearly more responsive UI and OS. RAM: slightly lower, because fewer workers means fewer decode and SIFT buffers at once (estimated 0.1-0.3 GB).
+   - Quality risk: none. Seeds are fixed per pair and per try, so results don't depend on thread count.
+   - Measure: run the same photo set before and after, and watch Task Manager. CPU should sit near 75 % rather than 100 %, and the UI should keep responding.
+
+2. **Responsiveness and cancellation: move alignment out of the Streamlit script thread.** `app.py:2618-2644`, `src/sfm.py:321-324`.
+   - Why: the run blocks the session, and there is no way to stop it.
+   - Fix: run alignment in a separate process, as Brush already does, at below-normal priority. Send progress through a queue or a small status file, and have the UI poll it with a timed refresh. Add a **Stop** button that sets a cancel flag checked between photos, pairs and BA calls, or ends the process. Keep partial results only where that is safe.
+   - Estimated effect: no speedup by itself. It makes the UI usable during runs and lets the user cancel long runs.
+   - Quality risk: none, if the same code runs in the child process.
+   - Measure: during a run, click another tab or move the window, and check that Stop ends the run within a few seconds.
+
+3. **Matching: reuse the first nearest-neighbour search in guided matching.** `src/sfm.py:702-718`, `:745-794`, `:930-944`.
+   - Estimated effect: 15-30 % less matching time, about 8-15 % of the run. On 4 cores the run is longer, so the absolute saving is larger. RAM: about 0.
+   - Quality risk: low.
+
+4. **Pair selection close to exhaustive on medium and large sets.** `src/sfm.py:646-663`, `:673-700`. 72 photos gave 1,695 of 2,556 pairs (measured on the box).
+   - Estimated effect: if pairs drop by about a third, matching time drops by about the same share. This matters more on 4 cores, where matching is the longest stage.
+   - Quality risk: medium, because loop closures depend on retrieval pairs.
+
+5. **Cache features and matches on the SSD between runs.** New.
+   - Why: a re-run of the same photos, after changing a preset, a mask or an export option, extracts and matches again. The wide-angle retry already reuses features within one run (`src/sfm.py:547-559`).
+   - Fix: an on-disk cache keyed by file path, size, modified time, and the feature settings (detector, max features, 2400 px side, contrast evening, affine mode). Store keypoints, descriptors and colours as `.npz`. Optionally cache verified pair matches by the settings that affect matching. Write to a cache folder on the SSD, with a size limit and oldest-first cleanup.
+   - Estimated effect: on a re-run, extraction drops to a disk read. Extraction was only about 3-7 s of 121-158 s for 24 photos on the box (measured there), so the saving is small unless matching is cached too. Caching verified matches could save much of the matching stage on re-runs (estimated up to about 40 % of a re-run). First runs gain nothing.
+   - Quality risk: none if the key includes every setting that changes features or matches, and the library versions.
+   - SSD fit: good. Reading about 1 GB of compact descriptors from an SSD takes a few seconds.
+
+6. **Bundle adjustment overhead.** `src/sfm.py:1853-1900`, `:2020-2040`, `:2090`.
+   - Estimated effect: 20-40 % less BA time. Setting BLAS to 1 thread (#1) may already remove some of the solve overhead seen on the box.
+   - Quality risk: none if the maths stays the same.
+
+7. **Focal-length search without EXIF.** `src/sfm.py:1340-1380`, `:1368`.
+   - Why: measured at about 20 % of the run on the box. On 4 cores, 4 tries at once fill every core.
+   - Fix: coarse-to-fine or early stop, with at most 3 tries at once.
+   - Quality risk: medium.
+
+8. **Memory fixes that still matter with 16 GB, for 300-500+ photos:**
+   - **Trim memory between stages.** Measured on the box: RSS fell from about 1.87 GB to 428 MB after `malloc_trim`. Estimated saving: hundreds of MB. No quality risk.
+   - **Reduced-size JPEG decoding** (`src/sfm.py:470`). Lowers the extraction peak and speeds up decoding of large photos. Estimated saving: a few hundred MB at peak with several workers, and faster extraction. Small quality risk.
+   - **Matching index cache bound** (`src/sfm.py:663-667`, `:905-909`). Already limited. Keep it.
+   - **Compact descriptors** (`src/sfm.py:2215-2222`). Already used above about 244 photos. With 16 GB there is no need to switch earlier. Keep as is.
+   - **Lower priority:** dropping the retry feature reference (`src/sfm.py:559`), because it shares the views' arrays. Thread caps for RAM reasons also drop, since 16 GB is enough; they stay for responsiveness (#1).
+
+9. **Spilling descriptors and matches to disk (`np.memmap`) during a run.** Not recommended as a default on this PC.
+   - Why: with 16 GB, the estimated alignment peak for 200-500 photos is about 4-6 GB (see the memory scaling section). Spilling would add SSD reads in the inner matching loop, where FLANN needs descriptors in memory to build indexes, and would slow matching down.
+   - Where it could help: sets well above 1,000 photos, or when other apps use much of the RAM. Even then, compact descriptors and fewer features per photo (`_feature_plan`) are the simpler lever.
+   - Estimated effect: RAM lower by the spilled part, time higher. Not measured.
+
+10. **Registration rebuilds** (`src/sfm.py:1494-1500`, `:1547`), **loop check retries** (`src/sfm.py:966-1003`), and **wide-angle features and rescue** (`src/sfm.py:373-408`, `src/rescue.py`). Same as before, lower priority.
+
+#### Feature extraction cost on 4 cores
+
+- Extraction was a small share on the box: about 3-7 s of 121-158 s for 24 photos (measured there). On 4 cores it takes longer in absolute terms, but matching and BA still dominate.
+- **Don't lower the defaults for this PC.** Keep the 2400 px long side (`src/sfm.py:274`) and 16,000 features (Normal, `app.py:67`). The preset comment in `app.py:64-65` says that on a real 52-photo phone set, 8,000 features placed 51/52 photos while 16,000 placed 52/52, and more features gave more points.
+- Quality trade-off if lowered anyway: a smaller side or fewer features speeds up extraction and matching, because matching cost grows with features per photo. But it loses fine detail and can leave weakly textured photos unplaced. Offer it through the existing Preview preset (6,000 features) rather than changing the default.
+- Estimated effect of Preview: noticeably faster extraction and matching, with fewer points and possibly fewer photos placed on hard sets.
+
+#### What the user could measure on their PC
+
+- Total alignment time and per-stage times for a fixed photo set, before and after the thread changes. The Alignment log shows stage messages.
+- CPU usage during a run in Task Manager: near 100 % today, about 75 % with one core kept free.
+- Whether the browser UI and other apps respond during a run.
+- Peak memory in Task Manager for 300-500 photos.
+- Placed photos, points and mean reprojection error, to confirm quality is unchanged.
+
 ### Target hardware
 
 Every performance improvement must run well on a typical current consumer PC: a 6-8 core CPU, 16 GB RAM (plan for **8 GB as the low end**), and a mainstream GPU or integrated graphics. The GPU must stay optional, with a CPU fallback. Prefer changes that cut **both memory and time** without high-end hardware. Nothing below needs a discrete GPU. Alignner is CPU-only today, and none of these fixes adds a GPU dependency.
