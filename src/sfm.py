@@ -2423,7 +2423,11 @@ class IncrementalSfM:
         if type(self) is not IncrementalSfM or self.detector_name == "orb" or self.diagnostics_dir:
             return None
         from .scale_plan import make_plan
-        return make_plan(n, max_features=self.max_features, exhaustive_limit=self.exhaustive_limit, **self._scale_args)
+        plan = make_plan(n, max_features=self.max_features, exhaustive_limit=self.exhaustive_limit, **self._scale_args)
+        if plan is not None and self.sequential_window != 12 and self.sequential_window > 0:
+            w = self.sequential_window              # the user's own reach: same spread, scaled to it
+            plan.near = tuple(sorted({max(1, round(d * w / 8)) for d in plan.near} | {1, 2}))
+        return plan
 
     def run(self, paths: List[str]) -> Reconstruction:
         """Align the photos. Big sets (100 photos and more) take the scalable route."""
@@ -2607,7 +2611,10 @@ class IncrementalSfM:
             if self.loop_check and self._lens_moved(guess, cams):
                 pairs = self._recheck_pairs(cams, views)
                 tracks = self.build_tracks(views, pairs, diagnostics=self._diagnostics)
-        if not pairs or not self.initialize(cams, views, pairs, tracks):
+        built = False
+        if pairs and self._scale is not None and self._scale.clusters:
+            built = self._build_in_parts(cams, views, tracks, pairs)
+        if not built and (not pairs or not self.initialize(cams, views, pairs, tracks)):
             raise ValueError("Could not find a pair of photos with enough overlap and parallax to start. "
                              "Capture with more overlap (60–80 %) and move between shots instead of rotating in place.")
         if self._diagnostics is not None:
@@ -2687,6 +2694,10 @@ class IncrementalSfM:
         if self._scale is not None and getattr(self, "_may_place", None) is None:
             return self._scalable_grow(cams, views, tracks)
         return self._indexed(views, tracks, self._grow_steps, cams, views, tracks)
+
+    def _build_in_parts(self, cams, views, tracks, pairs) -> bool:
+        from .hier_sfm import reconstruct
+        return reconstruct(self, cams, views, tracks, pairs, self._scale)
 
     def _scalable_grow(self, cams, views, tracks) -> int:
         from .scalable_grow import grow

@@ -158,7 +158,9 @@ def make_plan(n: int, *, scalable=None, scale_from=None, feature_cap=None, disk_
     p.disk = (n * feats * 128 > min(0.5e9, room * 0.1e9)) if disk == "auto" else bool(disk)
     p.batch = int(max(4, min(16, n // 20)))
     cl = mode(clusters, "ALIGNNER_CLUSTERS")
-    p.clusters = (n >= 600) if cl == "auto" else bool(cl)
+    # Measured slower than batched growth up to 1000 photos (Python threads share the GIL
+    # and the joined model needs a long refinement), so "auto" leaves it off for now.
+    p.clusters = False if cl == "auto" else bool(cl)
     p.cluster_workers = int(max(1, min(cores, room // 1.0, 6)))
     if room < 3:
         p.cluster_size = 80
