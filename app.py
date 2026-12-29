@@ -18,6 +18,7 @@ import zlib
 from pathlib import Path
 
 import src  # noqa: F401,E402  (sizes maths threads before NumPy loads)
+from src import align_job
 import cv2
 import numpy as np
 import plotly.graph_objects as go
@@ -2365,6 +2366,34 @@ def set_rec(rec, out_dir):
     ss.pop("export_zip", None)
 
 
+
+@st.fragment(run_every=1)
+def align_job_panel() -> None:
+    """Progress of the alignment running in its own process, refreshed every second. Stop ends it."""
+    job = ss.get("align_job")
+    if job is None:
+        return
+    if job.running():
+        c1, c2 = st.columns([5, 1])
+        f, m = job.progress()
+        c1.progress(min(1.0, max(0.0, f)), m)
+        if c2.button("⏹ Stop", key="align_stop", help="Ends the alignment. Nothing half-done is kept."):
+            job.stop()
+            ss.pop("align_job", None)
+            ss["align_msg"] = ("warning", "Alignment stopped. Nothing from this run was kept.")
+            st.rerun()
+        return
+    out = job.outcome()
+    ss.pop("align_job", None)
+    if out["state"] == "done":
+        if "object_first" in out.get("info", {}):
+            ss["object_first"] = out["info"]["object_first"]
+        set_rec(out["rec"], str(Path(ss["workdir"]) / "colmap"))
+    elif out["state"] == "failed":
+        ss["align_msg"] = ("error", out.get("error", "Alignment failed."))
+    st.rerun()
+
+
 # ─────────────────────────────────────────── tabs
 t_live, t_in, t_align, t_inspect, t_scene, t_export, t_splat, t_clean = st.tabs(
     ["⓪ Live capture", "① Inputs", "② Align", "③ Inspect", "④ Scene", "⑤ Export", "⑥ Make splats", "⑦ Clean splats"])
@@ -2716,44 +2745,32 @@ with t_align:
         if ss.pop("auto_align", False):
             go_btn = True                    # capture finished on the phone: align straight away
             st.info("Started automatically: the phone finished the capture.")
-        if go_btn and not cpu_busy():
+        if go_btn and not cpu_busy() and ss.get("align_job") is None:
             paths = [x for x in inputs if Path(x).name not in set(exclude)]
-            bar = st.progress(0.0); msg = st.empty()
-
-            def prog(f, m):
-                bar.progress(min(1.0, float(f))); msg.caption(m)
-            sfm = IncrementalSfM(detector=p["detector"], max_features=p["max_features"], ratio=p["ratio"],
-                                 min_inliers=p["min_inliers"], exhaustive_limit=exhaustive_limit,
-                                 sequential_window=window, focal_px=focal or None, progress=prog,
-                                 affine={"Auto": "auto", "On": True, "Off": False}[wide],
-                                 per_image_lens={"Auto": "auto", "On": True, "Off": False}[mixed],
-                                 diagnostics_dir=str(Path(ss["workdir"]) / "diagnostics") if diag else None)
+            spec = {
+                "paths": [str(x) for x in paths],
+                "sfm": dict(detector=p["detector"], max_features=p["max_features"], ratio=p["ratio"],
+                            min_inliers=p["min_inliers"], exhaustive_limit=exhaustive_limit,
+                            sequential_window=window, focal_px=focal or None,
+                            affine={"Auto": "auto", "On": True, "Off": False}[wide],
+                            per_image_lens={"Auto": "auto", "On": True, "Off": False}[mixed],
+                            diagnostics_dir=str(Path(ss["workdir"]) / "diagnostics") if diag else None),
+            }
             shutil.rmtree(Path(ss["workdir"]) / "diagnostics", ignore_errors=True)   # no stale diagnostics
             ss.pop("object_first", None)
             if obj_first:
-                from src.object_first import contact_sheet, object_first
-                cut_dir = Path(ss["workdir"]) / "object_first"
-                shutil.rmtree(cut_dir, ignore_errors=True)
-                try:
-                    of = object_first(paths, str(cut_dir), boxes={k_: v_ for k_, v_ in sec_boxes.items() if k_ in paths} or None,
-                                      fixed=finished_cutouts(paths) or None,
-                                      progress=lambda f, m: prog(0.5 * f, "Finding the object: " + m))
-                    contact_sheet(of, str(cut_dir / "_cutouts.jpg"))
-                    ss["object_first"] = {"summary": of.summary(), "sheet": str(cut_dir / "_cutouts.jpg"),
-                                          "missing": [Path(x).name for x in of.missing]}
-                    paths = of.paths
-                    sfm._progress = lambda f, m: prog(0.5 + 0.5 * f, m)
-                except ValueError as e:
-                    st.error(str(e)); paths = []
-            try:
-                if not paths:
-                    raise ValueError("Nothing to align.")
-                rec = sfm.run(paths)
-                out_dir = str(Path(ss["workdir"]) / "colmap")
-                set_rec(rec, out_dir)
-                msg.caption("Done.")
-            except ValueError as e:
-                st.error(str(e))
+                spec["object_first"] = {
+                    "cut_dir": str(Path(ss["workdir"]) / "object_first"),
+                    "boxes": {k_: v_ for k_, v_ in sec_boxes.items() if k_ in paths} or None,
+                    "fixed": finished_cutouts(paths) or None,
+                }
+            # the alignment runs in its own process: the page stays responsive and Stop can end it
+            ss["align_job"] = align_job.start(str(Path(ss["workdir"]) / "align_job"), spec)
+            ss.pop("align_msg", None)
+        align_job_panel()
+        if ss.get("align_msg"):
+            kind, text = ss.pop("align_msg")
+            (st.error if kind == "error" else st.warning)(text)
         rec = ss.get("rec")
         if rec:
             s = rec.stats()
