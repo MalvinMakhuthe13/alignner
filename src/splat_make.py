@@ -289,7 +289,7 @@ def _carry_normals(src_P: np.ndarray, src_N: np.ndarray, P: np.ndarray) -> np.nd
     return out
 
 
-def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.35,
+def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.2,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
                 sharpness: float = 2.0, view_colour: bool = False, normals: Optional[np.ndarray] = None,
                 threads: Optional[int] = None,
