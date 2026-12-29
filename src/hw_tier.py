@@ -32,6 +32,7 @@ SHIPPED = Path(__file__).with_name("brush_tiers.json")
 IS_WIN = os.name == "nt"
 VENDORS = {0x8086: "Intel", 0x10DE: "NVIDIA", 0x1002: "AMD", 0x1022: "AMD", 0x106B: "Apple",
            0x1414: "Microsoft", 0x5143: "Qualcomm", 0x4D4F4351: "Qualcomm"}
+LOOK_EVERY = 5.0                             # seconds between memory readings
 NO_WINDOW = {"creationflags": 0x08000000} if IS_WIN else {}
 
 
@@ -543,8 +544,9 @@ class Watch:
     """Looks after one Brush run: notices a run that stopped moving, and memory that stays nearly gone.
     update() returns why the run should end, or ''."""
 
-    def __init__(self, stall: float = 0.0, critical: float = 0.0, hold: float = 30.0, read=None, every: float = 5.0):
-        self.stall, self.critical, self.hold, self.every = stall, critical, hold, every
+    def __init__(self, stall: float = 0.0, critical: float = 0.0, hold: float = 30.0, read=None, every: Optional[float] = None):
+        self.stall, self.critical, self.hold = stall, critical, hold
+        self.every = LOOK_EVERY if every is None else every
         self.read = read or free_ram_gb
         self.mark, self.since, self.gap, self.moves = None, 0.0, 0.0, 0
         self.low_since: Optional[float] = None
