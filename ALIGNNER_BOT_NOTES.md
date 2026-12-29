@@ -582,3 +582,114 @@ def apply_runtime(p: Profile) -> None:
 - The 80-photo full run, the dense timing, and the count of verified pairs kept after pruning did not complete. The threads-vs-processes comparison ran on the 8-core box, not on an i5-7500.
 - All 300/500-photo runtimes, RAM figures and speedups are estimates unless marked measured.
 - No speed change was implemented.
+
+
+## 10. Phase 1 implementation log
+
+*29 Dec 2026, branch `perf/phase1-quick-wins` (from `bot/speed-notes`). This supersedes "No speed change was implemented" in section 9.*
+
+**Summary.** Three changes are in. With default settings the reconstruction is bit-identical to before (same hash of all poses and 3D points). The gain is small: about 2–4 % less CPU time on 16–24 photos. **These safe changes alone do not turn hours into minutes.** The lighter FLANN search is available as a setting but left off by default because it cost quality on sparse photos.
+
+### Changes
+
+1. **No nested threads in worker pools** (`ea28a81`). New `src/cpu_threads.py`. `configure_env()` runs from `src/__init__.py` (and `app.py` imports `src` before NumPy) and sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` to the number of physical cores unless the user set them. `WorkerPool` replaces `ThreadPoolExecutor` in `src/sfm.py` (extract, match, `_rotations_at`, `_sweep_focal`), `src/rescue.py`, `src/rescue_parts.py` and `src/join_parts.py`. While a pool runs, OpenCV and OpenBLAS use one thread; afterwards they get theirs back. `cv2.setNumThreads` is process-wide, so it is set around the pool. Worker counts are unchanged and threads are kept. Overrides: `ALIGNNER_THREADS=N` caps threads; `ALIGNNER_NESTED_THREADS=1` restores the old behaviour. Tests: `tests/test_cpu_threads.py`.
+2. **FLANN effort is a setting** (`aa5485f`). `FLANN_CHECKS` and `GUIDED_CHECKS` in `src/sfm.py`, also `IncrementalSfM(flann_checks=, guided_checks=)` or `ALIGNNER_FLANN_CHECKS` / `ALIGNNER_GUIDED_CHECKS`. Used by `_flann_matches`, `_matcher` and `_guided`. Defaults stay 48 and 64 (see below). Wide-angle and rescue matching keep 64 regardless. Tests: `tests/test_flann_checks.py`.
+3. **Growth index, cached cross-check, batched loop check** (`9650509`).
+   - New `src/track_index.py` (`TrackIndex`): observations per photo, built once per growth loop (`_grow`, `register_ready`, `_partial_fit`) and rebuilt when `filter_points` removes observations. Used for correspondences in `register_next`/`_register_plain`, neighbours (`_near`) and point selection in local `bundle_adjust`. Order is preserved. Calls outside these loops use the old code.
+   - `src/cross_check.py`: a whole `CrossCheck` can't be reused between steps because BA moves the points. Instead tables come from the index, keypoint search trees are kept across steps, each photo's own geometry is computed once, point sets are built lazily, and cameras that provably can't share 10 points are skipped (`_bounds`, `_maybe`).
+   - `IncrementalSfM._loop_bad`: rotation comparisons are batched in NumPy; values within 1e-6° of the limit are recomputed the old way.
+   - Tests: `tests/test_growth_index.py` compares against the old code.
+
+### Where it was measured
+
+Shared Linux VM: 8 vCPU Intel Xeon (AVX-512), 16 GB RAM, no GPU, Python 3.11, OpenCV 5.1.0, NumPy 2.4.6, SciPy 1.17.1. **Not an i5-7500.** Runs were pinned to 4 vCPUs and told there were 4 cores. Other jobs kept the load average around 25–37 on 8 cores, so **wall times are too noisy to compare** (identical code varied by 20–40 %). CPU time was stable within about 3 % and is the better guide. Fixed seeds. Scenes come from `tests/synthetic_scene.py`; the repo ships no `bench.json` or real photo set for `bench.py`.
+
+### Timings (measured)
+
+| 16 photos, 960×720 (measured, medians) | Baseline (4 runs) | + threads (4 runs) | + index, cache, batched loop check (3 runs) |
+|---|---|---|---|
+| Total CPU time (s) | 80.2 | 80.1 | 78.4 |
+| Total wall time (s), range | 52.8 (49–56) | 51.1 (49–64) | 66.1 (52–73) |
+| Load average during runs | 27 | 31 | 35 |
+| Features (s) | 2.3 | 2.1 | 2.6 |
+| Matching incl. loop check (s) | 21.2 | 22.3 | 25.0 |
+| Loop check, both calls (s) | 3.5 | 3.0 | 2.3 |
+| … of which `_loop_bad` (s) | 1.81 | 1.59 | 0.04 |
+| Focal search (s) | 20.5 | 20.3 | 23.6 |
+| Growth (s) | 5.2 | 5.8 | 5.1 |
+| … `register_next` (s) | 0.83 | 0.85 | 0.49 |
+| … cross-check build (s) | 0.38 | 0.43 | 0.23 |
+| Bundle adjustment, main thread (s) | 4.6 | 5.4 | 4.9 |
+
+| 24 photos, 1280×960 (measured, 1 run each) | Baseline | All changes |
+|---|---|---|
+| Total CPU time (s) | 253.6 | 244.2 |
+| Total wall time (s) | 122.8 | 116.1 |
+| Load average at start | 1 | 37 |
+| Features (s) | 3.4 | 4.9 |
+| Matching incl. loop check (s) | 57.7 | 61.0 |
+| Loop check (s) | 14.0 | 4.3 |
+| … of which `_loop_bad` (s) | 9.69 | 0.16 |
+| Focal search (s) | 32.0 | 25.5 |
+| Growth (s) | 20.5 | 16.5 |
+| … `register_next` (s) | 3.45 | 1.48 |
+| … cross-check build (s) | 1.74 | 0.66 |
+| Bundle adjustment, main thread (s) | 16.7 | 16.0 |
+
+Matching only, 16 photos, 4 interleaved rounds (medians): nested threads 14.8 s wall / 40.7 s CPU; limited 13.8 s / 40.9 s; limited with FLANN 24: 10.4 s / 33.7 s. **The earlier 1.44× from limiting nested threads did not reproduce.** It was one comparison on a loaded box. The change is kept because results are identical and it costs nothing measurable.
+
+Isolated growth helpers, 120-photo synthetic drum, 80 placed, 30,000 tracks (best of 3; outputs identical):
+
+| Isolated measurement (CPU time) | Before | After | Speedup |
+|---|---|---|---|
+| Correspondences for the next photo | 158 ms | 22 ms | 7.2× |
+| Neighbours for local BA | 30 ms | 11 ms | 2.6× |
+| Cross-check build | 353 ms | 101 ms | 3.5× |
+| Cross-check `share_seen` | 66 ms | 53 ms | 1.3× |
+| Cross-check `table` | 10.1 s | 9.1 s | 1.1× |
+| `_loop_bad`, 60 photos, 540 pairs | 968 ms | 26 ms | 37× |
+
+### Quality (measured)
+
+| Scene (measured) | Version | Registered | 3D points | Mean reproj. error (px) | Mean track length | Verified pairs | Pose error vs truth |
+|---|---|---|---|---|---|---|---|
+| 16 photos | baseline, + threads, all changes | 16/16 | 23,685 | 0.1765 | 3.045 | 60 | 0.00184 |
+| 24 photos | baseline, all changes | 24/24 | 43,112 | 0.2194 | 4.168 | 183 | 0.00058 |
+
+### Backed off: lighter FLANN search
+
+| Scene | FLANN / guided checks | Registered | 3D points | Reproj. (px) | Track length | Verified pairs | CPU s |
+|---|---|---|---|---|---|---|---|
+| 16 photos | 48 / 64 (default) | 16/16 | 23,685 | 0.1765 | 3.045 | 60 | 80 |
+| 16 photos | 24 / 64 | 16/16 | 23,747 (+0.3 %) | 0.1753 | 3.031 | 60 | 71 |
+| 16 photos | 24 / 48 | 16/16 | 23,187 (−2.1 %) | 0.1693 | 2.958 | 60 | 64 |
+| 16 photos | 24 / 32 | 16/16 | 22,067 (−6.8 %) | 0.1636 | 2.872 | 60 | 58 |
+| 12 photos, lens distortion | 48 / 64 (default) | 12/12 | 18,602 | 0.1627 | 2.497 | 38 | 40 |
+| 12 photos, lens distortion | 24 / 64 | 12/12 | 18,356 (−1.3 %) | 0.1570 | 2.484 | 37 | 35 |
+
+| FLANN checks (14 photos, 640×480, 2,000 features) | Pairs, normal indexes | Pairs, compact big-set mode | Pairs in common | Existing test |
+|---|---|---|---|---|
+| 48 (default) | 30 | 29 | 29 | pass |
+| 40 | 29 | 29 | 28 | pass (derived) |
+| 32 | 28 | 27 | 25 | fail |
+| 24 | 27 | 24 | 23 | fail |
+
+- FLANN 24 saves about 17 % of matching CPU (1.2×, not the 1.45× seen earlier). It looked acceptable on well-textured scenes, but on the small sparse scene in `tests/test_big_sets.py` it lost 10–17 % of verified pairs and failed `test_matching_with_indexes_built_as_needed_finds_the_same_pairs`. 32 failed too. Default left at 48; `ALIGNNER_FLANN_CHECKS=24` opts in.
+- Guided matching below 64 lost more than 2 % of points. Left at 64.
+
+### Tests
+
+The full suite (271 tests) took 46 minutes in an earlier run on this commit, so the 14 SfM-related files were run: ba_memory, big_sets, cross_check, degenerate_pairs, lens_choice, look_alike_pairs, loop_check, one_line_up, retry_left_out, same_but_faster, sfm, triangulate_fast, dark_photos, versions.
+- After: **78 passed** (66 existing + 12 new).
+- Before: **56 passed** in this session; the other 10 (`test_sfm.py` end-to-end) were skipped to save time and passed in the earlier full run (267 passed, 4 skipped).
+
+### Estimate for the i5-7500 (not measured)
+
+With defaults, expect roughly **0–5 % off** on small sets and perhaps **5–15 % off** on 300–500 photo sets, where the loop check and growth bookkeeping weigh more. A 2–5 hour run of 500 photos stays in the hours. Opting in to FLANN 24 might add about 5–10 %.
+
+### Next steps
+
+1. Re-time on the idle i5-7500 with one real 100–300 photo set.
+2. Try a lighter FLANN search only for pairs that are clearly strong, falling back to 48 for weak pairs, and validate on real photos.
+3. Move on to the larger levers, each behind a quality check on real data: pair pruning with a safety net for weakly linked photos, keyframe-first reconstruction, a cheaper focal search, and faster BA (BA is most of growth).
+4. Reconcile with the separate hardware-profile work on `perf-notes` (`src/hw_profile.py`), which overlaps with `src/cpu_threads.py`.
