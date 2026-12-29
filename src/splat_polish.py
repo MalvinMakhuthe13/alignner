@@ -292,8 +292,12 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
            densify: bool = True, densify_every: int = 50, densify_frac: float = 0.04, max_growth: float = 1.6,
            seed: int = 0, crop: int = 0, settle: bool = True, structure: float = 0.2,
            shape: bool = True, lr_spin: float = 0.03,
-           progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
-    """Adjust colour, opacity and size of every splat to match the training photos."""
+           progress: Optional[Callable[[float, str], None]] = None,
+           guard: Optional[Callable[[Optional[float]], Optional[str]]] = None) -> Dict[str, np.ndarray]:
+    """Adjust colour, opacity and size of every splat to match the training photos.
+
+    guard(seconds of the last step): "memory" stops growth and ends polish early, keeping what was
+    learned; "heat" stops growth and rests briefly between steps."""
     pr = progress or (lambda f, m: None)
     s = Splats(sp)
     n = len(s.xyz)
@@ -322,7 +326,22 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
                      export_keep(scene.paths[i], (width, round(h0 * sc))))
     order = []
     loss_hist = []
+    import time
+    t_step = None
     for k in range(steps):
+        if guard is not None:
+            now = time.monotonic()
+            state = guard(None if t_step is None else now - t_step)
+            if state == "memory":
+                densify = False
+                if k >= min(20, steps // 4):
+                    pr(1.0, f"Memory is low: polishing stopped at step {k}")
+                    break
+            elif state == "heat":
+                densify = False
+                if t_step is not None:
+                    time.sleep(min(1.0, 0.25 * (now - t_step)))
+            t_step = time.monotonic()
         if not order:
             order = list(rng.permutation(train))
         i = order.pop()

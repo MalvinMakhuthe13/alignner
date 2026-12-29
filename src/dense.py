@@ -32,6 +32,7 @@ class DenseCloud:
     colors: np.ndarray        # (N, 3) uint8
     support: np.ndarray       # (N,) how many stereo pairs saw it
     pairs_used: int
+    normals: Optional[np.ndarray] = None   # (N, 3) float32 surface normals, when known
 
     def __len__(self):
         return len(self.points)
@@ -621,15 +622,69 @@ def remove_outliers(points: np.ndarray, k: int = 10, std: float = 2.0) -> np.nda
     return m <= mu + std * sd
 
 
-def write_ply(path: str, cloud: DenseCloud) -> None:
+def cloud_normals(points: np.ndarray, rec: Optional[Reconstruction] = None,
+                  source: Optional[DenseCloud] = None, k: int = 16) -> Optional[np.ndarray]:
+    """Unit surface normals for a cloud, facing the nearest camera when rec is given.
+
+    source: a denser cloud of the same surface (for a thinned Brush-ready cloud). Points on that surface
+    take its normals, which come from finer detail than the thinned cloud has left. None when there are
+    too few points to tell."""
+    from scipy.spatial import cKDTree
+    P = np.asarray(points, np.float32)
+    if len(P) < max(k, 3) or not np.isfinite(P).all():
+        return None
+    N = None
+    if source is not None and len(source) > len(P) and len(source) >= k:
+        SN = getattr(source, "normals", None)
+        if SN is None or len(SN) != len(source):
+            SN = source.normals = cloud_normals(source.points, rec, k=k)
+        if SN is not None:
+            SP = np.asarray(source.points, np.float32)
+            gap = float(np.median(cKDTree(P).query(P[:: max(1, len(P) // 20000)], k=2)[0][:, 1]))
+            d, j = cKDTree(SP).query(P, k=1, workers=-1)
+            N = np.asarray(SN, np.float32)[j].copy()
+            far = d > 2.0 * gap
+            if far.any():
+                N[far] = estimate_normals(P, k=k)[far]
+    if N is None:
+        N = estimate_normals(P, k=k).astype(np.float32)
+    N = N / np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
+    if rec is not None:
+        try:
+            cams = np.array([camera_center(v) for v in rec.registered_views], np.float64).reshape(-1, 3)
+            if len(cams):
+                near = cams[cKDTree(cams).query(P, workers=-1)[1]]
+                N[np.einsum("ni,ni->n", near - P, N) < 0] *= -1
+        except Exception:  # noqa: BLE001 — the facing side is a nicety; discs work either way
+            pass
+    return N.astype(np.float32)
+
+
+def write_ply(path: str, cloud: DenseCloud, *, normals: bool = True, rec: Optional[Reconstruction] = None,
+              source: Optional[DenseCloud] = None) -> None:
+    """Binary PLY: x y z, nx ny nz, red green blue. Normals are worked out here when the cloud has none
+    (and kept on the cloud). normals=False, or too few points, writes the older layout without them."""
     n = len(cloud)
+    N = getattr(cloud, "normals", None) if normals else None
+    if normals and (N is None or len(N) != n):
+        try:
+            N = cloud_normals(cloud.points, rec, source)
+        except (MemoryError, ValueError):
+            N = None                                   # the cloud itself still gets saved
+        if N is not None:
+            cloud.normals = N
     header = (f"ply\nformat binary_little_endian 1.0\nelement vertex {n}\n"
               "property float x\nproperty float y\nproperty float z\n"
-              "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").encode()
-    rec = np.zeros(n, dtype=[("p", "<f4", 3), ("c", "u1", 3)])
-    rec["p"] = cloud.points; rec["c"] = cloud.colors
+              + ("property float nx\nproperty float ny\nproperty float nz\n" if N is not None else "")
+              + "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").encode()
+    if N is None:
+        arr = np.zeros(n, dtype=[("p", "<f4", 3), ("c", "u1", 3)])
+    else:
+        arr = np.zeros(n, dtype=[("p", "<f4", 3), ("n", "<f4", 3), ("c", "u1", 3)])
+        arr["n"] = N
+    arr["p"] = cloud.points; arr["c"] = cloud.colors
     with open(path, "wb") as f:
-        f.write(header); f.write(rec.tobytes())
+        f.write(header); f.write(arr.tobytes())
 
 
 # ───────────────────────────────────────────────────── Brush-ready cloud
@@ -751,7 +806,7 @@ def brush_cloud(rec: Reconstruction, dense: Optional[DenseCloud] = None, target:
 
 
 # ───────────────────────────────────────────── photometric refinement
-def estimate_normals(P: np.ndarray, k: int = 16) -> np.ndarray:
+def estimate_normals(P: np.ndarray, k: int = 16, workers: int = -1) -> np.ndarray:
     """PCA normals in bounded chunks, preserving float32 inputs to save RAM."""
     from scipy.spatial import cKDTree
     P = np.asarray(P, dtype=np.float32 if np.asarray(P).dtype == np.float32 else np.float64)
@@ -762,7 +817,7 @@ def estimate_normals(P: np.ndarray, k: int = 16) -> np.ndarray:
     chunk = 100_000
     for start in range(0, len(P), chunk):
         stop = min(len(P), start + chunk)
-        _, nb = tree.query(P[start:stop], k=k, workers=-1)
+        _, nb = tree.query(P[start:stop], k=k, workers=workers)
         Q = P[nb].copy()
         Q -= Q.mean(1, keepdims=True)
         cov = np.einsum("nki,nkj->nij", Q, Q)
