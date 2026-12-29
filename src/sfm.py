@@ -344,6 +344,7 @@ class IncrementalSfM:
         self.guided = guided                 # epipolar-guided matching after verification
         self.complete = complete             # track completion before the final refinement
         self.loop_check = loop_check         # leave out pairs whose rotation doesn't fit the way round
+        self.loop_confidence: dict = {}       # per checked pair: disagreement, cycle, limit, confidence
         self.affine = affine is True
         self._progress = progress
         self.log: List[str] = []
@@ -1152,21 +1153,48 @@ class IncrementalSfM:
         if len(rot) < 3:
             return pairs
         cands = {k: [g.R] + list(g.R_alt or []) for k, g in rot.items()}
-        bad, n_ok, n_all = self._loop_bad(rot, cands, max_deg)
+        # drift-scaled limit (src/loop_drift.py): ALIGNNER_LOOP_DRIFT=0 goes back to one fixed limit
+        drift_on = os.environ.get("ALIGNNER_LOOP_DRIFT", "1").strip().lower() not in ("0", "off", "no", "false")
+        info: dict = {}
+        bad, n_ok, n_all = self._loop_bad(rot, cands, max_deg, {} if drift_on else None, info)
         if views is not None and n_all >= 8 and n_ok < 0.9 * n_all:
-            best = (n_ok, bad)
+            # the noise is read once, from the first lens guess, so every guess faces the same limits
+            fixed = {"s": info["s"]} if drift_on and "s" in info else None if not drift_on else {}
+            best = (n_ok, bad, info)
             for scale in (0.5, 0.6, 0.7, 0.8, 0.9, 1.15, 1.3, 1.5, 1.8):
                 c2 = self._rotations_at(cams, views, rot, scale)
-                b2, ok2, _ = self._loop_bad(rot, c2, max_deg)
+                i2: dict = {"triangles": info.get("triangles", 0)}
+                b2, ok2, _ = self._loop_bad(rot, c2, max_deg, fixed, i2)
                 if ok2 > best[0]:
-                    best = (ok2, b2)
+                    best = (ok2, b2, i2)
             if best[0] >= n_ok + max(5, 0.2 * n_all):
-                bad = best[1]
+                bad, info = best[1], best[2]
         keep = [g for g in pairs if (g.i, g.j) not in bad]
+        self.loop_confidence = info.get("pairs", {})
+        if info.get("pairs"):
+            self._loop_drift_note(info, bad, max_deg)
         if bad:
             self._note(f"left out {len(bad)} pair(s) that disagree with the way round "
                        f"(look-alike parts such as wheels, bricks or windows)")
         return keep
+
+    def _loop_drift_note(self, info, bad, max_deg):
+        """One line for the log: the noise read from the set, the limits it gave, and how
+        the drift-scaled limit decided differently from the fixed one."""
+        rows = info["pairs"]
+        lims = [r["limit"] for r in rows.values()]
+        kept = [r for k, r in rows.items() if k not in bad]
+        longer = sum(1 for r in kept if r["deg"] > max_deg)
+        tighter = sum(1 for k, r in rows.items() if k in bad and r["deg"] <= max_deg)
+        low = min((r["conf"] for r in kept), default=1.0)
+        s = info.get("s", float("nan"))
+        from .loop_drift import SIGMA_TRUST
+        bent = f" (turns look bent, e.g. lens guess; held at {max_deg:g} deg max)" if s > SIGMA_TRUST else ""
+        how = (f"rotation noise per pair {s:.3f} deg from {info.get('triangles', 0)} triangles{bent}"
+               if s == s else f"too few triangles ({info.get('triangles', 0)}) to read the noise, fixed {max_deg:g} deg")
+        self._note(f"loop check: {how}; limits {min(lims):.1f}-{max(lims):.1f} deg over {len(rows)} pairs; "
+                   f"lowest kept confidence {low:.3g}; {longer} long-loop pair(s) kept past {max_deg:g} deg, "
+                   f"{tighter} short-path pair(s) left out under it")
 
     @staticmethod
     def _rotations_at(cams, views, rot, scale):
@@ -1198,8 +1226,13 @@ class IncrementalSfM:
             return {k: r for k, r in zip(keys, ex.map(one, keys)) if r is not None}
 
     @staticmethod
-    def _loop_bad(rot, cands, max_deg):
-        """Pairs that disagree with the spanning tree, how many agree, and how many were checked."""
+    def _loop_bad(rot, cands, max_deg, drift=None, info=None):
+        """Pairs that disagree with the spanning tree, how many agree, and how many were checked.
+
+        drift None: one fixed limit, max_deg. drift a dict: each pair's limit grows with the
+        tree path between its photos and the rotation noise per pair (drift["s"], read from the
+        triangles when missing); see src/loop_drift.py. info (a dict) gets the noise and, per
+        checked pair, its disagreement, cycle length, limit and confidence."""
         import heapq
 
         def deg(R):
@@ -1256,11 +1289,13 @@ class IncrementalSfM:
             adj.setdefault(j, []).append((w, j, i))
         world: Dict[int, np.ndarray] = {}
         comp: Dict[int, int] = {}
+        parent: Dict[int, int] = {}
+        depth: Dict[int, int] = {}
         tree = set()
         for root in sorted(adj, key=lambda k: -max(w for w, _, _ in adj[k])):
             if root in comp:
                 continue
-            comp[root], world[root] = root, np.eye(3)
+            comp[root], world[root], depth[root] = root, np.eye(3), 0
             heap = [(-w, a, b) for w, a, b in adj[root]]
             heapq.heapify(heap)
             while heap:
@@ -1271,6 +1306,7 @@ class IncrementalSfM:
                 R = cands[k][choice[k]]
                 world[b] = (R if k == (a, b) else R.T) @ world[a]
                 comp[b] = root
+                parent[b], depth[b] = a, depth[a] + 1
                 tree.add(k)
                 for w2, a2, b2 in adj[b]:
                     if b2 not in comp:
@@ -1287,11 +1323,30 @@ class IncrementalSfM:
             owner = np.repeat(np.arange(n_all), cnt)
             tr = np.einsum("nij,nij->n", Rs, want[owner])
             d = np.degrees(np.arccos(np.clip((tr - 1) / 2, -1, 1)))
-            over = d > max_deg
-            for x in np.flatnonzero(np.abs(d - max_deg) < 1e-6).tolist():
-                over[x] = deg(Rs[x] @ want[owner[x]].T) > max_deg
+            lim = np.full(n_all, float(max_deg))
+            if drift is not None:
+                from . import loop_drift as LD
+                s = drift.get("s")
+                if s is None:
+                    s, ntri = LD.pair_noise({k: cands[k][choice[k]] for k in cands})
+                    if info is not None:
+                        info["triangles"] = ntri
+                L = LD.tree_hops(parent, depth, keys) + 1
+                if s == s:                                          # not NaN: the noise was read
+                    lim = LD.limits(L, s, max_deg)
+                if info is not None:
+                    info["s"] = s
+            lo = lim[owner]
+            over = d > lo
+            for x in np.flatnonzero(np.abs(d - lo) < 1e-6).tolist():
+                over[x] = deg(Rs[x] @ want[owner[x]].T) > lo[x]
             # as min(): a NaN in front stays in front, and NaN > max_deg is False
             first = np.cumsum(cnt) - cnt
+            if drift is not None and info is not None:
+                dmin = np.fmin.reduceat(d, first)
+                conf = LD.confidence(dmin, L, s) if s == s else np.full(n_all, np.nan)
+                info["pairs"] = {keys[x]: {"deg": float(dmin[x]), "cycle": int(L[x]), "limit": float(lim[x]),
+                                           "conf": float(conf[x])} for x in range(n_all)}
             all_over = np.logical_and.reduceat(over, first) & ~np.isnan(d[first])
             bad = {keys[x] for x in np.flatnonzero(all_over).tolist()}
             n_ok = n_all - len(bad)
