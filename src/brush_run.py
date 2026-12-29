@@ -455,7 +455,8 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
           extra: Optional[List[str]] = None, live: Optional[Callable[[dict], None]] = None,
           resume_ply: Optional[str] = None, start_iter: int = 0, grow: bool = False,
           hot: Optional[float] = pc_guard.HOT, paused: Optional[Callable[[], bool]] = None,
-          _part: Optional[dict] = None) -> BrushResult:
+          _part: Optional[dict] = None, max_splats: Optional[int] = None,
+          sh_degree: Optional[int] = None) -> BrushResult:
     """Train the export in Brush and return the finished splat.
 
     viewer: also open Brush's own window, so the splat can be watched forming step by step (orbit,
@@ -470,14 +471,20 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
     learning rates yourself.
     hot: pause while the graphics card is above this temperature (None: don't). paused: returns True while
     the person wants training to stand still.
+    max_splats, sh_degree: limits from Auto hardware settings. Used only when this Brush has the flag and
+    you didn't set it yourself; the card's own memory ceiling still applies when it is lower.
     _part: used by small_to_large runs for each part: {"planned", "before" (seconds), "last", "ahead"}."""
     p = progress or (lambda f, m: None)
     exe = exe or find_brush()
     if not exe:
         raise BrushError("Brush isn't installed on this computer yet. Use “Get Brush”, or pick brush_app yourself.")
     info = inspect(exe)
+    if _part is None and sh_degree is not None and "--sh-degree" in info.flags and "--sh-degree" not in (extra or []):
+        extra = list(extra or []) + ["--sh-degree", str(int(sh_degree))]
     if _part is None and "--max-splats" in info.flags and "--max-splats" not in (extra or []):
         top = pc_guard.splat_ceiling(pc_guard.read_card())     # don't let a long run fill the card's memory
+        if max_splats:
+            top = min(int(max_splats), top) if top else int(max_splats)
         if top:
             extra = list(extra or []) + ["--max-splats", str(top)]
     if grow and _part is None and not resume_ply and not (viewer and info.viewer) and "--start-iter" in info.flags \

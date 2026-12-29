@@ -76,8 +76,9 @@ class VideoSplatJob:
             or {"how": "recipe", "recipe": FrameRecipe dict, "parts": [(start, end), …], "cuts": [...]}
     align:  IncrementalSfM settings (detector, max_features, ratio, min_inliers, exhaustive_limit,
             sequential_window, focal_px, affine, per_image_lens)
-    export: {"brush_points": 300000 (0 = sparse only), "even_colour": True}
-    brush:  {"exe", "steps", "max_resolution", "clean"} or None to stop at the Brush-ready folder
+    export: {"brush_points": 300000 (0 = sparse only), "even_colour": True,
+             "dense": True (build a dense cloud to seed from; False, or a dict of densify settings)}
+    brush:  {"exe", "steps", "max_resolution", "clean", "auto"?, "seed"?} or None to stop at the Brush-ready folder
     """
 
     def __init__(self, live_id: str, video_path: str, work_dir: str, opts: dict):
@@ -189,10 +190,14 @@ class VideoSplatJob:
             out_dir = work / "colmap"
             shutil.rmtree(out_dir, ignore_errors=True)
             extra, binfo = None, None
+            dense, dense_note = None, None
             if int(ex.get("brush_points") or 0) > 0:
                 from .dense import brush_cloud
+                if ex.get("dense", True):
+                    dense, dense_note = _dense_cloud(rec, ex.get("dense", True),
+                                                     lambda f, m: self._bar("export", 0.8 * f, m))
                 try:
-                    bp, bc, binfo = brush_cloud(rec, None, target=int(ex["brush_points"]))
+                    bp, bc, binfo = brush_cloud(rec, dense, target=int(ex["brush_points"]))
                     extra = (bp, bc)
                 except ValueError:
                     extra, binfo = None, None
@@ -211,10 +216,16 @@ class VideoSplatJob:
             if binfo:
                 import numpy as np
                 from .dense import DenseCloud, write_ply
+                if dense is not None:
+                    write_ply(str(out_dir / "dense_points.ply"), dense, rec=rec)
                 write_ply(str(out_dir / "brush_points.ply"),
                           DenseCloud(points=extra[0], colors=extra[1], support=np.zeros(len(extra[0]), np.int32),
-                                     pairs_used=0))
+                                     pairs_used=0), rec=rec, source=dense)
                 info["brush"] = binfo
+            if dense is not None:
+                res["dense"] = dense
+            if dense_note:
+                info["dense_note"] = dense_note
             if corr:
                 info["colour"] = cinfo
             report = {**rec.stats(), **info, "made_from_video": Path(self.video_path).name,
@@ -240,11 +251,15 @@ class VideoSplatJob:
                 live.update({"state": "starting", "iter": 0, "steps": bo["steps"]})
                 run_dir = work / "brush_run"
                 try:
-                    r = brush_run.train(str(out_dir), str(run_dir), exe=bo.get("exe"), steps=int(bo["steps"]),
-                                        max_resolution=int(bo.get("max_resolution", 1920)), hold_out=False,
-                                        progress=lambda f, m: self._bar("brush", f, m),
-                                        should_stop=self._stop.is_set, live=live.update,
-                                        grow=bool(bo.get("grow", True)))
+                    kw = dict(exe=bo.get("exe"), steps=int(bo["steps"]),
+                              max_resolution=int(bo.get("max_resolution", 1920)), hold_out=False,
+                              progress=lambda f, m: self._bar("brush", f, m),
+                              should_stop=self._stop.is_set, live=live.update,
+                              grow=bool(bo.get("grow", True)))
+                    notes: list = []
+                    if bo.get("seed"):
+                        kw["start_ply"] = brush_job._seed(out_dir, run_dir, bo, kw["progress"], notes)
+                    r = brush_job.train_adapted(str(out_dir), str(run_dir), kw, bo.get("auto"), notes)
                 except brush_run.BrushStopped as e:
                     if not e.ply:
                         raise StopJob("Stopped.")
@@ -265,6 +280,8 @@ class VideoSplatJob:
                 if bo.get("clean"):
                     self._end("clean", t0)
                 b["stopped"] = stopped
+                if notes:
+                    b["adapt_notes"] = notes
                 res["brush"] = b
                 live.update({"state": "done", "iter": r.steps, "steps": r.steps, "seconds": r.seconds, "left": 0,
                              "splats": b.get("splats_clean") or r.splats, "psnr": r.psnr,
@@ -293,6 +310,29 @@ class VideoSplatJob:
                     self.state[k] = "failed" if self.error and self.error != "Stopped." else "stopped"
             self.seconds["total"] = time.time() - self.started
             self.finished = time.time()
+
+
+# A lighter dense build than ④'s Normal: enough to seed from without holding up the one-click run.
+VIDEO_DENSE = {"max_side": 800, "per_image": 2, "step": 2, "voxels_across": 600, "refine": False}
+
+
+def _dense_cloud(rec, how, progress):
+    """(DenseCloud, None), or (None, why) when the frames give no usable surface."""
+    from . import dense as D
+    kw = dict(VIDEO_DENSE, **(how if isinstance(how, dict) else {}))
+    try:
+        from .sfm import IncrementalSfM
+        if "voxel" not in kw and sum(1 for v in rec.views if IncrementalSfM._shot_of(v.path)) >= 0.5 * len(rec.views):
+            from .quick_preview import _orbit_frame      # edited video: spacing from the subject's size
+            kw["voxel"] = 0.55 * _orbit_frame(rec)[3] * 2 / (0.7 * kw["voxels_across"])
+        cloud = D.densify(rec, progress=progress, **kw)
+        if len(cloud) < 100:
+            return None, "The dense cloud came out nearly empty, so only sparse points were used."
+        return cloud, None
+    except StopJob:
+        raise
+    except Exception as e:  # noqa: BLE001 — carry on from sparse points, as before
+        return None, f"No dense cloud ({e}); only sparse points were used."
 
 
 def start(live_id: str, video_path: str, work_dir: str, opts: dict) -> VideoSplatJob:
