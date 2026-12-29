@@ -211,6 +211,19 @@ def exif_focal_px(path: str, width: int, height: int) -> Optional[float]:
     return None
 
 
+def _fast_guided() -> bool:
+    """Opt-in faster guided matching for non-affine features (ALIGNNER_FAST_GUIDED=1, or
+    "fast_guided": true in the settings file). Off by default: it can change matches."""
+    v = os.environ.get("ALIGNNER_FAST_GUIDED")
+    if v is not None:
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    try:
+        val = hw_profile._settings_file().get("fast_guided", False)
+        return val is True or str(val).strip().lower() in ("1", "true", "yes", "on")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _as_f32(d: np.ndarray) -> np.ndarray:
     """Descriptors as FLANN wants them. Big sets keep RootSIFT in one byte per number
     (value x 255): back to 0..1 floats here, so every distance means the same."""
@@ -707,7 +720,7 @@ class IncrementalSfM:
                 out.append((i, int(j)))
         return out
 
-    def _flann_matches(self, idx_j, d_i, idx_i, d_j, pts_i=None, pts_j=None) -> np.ndarray:
+    def _flann_matches(self, idx_j, d_i, idx_i, d_j, pts_i=None, pts_j=None, knn=None) -> np.ndarray:
         """Ratio test with a prebuilt FLANN index per photo (built once, reused
         for every pair), then the mutual-nearest check on the survivors.
         With keypoint positions (affine features: one spot is described several
@@ -715,7 +728,11 @@ class IncrementalSfM:
         check accepts any description of the same spot."""
         if pts_i is not None:
             return self._flann_matches_spatial(idx_j, d_i, idx_i, d_j, pts_i, pts_j)
-        nn, dd = idx_j.knnSearch(d_i, 2, params=dict(checks=48))
+        # knn: opt-in fast guided matching only (ALIGNNER_FAST_GUIDED): the 8 neighbours of the
+        # guided search (checks=64). Its first two stand in for the k=2, checks=48 search, which
+        # can pick different neighbours, so the matches can differ. Off by default.
+        nn, dd = knn if knn is not None else idx_j.knnSearch(d_i, 2, params=dict(checks=48))
+        nn, dd = nn[:, :2], dd[:, :2]
         ok = dd[:, 0] < (self.ratio ** 2) * dd[:, 1]                 # squared L2 distances
         q = np.flatnonzero(ok).astype(np.int64)
         if not len(q):
@@ -946,6 +963,10 @@ class IncrementalSfM:
                     knn = ix[j].knnSearch(desc[i], 8, params=dict(checks=64))
                     mm = self._flann_matches_spatial(ix[j], desc[i], ix[i], desc[j], views[i].keypoints,
                                                      views[j].keypoints, knn=knn)
+                elif _fast_guided():
+                    # opt-in, not identical: one k=8, checks=64 search serves the first matching and guided matching
+                    knn = ix[j].knnSearch(desc[i], 8, params=dict(checks=64))
+                    mm = self._flann_matches(ix[j], desc[i], ix[i], desc[j], knn=knn)
                 else:
                     mm = self._flann_matches(ix[j], desc[i], ix[i], desc[j])
                 g = self._verify_pair(cameras, views, i, j, mm)
