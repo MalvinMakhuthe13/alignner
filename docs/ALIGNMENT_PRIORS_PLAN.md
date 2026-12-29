@@ -1,7 +1,7 @@
 # Alignment priors plan: heading, tilt, ArUco, shot order
 
-Status: proposal (audit branch `alignment-guardian/audit-1`). Nothing here changes behaviour yet,
-except shot-order pair selection (section 1), which ships on this branch.
+Status: proposal (audit branch `alignment-guardian/audit-1`). Nothing here changes default
+behaviour. Shot-order pair selection (section 1) is on this branch as opt-in (ALIGNNER_PRIOR_PAIRS=1).
 
 Goal: every photo set aligns 100% (all photos placed, loops closed, parts joined) on a
 4-core / 16 GB PC, faster than matching every pair, with no loss of accuracy. Alignner's own
@@ -37,6 +37,12 @@ farthest-in-order look-alikes (loop closures), and further rounds for weakly lin
 Order is trusted only when `pair_select.looks_ordered` confirms that neighbours in order look
 alike; a shuffled set falls back to every pair. Next steps:
 
+- **Adaptive pair budget (needed before it is on by default).** On the 48-photo flyover grid
+  398 of 402 candidates verified and camera centres came out less exact than with every pair
+  (median 0.48% vs 0.39%, max 0.81% vs 0.61% of scene size), while orbits were as good or better
+  at about 2x speed. When nearly every candidate verifies, overlap is denser than the budget:
+  keep adding rounds (`PairChooser.more`) until the verify rate of the newest round falls
+  below ~50%, then stop. (Durable)
 - Add gravity + heading to the chooser: two photos whose viewing directions differ by more
   than the lens field of view plus 3σ cannot overlap (for outward-facing sets) and are skipped;
   photos with similar heading but far apart in order are loop-closure candidates. (Durable)
