@@ -161,7 +161,7 @@
       "step_down": "cpu_low",
       "fallback_tier": "igpu",
       "bench": {
-        "down_below": 8,
+        "down_below": 5,
         "down_to": "cpu_low"
       },
       "presets": {
@@ -203,7 +203,7 @@
       "step_down": "cpu_mid",
       "fallback_tier": "igpu",
       "bench": {
-        "down_below": 15,
+        "down_below": 8,
         "down_to": "cpu_mid"
       },
       "presets": {

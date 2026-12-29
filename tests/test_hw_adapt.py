@@ -216,7 +216,10 @@ def test_benchmark_cache_follows_fingerprint(table, tmp_path):
     A.cached_benchmark(gamer(), table, path=p, run=run)
     A.cached_benchmark(gamer(), table, force=True, path=p, run=run)
     assert len(calls) == 3
-    assert A.cached_benchmark(machine(), table, path=p, run=lambda s: 1 / 0) is None
+    slow = lambda s: {"cpu_score": 1.0}  # noqa: E731
+    A.cached_benchmark(machine(), table, path=p, run=slow)
+    assert A.cached_benchmark(machine(), table, path=p, run=run)["cpu_score"] == 30.0   # a slow score is rechecked
+    assert A.cached_benchmark(gamer(), table, path=p, run=lambda s: 1 / 0) is None
     assert A.benchmark(0.05)["cpu_score"] > 0
 
 

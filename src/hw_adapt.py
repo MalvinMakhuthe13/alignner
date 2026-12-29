@@ -263,6 +263,11 @@ def benchmark(seconds: float = 1.5) -> dict:
             "rounds": rounds, "at": time.time()}
 
 
+def _downgraded(hw: dict, table: dict, bench: dict) -> bool:
+    b = table["tiers"][select_tier(hw, table)[0]].get("bench") or {}
+    return bool(b.get("down_to")) and (bench.get("cpu_score") or 0) < b.get("down_below", 0)
+
+
 def cached_benchmark(hw: dict, table: dict, force: bool = False, path: Optional[Path] = None,
                      run: Optional[Callable[[float], dict]] = None) -> Optional[dict]:
     path = Path(path) if path else cache_path()
@@ -271,7 +276,9 @@ def cached_benchmark(hw: dict, table: dict, force: bool = False, path: Optional[
         try:
             c = json.loads(path.read_text(encoding="utf-8"))
             if c.get("fingerprint") == fp and isinstance(c.get("bench"), dict):
-                return dict(c["bench"], cached=True)
+                # a score low enough to downgrade may have been taken on a busy computer: measure again
+                if not _downgraded(hw, table, c["bench"]):
+                    return dict(c["bench"], cached=True)
         except (OSError, ValueError, AttributeError):
             pass
     secs = float(_rule(table, "bench_seconds", 1.5))
