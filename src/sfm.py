@@ -46,6 +46,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from .track_diagnostics import TrackDiagnostics
 from . import ignore
 from . import hw_profile
+from .mem_trim import trim_memory
 from .cross_check import REAL, CrossCheck
 from .join_parts import pose_from_points
 from .rescue import Rescue, cells, pose_is_real
@@ -2392,10 +2393,12 @@ class IncrementalSfM:
         else:
             self._diagnostics = None
         cams, views = self.extract(paths)
+        trim_memory()                            # freed decode and SIFT buffers back to the OS
         if len(views) < 2:
             raise ValueError("Need at least two readable images with features.")
         pairs = self.match(cams, views)
         tracks = self.build_tracks(views, pairs, diagnostics=self._diagnostics)
+        trim_memory()
         if self._diagnostics is not None:
             self._diagnostics.stage_snapshot('after_track_build', tracks, views, cams)
         self._note(f"{len(tracks)} feature tracks across {len(views)} images")
@@ -2468,6 +2471,7 @@ class IncrementalSfM:
                 self._note("left out photo(s) hardly any point agreed with")
         self.filter_points(cams, views, tracks)
         self.colorize(views, tracks)
+        trim_memory()
         if self._diagnostics is not None:
             self._diagnostics.stage_snapshot('final', tracks, views, cams)
         rec = Reconstruction(cameras=cams, views=views, tracks=tracks, pairs=pairs, log=self.log)
