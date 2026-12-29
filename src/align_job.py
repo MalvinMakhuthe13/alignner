@@ -34,19 +34,32 @@ def _read_json(path: Path) -> Optional[dict]:
         return None
 
 
+def _lower_own_priority() -> None:
+    """Run below normal priority so the UI and the rest of the PC stay responsive.
+
+    src/hw_profile.py was left out when PR #99 was merged (superseded by src/hw_tier.py), and
+    importing it here made every alignment started from the app end at once with
+    "the alignment process ended unexpectedly (code 1)". It is used when present; otherwise
+    the process lowers its own priority (Windows already starts it below normal, see pc_guard)."""
+    try:
+        from src import hw_profile  # type: ignore[attr-defined]
+        if hw_profile.get_settings().lower_priority:
+            hw_profile.lower_process_priority()
+            return
+    except Exception:  # noqa: BLE001 - optional module; never stop an alignment over priority
+        pass
+    if os.name != "nt":
+        try:
+            os.setpriority(os.PRIO_PROCESS, 0, 10)
+        except (OSError, AttributeError):
+            pass
+
+
 def child_main(job_dir: str) -> int:
     job = Path(job_dir)
     with open(job / "job.pkl", "rb") as f:
         spec = pickle.load(f)
-    from src import hw_profile
-    hw = hw_profile.get_settings()
-    if hw.lower_priority:
-        hw_profile.lower_process_priority()
-    elif os.name != "nt":
-        try:
-            os.setpriority(os.PRIO_PROCESS, 0, 10)
-        except OSError:
-            pass
+    _lower_own_priority()
 
     def prog(f, m):
         _write_json(job / "progress.json", {"fraction": float(f), "message": str(m), "time": time.time()})
