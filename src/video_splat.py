@@ -313,13 +313,16 @@ class VideoSplatJob:
 
 
 # A lighter dense build than ④'s Normal: enough to seed from without holding up the one-click run.
-VIDEO_DENSE = {"max_side": 800, "per_image": 2, "step": 2, "voxels_across": 600, "refine": False}
+VIDEO_DENSE = {"max_side": 700, "per_image": 2, "step": 2, "voxels_across": 600, "refine": False}
 
 
 def _dense_cloud(rec, how, progress):
     """(DenseCloud, None), or (None, why) when the frames give no usable surface."""
     from . import dense as D
-    kw = dict(VIDEO_DENSE, **(how if isinstance(how, dict) else {}))
+    kw = dict(VIDEO_DENSE)
+    if len(getattr(rec, "registered_views", []) or []) > 60:
+        kw.update(max_side=600, per_image=1)           # long videos: keep the wait in check
+    kw.update(how if isinstance(how, dict) else {})
     try:
         from .sfm import IncrementalSfM
         if "voxel" not in kw and sum(1 for v in rec.views if IncrementalSfM._shot_of(v.path)) >= 0.5 * len(rec.views):
