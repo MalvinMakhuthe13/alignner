@@ -225,34 +225,36 @@ All numbers are on **Mip-NeRF 360** unless noted. They come from different paper
 
 # Speed plan: cutting Alignner line-up time from hours to minutes
 
-*Added by the Alignner speed research on 29 Dec 2026. Everything above this line belongs to another bot and is left as it was.*
+*Added by the Alignner speed research on 29 Dec 2026 and revised the same day for the user's PC and for automatic hardware adaptation. Everything above this line belongs to another bot and is left as it was.*
 
 Code base: `origin/main` at **756791d** ("Optimize bundle adjustment parameters and iterations"). Line numbers below refer to that commit. Nothing was pushed.
 
+**Revision summary.** The plan is now tuned for the user's PC: an Intel Core i5-7500, 4 cores / 4 threads, about 16 GB RAM, SSD, and only the Intel HD 630 integrated GPU. CPU-only paths are the primary plan. GPU ideas are demoted to optional experiments. The first phase now carries the biggest share of the hours-to-minutes gain. A new section, "Auto-adaptation", describes how Alignner can pick these settings by itself on any PC.
+
 ## 1. What the pipeline is
 
-- **Pure Python + OpenCV + NumPy/SciPy, CPU only.** No COLMAP, pycolmap, torch or GPU code. `requirements.txt`: opencv-python-headless, numpy, streamlit, plotly, pillow, scipy, scikit-image, cryptography.
+- **Pure Python + OpenCV + NumPy/SciPy, CPU only.** No COLMAP, pycolmap, torch or GPU code. `requirements.txt`: opencv-python-headless, numpy, streamlit, plotly, pillow, scipy, scikit-image, cryptography. `psutil` is not installed; `src/room.py:7` (`free_gb`) already reads available memory without it.
 - **Stages** (`IncrementalSfM._run`, `src/sfm.py:2348`):
-  1. **Features**: RootSIFT on a copy no larger than 2400 px (`feature_max_side`, sfm.py:274), with contrast evening (sfm.py:440). Optionally ASIFT-style "wide-angle" features: 9 extra slanted views per photo (sfm.py:373-408). Runs in a thread pool of up to 6 (sfm.py:543).
-  2. **Pair selection** (`candidate_pairs`, sfm.py:646): every pair up to `exhaustive_limit` = 60 photos. Above that, sequential neighbours (window 12) plus bag-of-visual-words retrieval, top 20 per photo (sfm.py:661-700).
-  3. **Matching**: FLANN kd-trees, one per photo, ratio test plus mutual check (sfm.py:702-743). Then MAGSAC fundamental matrix (up to 10,000 iterations, sfm.py:821), essential matrix and homography checks. Then epipolar-guided matching (sfm.py:745). Pairs run in a thread pool of up to 8 (sfm.py:951). **ORB matching is single-threaded** (sfm.py:887-895).
-  4. **Loop check** against look-alike pairs (sfm.py:966-1098). It re-estimates rotations at up to 9 other focal guesses when many pairs disagree.
+  1. **Features**: RootSIFT on a copy no larger than 2400 px (`feature_max_side`, sfm.py:274), with contrast evening (sfm.py:440). Optionally ASIFT-style "wide-angle" features: 9 extra slanted views per photo (sfm.py:373-408). Thread pool of up to 6 (sfm.py:543).
+  2. **Pair selection** (`candidate_pairs`, sfm.py:646): every pair up to `exhaustive_limit` = 60 photos. Above that, sequential neighbours (window 12) plus bag-of-visual-words retrieval, top 20 per photo (`retrieval_k`, sfm.py:661-700).
+  3. **Matching**: FLANN kd-trees, ratio test plus mutual check (sfm.py:702-743), MAGSAC fundamental matrix with up to 10,000 iterations (sfm.py:821), essential-matrix and homography checks, then epipolar-guided matching (sfm.py:745). Thread pool of up to 8 (sfm.py:951). **ORB matching is single-threaded** (sfm.py:887-895).
+  4. **Loop check** against look-alike pairs (sfm.py:966-1098), which re-estimates rotations at up to 9 other focal guesses when many pairs disagree.
   5. **Tracks**: union-find in Python (sfm.py:1100).
-  6. **Focal search** when there is no EXIF focal length and none was given: 6 partial reconstructions of up to 8 photos, run in parallel (sfm.py:1340). If the lens moves more than 20 %, the loop check and tracks are redone (sfm.py:2369-2373).
-  7. **Incremental growth** (`_grow`, sfm.py:2450): PnP for the next photo (`register_next`, sfm.py:1487), with a cross-check against look-alikes (sfm.py:1547, `src/cross_check.py`). Then triangulation and a local BA over the new photo plus 8 neighbours. A global BA runs every max(5, n/5) photos.
+  6. **Focal search** when there is no EXIF focal length and none was given: 6 partial reconstructions of up to 8 photos, in parallel (sfm.py:1340). If the lens moves more than 20 %, the loop check and tracks are redone (sfm.py:2369-2373).
+  7. **Incremental growth** (`_grow`, sfm.py:2450): PnP for the next photo (`register_next`, sfm.py:1487) with a look-alike cross-check (sfm.py:1547, `src/cross_check.py`), triangulation, local BA over the new photo plus 8 neighbours, and a global BA every max(5, n/5) photos.
   8. **Rescue** of unplaced photos (`src/rescue.py`): multi-scale affine features at 800/1200 px (rescue.py:94), parts solved separately and joined.
-  9. **Final steps**: track completion (only for 50 photos or fewer, sfm.py:2417), false-join split, one final global BA (max_nfev 40, sfm.py:2429), colouring, COLMAP export.
-  10. **Wide-angle retry** (`_run_sets`, sfm.py:2248): a second line-up when more than 5 % of photos (50 % with rescue on) were not placed, for sets of up to 120 photos (160 for video shots).
+  9. **Final steps**: track completion (50 photos or fewer only, sfm.py:2417), false-join split, one final global BA (max_nfev 40, sfm.py:2429), colouring, COLMAP export.
+  10. **Wide-angle retry** (`_run_sets`, sfm.py:2248): a second line-up when too few photos were placed, for sets of up to 120 photos (160 for video shots).
   11. **Dense cloud** (`src/dense.py:523`): plane-sweep stereo, **one reference photo after another** (dense.py:548), then fusion and photometric refinement.
-- **Bundle adjustment** is a hand-written sparse Levenberg–Marquardt solver in NumPy with a Schur complement on the points (sfm.py:1837-2140). The Schur matrix is assembled with Python loops over photos and photo pairs (sfm.py:2062, 2080-2083). It is already capped at 600,000 observations (sfm.py:670).
-- **Parallelism**: threads only. OpenCV releases the GIL, but pure-Python and some NumPy parts do not scale. There is no multiprocessing and no disk cache of features or matches between runs.
-- **Hardware here**: 8 CPU cores, 15 GB RAM, **no GPU**, and OpenCV reports no OpenCL. The box was shared and heavily loaded during measurement (load average 13–31), so treat absolute seconds as upper bounds. The shares are more reliable.
+- **Bundle adjustment**: hand-written sparse Levenberg–Marquardt in NumPy with a Schur complement on the points (sfm.py:1837-2140). The Schur matrix is assembled in Python loops over photos and photo pairs (sfm.py:2062, 2080-2083). Capped at 600,000 observations (sfm.py:670).
+- **Parallelism**: threads only. Nothing sets `cv2.setNumThreads`, so OpenCV also uses its own internal threads inside each pool worker. There is no multiprocessing and no disk cache of features or matches between runs.
+- **Where this was measured**: a shared Linux box with 8 cores and 15 GB RAM, no GPU, OpenCV without OpenCL. It was heavily loaded by other jobs (load average 7–31), and two benchmark attempts were killed when the box ran out of memory. Absolute seconds are upper bounds; shares and ratios are more reliable. **Nothing was measured on an i5-7500 itself.**
 
 ## 2. Measured timings
 
-Synthetic orbit scene from `tests/synthetic_scene.py` (textured box on a ground plane), Normal preset (16,000 features), no EXIF, so the focal search runs. Scripts: `/workspace/alignner-speed/timeline.py`, `stage_run.py`, `feat_bench.py`.
+Synthetic orbit scene from `tests/synthetic_scene.py`, Normal preset (16,000 features), no EXIF, so the focal search runs.
 
-### 24 photos, 1280×960: 107.9 s total (exclusive wall-clock timeline)
+### 24 photos, 1280×960: 107.9 s total (exclusive wall-clock timeline) — measured
 
 | Stage | Seconds | Share |
 |---|---|---|
@@ -267,113 +269,316 @@ Synthetic orbit scene from `tests/synthetic_scene.py` (textured box on a ground 
 | Track completion, false-join split | 1.6 | 1 % |
 | Final global BA + filtering + colouring | 3.9 | 4 % |
 
-Quality of this run: 24/24 placed, 43,112 points, 0.219 px mean reprojection error.
+Quality: 24/24 placed, 43,112 points, 0.219 px mean reprojection error. Peak RSS about 2.2–2.5 GB.
 
-Earlier runs of the same scene under heavier load took 122–167 s with the same split. Another bot's cProfile of the same scene agrees: `bundle_adjust` was called 83 times, and `evaluate` (per-photo `cv2.projectPoints` loop) dominates BA. `knnSearch` is the largest single native cost in matching.
+### Micro-benchmarks — measured (contended box)
 
-### Micro-benchmarks (one 1920×1440 photo, best of 3, contended)
-
-| Measurement | Time |
+| Measurement | Result |
 |---|---|
-| SIFT detect+describe, long side 1920 / 1600 / 1200 / 800 | 0.66 / 0.42 / 0.27 / 0.11 s |
-| ORB detect+describe, long side 1920 / 1600 / 1200 / 800 | 0.09 / 0.17 / 0.10 / 0.06 s |
-| `_features_one`, normal | 0.77 s |
-| `_features_one`, wide-angle (affine) | **7.46 s (about 10×)** |
+| SIFT detect+describe, one 1920×1440 photo, long side 1920 / 1600 / 1200 / 800 | 0.66 / 0.42 / 0.27 / 0.11 s |
+| ORB detect+describe, same sizes | 0.09 / 0.17 / 0.10 / 0.06 s |
+| `_features_one`, normal vs wide-angle (affine) | 0.77 s vs **7.46 s (about 10×)** |
 | FLANN knnSearch (k=2, ~11.9k descriptors), checks 48 / 32 / 16 | 0.379 / 0.275 / 0.157 s |
-| Full mutual FLANN match of one pair | 0.20 s |
-| Brute-force knn, both directions | 2.21 s |
+| 40 photos, 1280×960: pair count exhaustive / seq12+retrieval20 / seq12+retrieval10 / seq6+retrieval10 | **780 / 688 / 573 / 466** |
+| 40-photo sample of 40 pairs, whole pair (match + verify + guided), 1 thread, checks 48 vs 24 | 31.3 s vs 21.6 s (**1.45× faster**); verified pairs 22 vs 22; matches 33,808 vs 33,501 (**−0.9 %**) |
+| Retrieval (bag of visual words) on 40 photos | 2.4 s |
 
-### 80 photos
-An 80-photo run (above the exhaustive limit of 60, so sequential + retrieval pairs) was started, but it had not finished when this was written. For large sets the split below is therefore **estimated from the code**.
+The pair-count run was cut off by the box running out of memory before it could count how many of those pairs verify, so the quality effect of pruning is **not measured**. The 80-photo full run also did not finish. 
+**Threads vs processes, 24 photos, 276 pairs, matching + verification + guided (measured, box with 8 cores, moderately loaded):**
 
-### Estimated behaviour for large sets (from code, not measured)
-- **Pairs** grow roughly linearly above 60 photos: about 12·n sequential pairs plus up to 20·n retrieval pairs, so about 30·n. At 500 photos that is roughly 15,000 pairs. Each pair costs a FLANN search that grows with the features per photo. Matching stays the largest stage, and wide-angle or rescue passes multiply it.
-- **Retrieval** builds a k-means vocabulary and assigns every descriptor (sfm.py:673-692). The similarity is n×n, which is fine up to a few thousand photos.
-- **Incremental growth** is sequential by nature. Each new photo scans all tracks in Python to collect 2D–3D correspondences (sfm.py:1493-1496). It rebuilds the cross-check (sfm.py:1547), whose `share_seen` compares against every placed photo (cross_check.py:117-129). Periodic global BA gets more expensive as the model grows. Together these push growth towards O(n²) or worse, so on sets of several hundred photos growth and BA can overtake matching.
-- **Loop check** does Python-level rotation products for flat-pair votes (sfm.py:1058) and can repeat them for 9 lens scales.
-- **Dense**: one photo at a time (dense.py:548), so it scales linearly with photos times pixels, on one core's worth of Python loop plus OpenCV.
+| Setup | Time | Verified pairs | Matches |
+|---|---|---|---|
+| Serial, 1 thread | 158.5 s | 183 | 227,865 |
+| 4 threads, OpenCV internal threads = 1 | **41.5 s** | 183 | 227,865 |
+| 4 threads, OpenCV internal threads = 8 (nested, like the app today) | 59.7 s | 183 | 227,865 |
+| 8 threads, OpenCV internal threads = 1 | 35.6 s | 183 | 227,865 |
+| 8 threads, OpenCV internal threads = 8 | 36.9 s | 183 | 227,865 |
+| 4 processes (fork; each worker rebuilt the FLANN indexes) | 63.6 s | 181 | 227,464 |
+| 8 processes (same) | 48.3 s | 181 | 227,464 |
 
-## 3. Findings on the requested topics
+What this shows:
+- **Nested OpenCV threading costs about 30 %** with 4 workers (59.7 s → 41.5 s). Setting `cv2.setNumThreads(1)` inside workers is a free win.
+- **Processes were slower than threads** here (63.6 s vs 41.5 s with 4 workers). Part of that is index rebuilding in each worker, and the box has 8 cores, so this does not prove processes never help. But it does not support switching to processes as a quick win. Keep threads, turn off nested threading, and only revisit processes if profiling on the i5-7500 shows GIL waits.
+- The process runs verified 181 pairs instead of 183, so results were not identical. That needs checking before any process version is used.
 
-### (a) Faster SIFT alternatives
-- **Downscaled extraction** already exists (2400 px cap). Extraction is only about 3 % of the 24-photo run, so downscaling helps little on its own. It helps indirectly: fewer or smaller features make every pair's FLANN search cheaper, and matching is the big cost. Going from 1920 to 1200 px cuts SIFT time by about 60 % in the micro-benchmark. Risk: small details are lost on large photos.
-- **ORB** is about 4–7× faster to extract, but its matching path is single-threaded (sfm.py:887-895) and uses brute-force Hamming matching. Binary descriptors are weaker under viewpoint and scale change, and rescue and wide-angle features are disabled for ORB (sfm.py:2251). Use it only as a "Preview" option.
-- **AKAZE** is **not available** in the installed OpenCV 5.1.0 headless build (`cv2.AKAZE` missing). It would need a different build, and it is usually slower than ORB with quality between ORB and SIFT.
-- **GPU SIFT** (e.g. VLFeat/CudaSIFT-style implementations, or COLMAP's GPU SIFT) needs CUDA or OpenCL. Neither is present here, and extraction is not the bottleneck, so the gain is small unless it is paired with GPU matching.
-- **SuperPoint / ALIKED / DISK + LightGlue** (LightGlue: Lindenberger et al., ICCV 2023, https://arxiv.org/abs/2306.13643) match more robustly across viewpoint and lighting. LightGlue reports about 2× the speed of SuperGlue and runs near 100 FPS on easy pairs **on GPU**. On CPU these networks are typically slower than SIFT + FLANN per pair. Best used as an optional rescue matcher for pairs or photos that SIFT failed on, not as the default. Quality risk: keypoint locations are less precise than SIFT, which can raise reprojection error slightly. Effort: high (torch dependency, model weights, a new descriptor format in tracks).
+## 3. Tuned for i5-7500 / 16 GB / no GPU
 
-### (b) Parallel matching and pair pruning
-- Pair matching is already threaded (up to 8). Python-side work per pair (spatial ratio test, guided matching array ops) still contends for the GIL. **Multiprocessing** over pairs, with descriptors in shared memory, would scale better on many-core machines. Effort: medium.
-- **Batched GPU matching** (e.g. FAISS GPU, or brute-force GEMM of descriptors) gives large speedups on GPUs for 128-d descriptors. It must fall back to FLANN on CPU.
-- **Pair pruning**: already sequential + BoW above 60. Options: lower the default exhaustive limit (the slider goes down to 20, app.py:80) for ordered photo sets; use EXIF/GPS neighbours when GPS exists; use a learned global descriptor (NetVLAD/MegaLoc-style) instead of BoW for better retrieval at the same k. The BoW similarity loop (sfm.py:697) is cheap.
-- **Cheaper FLANN**: checks=48 → 16 cut one knnSearch from 0.379 s to 0.157 s (about 2.4×) in the micro-benchmark. Some true neighbours are missed, so the quality effect must be measured.
-- **Wide-angle features** cost about 10× per photo in extraction and add several descriptions per spot, which makes matching slower too. The code already limits them to small sets and retries.
+### 3.1 The PC and what it means
+- **Intel Core i5-7500**: 4 cores, 4 threads, 3.4–3.8 GHz, AVX2 but no AVX-512. About 16 GB RAM, SSD, Intel HD 630 integrated graphics only. **Treat the GPU as unavailable**: every recommendation below works on the CPU. OpenCL on the HD 630 is at most an optional experiment.
+- **Parallelism today**: feature extraction uses `min(6, cpu_count)` threads (sfm.py:543) and matching `min(8, cpu_count)` (sfm.py:951). On this PC `cpu_count` is 4, so both pools use 4 threads. The oversubscription comes from **nested threading**: OpenCV's own pool (default = number of cores) runs inside each worker, and NumPy's OpenBLAS does the same for matrix work. That can put up to 4 × 4 threads on 4 cores, which costs time in scheduling and cache misses.
+- **What to set on this PC**:
+  - Pool size **4** for CPU-bound OpenCV work, **3** if the user wants the PC responsive (leave one core for Streamlit and the browser).
+  - `cv2.setNumThreads(1)` inside pool workers, and `cv2.setNumThreads(4)` for single-threaded stages such as BA and dense stereo, so OpenCV can use all cores there.
+  - `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4` (set before NumPy is imported, e.g. at the top of `app.py` and `align.py`), and 1 inside pool workers.
+  - **Keep a thread pool of 4** for matching, with OpenCV's internal threads set to 1 inside the workers. A process pool of 4 was measured slower than 4 threads on the box (63.6 s vs 41.5 s, partly because workers rebuilt FLANN indexes) and verified 181 pairs instead of 183. Revisit processes only if profiling on the i5-7500 shows threads waiting on the GIL.
+  - Use NumPy/OpenCV wheels built with AVX2 dispatch (the default PyPI wheels do). No AVX-512 is needed.
 
-### (c) Approximate BA
-- Local windowed BA already exists (new photo + 8 neighbours, max 6,000 points, sfm.py:2462-2463). Global BA frequency is already thinned (every max(5, n/5) photos, sfm.py:2466). The final BA was already cut from 2×80 to 1×40 iterations (commit 756791d).
-- Remaining BA cost is in the implementation: `evaluate` loops over photos calling `cv2.projectPoints`, and the Schur assembly loops over photo pairs in Python (sfm.py:2080-2083). Vectorising or moving the hot loops to C++/numba, or using Ceres (sparse Schur, optionally with an iterative Schur/PCG solver for large problems), is the lever.
-- **GPU BA** (Ceres CUDA dense/sparse backends, cuDSS, or dedicated GPU BA such as in GLOMAP/FastMap) helps large problems. It needs a GPU and a CPU fallback.
+### 3.2 Time budget per stage (estimates, i5-7500, line-up only, dense cloud separate)
 
-### (d) Hierarchical approaches
-- **Divide and conquer**: split a large set into overlapping clusters (by sequence or retrieval), reconstruct each cluster in parallel, then merge on shared photos with a similarity transform and a final global BA. Bhowmick et al., "Divide and Conquer: Efficient Large-Scale Structure from Motion Using Graph Partitioning" (ACCV 2014) and later hierarchical SfM work report near-linear scaling. Alignner already solves leftover photos as parts and joins them (`src/rescue_parts.py`, `src/join_parts.py`), so a merge step partly exists.
-- **Coarse to fine / keyframes**: align every k-th frame (or a retrieval-selected subset) first, then register the skipped frames by PnP against the model with only local BA. For video this can cut growth and BA work several-fold. Risk: drift between keyframes if the subset is too sparse.
+"Before" assumes today's defaults: Normal preset, sequential + retrieval pairs above 60 photos, no wide-angle retry. "After" assumes Phase 1 + Phase 2 of the roadmap below. These are **estimates** built from the measured 24-photo shares, the measured per-pair costs and the code's scaling. They are not measurements on this PC.
 
-### (e) GPU-optional acceleration with CPU fallback
-- Detect CUDA (torch) or OpenCL at start. Use GPU SIFT/matching/BA when present, otherwise the current CPU path. Keep results deterministic, which the code currently guarantees with per-pair RNG seeds (sfm.py:933). GPU paths must be checked against that.
+| Stage | 300 photos before | 300 photos after | 500 photos before | 500 photos after |
+|---|---|---|---|---|
+| Decode + features (extraction) | 2–4 min | 1–2 min | 3–6 min | 1.5–3 min |
+| Pair selection / retrieval | 0.5–1 min | 0.5 min | 1–2 min | 0.5–1 min |
+| **Matching + verification + guided** | **35–70 min** | **5–10 min** | **60–120 min** | **8–15 min** |
+| Loop check + tracks | 3–8 min | 1–2 min | 6–15 min | 1–3 min |
+| Focal search (only without EXIF) | 1–3 min | 0.5–1 min | 1–3 min | 0.5–1 min |
+| **Growth + BA + cross-check** | **20–60 min** | **3–6 min** | **45–150 min** | **4–8 min** |
+| Rescue (if photos are left out) | 5–20 min | 2–5 min | 5–30 min | 2–6 min |
+| Final BA, export | 2–5 min | 1–2 min | 3–8 min | 1–2 min |
+| **Total line-up** | **about 1–2.5 h** | **about 12–25 min** | **about 2–5 h** | **about 17–35 min** |
+| Dense cloud (separate, optional) | 20–60 min | 5–15 min | 30–90 min | 8–20 min |
 
-### (f) Other algorithmic wins
-- **Skip the focal search when it is not needed**, or make it cheaper: 6 partial reconstructions took 20 % of the 24-photo run. Use 3 coarse guesses and then a refinement, stop early when one guess clearly fits, or estimate the focal length from the fundamental/essential decomposition.
-- **Loop check**: vectorise the rotation-angle computations (sfm.py:1038, 1058) and skip the 9 lens-scale retries when the focal length is known from EXIF.
-- **Cross-check caching**: `register_next` builds a new `CrossCheck` for each candidate photo (sfm.py:1547). Build it once per growth step and update it incrementally. Limit comparisons to nearby cameras.
-- **Correspondence collection**: `register_next` rescans every track in Python for every photo (sfm.py:1493). Keep an index from photo to its tracks.
-- **Triangulation**: `np.vectorize` lookups (sfm.py:1809-1811) are Python loops. Replace them with array indexing.
-- **Track building**: Python union-find loop over every match (sfm.py:1117 onwards). Small now (2 %), but it grows with matches.
-- **Dense**: run reference photos in a thread or process pool (dense.py:548). Use the Preview detail level for drafts.
-- **Caching**: save features and verified pairs per photo set (hash of file contents + settings) so re-runs, retries and parameter changes skip extraction and matching.
+**When minutes are realistic.** The "after" numbers assume:
+- **Ordered capture** (video frames or photos taken while walking around), so sequential neighbours carry most true pairs.
+- **No wide-angle retry** of the whole set. A retry re-extracts affine features at about 10× the cost per photo and matches again.
+- Reduced features (about 6–8k per photo at about 1600 px).
+- EXIF focal length present helps a little (saves the focal search, 1–3 min).
 
-## 4. Ranked recommendations
+Unordered photo dumps with many look-alike views need more retrieval pairs, and hard sets that trigger rescue or the wide-angle retry can take 1.5–2× the "after" time. For those, 500 photos may land at 30–50 min rather than under 20. Getting every case under 20 min needs the Phase 3 items.
 
-Speedups are for the affected stage unless stated. "End-to-end" means the whole line-up. Estimates are reasoned from the measurements above and the cited sources. None of these changes has been implemented or benchmarked yet.
+### 3.3 Peak RAM budget (estimates)
+Target: **peak under 8 GB**, hard ceiling 10 GB, leaving room for Windows, the browser and Streamlit.
 
-| # | Recommendation | Stage | Where | Expected speedup | Quality risk | Effort |
-|---|---|---|---|---|---|---|
-| 1 | **Quick win.** Cheaper focal search when there is no EXIF: 3 coarse guesses + refine, early stop, or focal from two-view geometry | Focal search | sfm.py:1340-1380, 2369 | Focal search 2–3×; about 10–15 % end-to-end on sets without EXIF (it was 20 % of the 24-photo run). No change when EXIF exists | Medium: a wrong focal bends the model. Keep the existing "best fitting lens" choice (sfm.py:1382) | Small–medium |
-| 2 | **Quick win.** Lower FLANN `checks` (48/64 → 24–32), adaptively higher for pairs with few matches | Matching | sfm.py:710, 715, 722, 733, 758 | knnSearch about 1.4–2× (measured 0.379 → 0.275 s at 32); matching stage about 1.3–1.6×; roughly 15–25 % end-to-end on small sets | Low–medium: slightly fewer matches. Verify inlier counts | Small |
-| 3 | **Quick win.** Vectorise loop check and skip lens-scale retries when the focal is known; cache the cross-check in `register_next` | Loop check, growth | sfm.py:1038, 1058, 985-993; sfm.py:1547 | Loop check 3–5× (it was 14 % of the run); cross-check overhead shrinks as n grows | Very low if numerically identical | Small |
-| 4 | Prune pairs for densely overlapping sets: smaller retrieval k (20 → 10) and sequential window (12 → 6–8) when neighbours already overlap well; use GPS neighbours when GPS exists | Pair selection | sfm.py:646-661, app.py:80-81 | Up to about 2× fewer pairs, so up to about 2× on matching for large sets. Lowering the exhaustive limit alone saves little: at 60 photos exhaustive is 1,770 pairs, and sequential + retrieval is up to about 1,900 before de-duplication | Medium: missed loop closures can split the model | Small |
-| 5 | Cache features and verified pairs on disk between runs | Features, matching | sfm.py:537, 885 | Re-runs and retries: matching + extraction → near zero | None | Small–medium |
-| 6 | Parallelise dense stereo over reference photos | Dense | dense.py:548 | Up to about 4–6× on 8 cores | None if results are merged in order | Small–medium |
-| 7 | Speed up BA internals: vectorise `evaluate`, batch Schur assembly, index-based triangulation lookups | BA, triangulation | sfm.py:1938-1960, 2062, 2080-2083, 1809-1811 | BA 1.5–3×; growth stage about 1.3–2× | None if identical | Medium |
-| 8 | Multiprocessing for pair matching on many-core CPUs | Matching | sfm.py:951-958 | Up to about 1.5–2× on matching where the GIL limits threads | None (seeds are per pair) | Medium |
-| 9 | Incremental indexes for growth: photo→tracks map, cross-check limited to neighbours | Growth | sfm.py:1493-1496, 1547; cross_check.py:117-129 | Matters for 200+ photos: growth from ~O(n²) towards ~O(n log n) | None | Medium |
-| 10 | Keyframe-first reconstruction for video: solve every k-th frame, register the rest by PnP + local BA | Growth / BA | sfm.py:2450 | 2–4× on growth for dense video | Medium: drift, weaker tracks | Medium–large |
-| 11 | Global SfM (GLOMAP-style rotation + translation averaging, one final BA) as an alternative mapper | Mapping | new module beside sfm.py:2450 | GLOMAP reports "orders of magnitude" faster mapping than incremental COLMAP on large sets, with similar accuracy (https://arxiv.org/abs/2407.20219). The gain applies to the mapping part, not matching | Medium: global methods are weaker on small or poorly connected sets | Large |
-| 12 | Hierarchical divide-and-conquer SfM with parallel clusters and merging | Mapping | reuse join logic in src/rescue_parts.py, src/join_parts.py | Near-linear scaling; large sets from hours to minutes when combined with pair pruning | Medium: merge errors at cluster borders | Large |
-| 13 | GPU-optional SIFT/matching (batched GEMM or FAISS) and GPU BA, with CPU fallback | Features, matching, BA | sfm.py:885-963, 1837 | Matching several times faster on a GPU; no gain on CPU-only machines like this box | Low–medium (determinism) | Large |
-| 14 | Learned features + LightGlue as an optional rescue matcher for failed pairs | Matching / rescue | src/rescue.py | Better placement of hard photos; on CPU likely slower per pair | Low if used only as fallback; adds torch | Large |
-| 15 | ORB as a fast Preview option; make ORB matching threaded | Features / matching | sfm.py:334, 887-895 | Extraction 4–7× faster, but extraction is about 3 % | Medium–high: weaker matches | Small |
+| Item | Today, 500 photos, 16k features | After, 500 photos, 8k features, compact |
+|---|---|---|
+| Descriptors | up to 2 GB float, or about 1 GB as bytes (compact mode, sfm.py:2210-2224) | about 0.5 GB bytes; older photos memory-mapped from SSD |
+| FLANN indexes | up to 2 GB held up front, or 1 GB of recent ones (sfm.py:664-667) | about 0.5–1 GB, built on demand, least-recently-used eviction |
+| Verified pair matches | hundreds of MB | store as int32, spill to SSD |
+| BA workspace | about 1.5 GB at the 600k-observation cap | about 1 GB with a 400k cap on this PC |
+| Images | decoded one at a time per worker | same, at most 4 at once |
+| **Peak** | about 5–8 GB | **about 3–5 GB** |
 
-### Top 3 quick wins
-1. **Cheaper focal search for photos without EXIF** (video frames): about 10–15 % end-to-end on such sets.
-2. **Lower FLANN checks**: about 15–25 % end-to-end on small and medium sets, with a quality check on inlier counts.
-3. **Vectorised loop check and cached cross-check**: about 10 % end-to-end on the measured scene, more on sets where the loop check retries lens scales.
+## 4. Scaling argument: why 500 photos can go from hours to minutes (estimates)
 
-Together these plausibly cut 30–40 % with little quality risk. Reaching "hours to minutes" on sets of 500+ photos needs the medium and big bets: pair pruning, multiprocessing or GPU matching, cached cross-checks, and hierarchical or global mapping.
+**Pair count.**
+- Today, N ≤ 60: every pair, N(N−1)/2. N > 60: up to 12N sequential + 20N retrieval pairs, so up to about 32N before overlap.
+- Measured at 40 photos: exhaustive 780; sequential 12 + retrieval 20 = 688; sequential 6 + retrieval 10 = 466.
+- At 300 photos today: up to about 9,600 pairs. At 500: up to about 16,000.
+- After, for ordered capture: sequential window 6 (about 6N) + retrieval 8 (about 8N), so up to about 14N. At 500 photos that is up to about 7,000 pairs, roughly **half**.
+- Keyframe-first matching: match fully only among about N/3 keyframes plus each non-keyframe to its 2–4 nearest keyframes. Pairs ≈ (N/3)·14/3 + 3N ≈ 4.5N, about **7× fewer** than 32N. At 500 photos, about 2,300 pairs.
 
-## 5. Phased roadmap
+**Cost per pair.**
+- Feature cap 16k → 8k roughly halves the FLANN search work (about 0.55–0.7×).
+- FLANN checks 48 → 24: measured **1.45× faster** per pair with 0.9 % fewer matches.
+- Guided matching only when a pair has few inliers: estimated 1.1–1.3× on the pair.
+- Turning off nested OpenCV threading: **measured 1.44× on matching with 4 threads** (59.7 s → 41.5 s). Processes did not beat threads in the measurement.
+- Combined: about **2.5–4× cheaper per pair**.
 
-**Phase 1: quick wins (days)**
-- Items 1, 2, 3, plus disk caching of features and pairs (5) and parallel dense stereo (6).
-- Benchmark protocol: the synthetic 24- and 80-photo scenes plus one real set of 100+ photos. Record per-stage time, placed photos, point count and mean reprojection error before and after each change. Run on an idle machine.
+**Matching total.** Pairs ×0.5 (pruning) or ×0.15 (keyframe matching), times ×0.25–0.4 per pair, gives about **5–12× less matching time**. That turns an estimated 60–120 min at 500 photos into about 8–15 min.
 
-**Phase 2: medium (1–3 weeks)**
-- BA and triangulation vectorisation (7), multiprocessing matching (8), incremental growth indexes (9), keyframe-first video mode (10), tuned retrieval k and sequential window.
+**Growth and BA cost.**
+- Today each newly placed photo rescans all tracks in Python to collect correspondences (sfm.py:1493-1496) and rebuilds the cross-check (sfm.py:1547), which compares against every placed photo (cross_check.py:117-129). Over N photos that is roughly O(N²) in tracks and photos.
+- A global BA runs about every N/5 photos, so about 5–10 times, and each costs more as the model grows. BA cost per solve grows roughly with observations, and observations grow with N × track length.
+- After: an index from photo to tracks makes correspondence lookup proportional to the photo's own tracks. The cross-check is built once per step and limited to nearby cameras. Keyframe-first growth places N/3 photos incrementally, and the rest are registered by PnP with local BA only. Global BA runs a fixed small number of times (for example 3–5, plus the final one) with a sparse Schur solve.
+- Growth then scales close to linearly with N. That turns an estimated 45–150 min into about 4–8 min at 500 photos.
 
-**Phase 3: big bets (weeks to months)**
-- Global SfM mapper (11), hierarchical divide-and-conquer (12), GPU-optional matching and BA with CPU fallback (13), learned matcher as rescue (14).
+**Bottom line (estimate).** About 2–5 h today becomes about 17–35 min after Phases 1–2 for ordered 500-photo sets on the i5-7500. Phase 1 alone (pair pruning, feature cap, FLANN checks, nested threading off, cached cross-check) should deliver most of the matching gain, roughly 2–5 h → 30–60 min.
 
-## 6. Not done / caveats
-- The 80-photo run and the dense-cloud timing did not finish in the time available. Large-set behaviour is estimated from the code.
-- Timings were taken on a shared box with a high load average, so absolute seconds are inflated.
-- No real photo set was available on the box. The synthetic scene is texture-rich and matches densely (183 of 276 pairs verified), so matching may be a larger share here than on sparse real sets.
-- No speedup was implemented or measured; all speedups are estimates.
+## 5. Findings on the requested topics, under the consumer-PC constraint
+
+- **(a) Faster features.** Extraction is only about 3 % of the 24-photo run, so replacing SIFT matters little. **Capping features at about 6–8k and downscaling to about 1600 px** matters because it makes every pair cheaper. ORB is faster to extract but its matching is single-threaded and weaker under viewpoint change; keep it for Preview. AKAZE is missing from the installed OpenCV 5.1 build. **SuperPoint/ALIKED/DISK + LightGlue: too slow on this CPU** for hundreds of photos, unless run on tiny thumbnails for retrieval. Not recommended.
+- **(b) Parallel matching and pair pruning.** Pair pruning is the biggest lever for large sets. Use sequential/temporal neighbours for video, EXIF time and GPS neighbours when present, and the existing bag-of-words retrieval with a smaller k, or a compact global descriptor from downsampled thumbnails. Keep 4 threads with nested OpenCV threading off. Batched GPU matching is not available on this PC.
+- **(c) Approximate BA.** Local windowed BA already exists (sfm.py:2462-2463), and global BA is already thinned (sfm.py:2466). The remaining cost is Python/NumPy overhead in `evaluate` and Schur assembly. Use sparse Schur; for large models an iterative PCG Schur solver avoids forming the dense camera matrix. Run global BA less often as N grows. GPU BA is not applicable here.
+- **(d) Hierarchical.** Keyframe-first reconstruction, then PnP for the rest, fits video well. Divide-and-conquer clusters reconstructed in parallel fit large unordered sets, and can reuse the part-joining code (`src/rescue_parts.py`, `src/join_parts.py`). With 4 cores, parallel clusters give at most about 3–4×, but the algorithmic reduction in BA work is larger.
+- **(e) GPU-optional acceleration.** Only as a future option behind a backend interface (see Auto-adaptation). On this PC the CPU path is the product.
+- **(f) Other wins.** Cheaper focal search without EXIF, vectorised loop check, cached cross-check, photo→track index, removing `np.vectorize` in triangulation (sfm.py:1809-1811), early-exit RANSAC, disk cache, memory-mapped features, parallel dense stereo with 4 workers.
+
+## 6. Re-ranked recommendations for the i5-7500 / 16 GB / no GPU
+
+Speedups are estimates for this PC unless marked measured. "End-to-end" means the whole line-up of a 300–500 photo set.
+
+| # | Recommendation | Stage | Where | Expected speedup on i5-7500 | RAM impact | Quality risk | Effort |
+|---|---|---|---|---|---|---|---|
+| 1 | **Pair pruning for ordered capture**: sequential window 12 → 6 for video/ordered sets, retrieval k 20 → 8–10, plus EXIF-time/GPS neighbours when present; keep more pairs only around photos that end up weakly linked | Pair selection | sfm.py:646-661, 673-700; app.py:80-81 | Up to about 2× fewer pairs (measured 688 → 466 at 40 photos for seq6+retr10); matching about 1.5–2×; end-to-end about 1.3–1.6× | Lower (fewer stored matches) | Medium: missed loop closures. Mitigate by adding retrieval pairs for weakly linked photos | Small |
+| 2 | **Cap features at about 6–8k per photo and downscale to about 1600 px** for sets over about 150 photos | Features, matching | sfm.py:274, 484, 2215-2224; app.py:66-76 | Per-pair cost about 0.55–0.7×; extraction about 1.5× faster (measured SIFT 0.66 → 0.42 s from 1920 to 1600 px) | About half the descriptor and index memory | Low–medium: fewer points on fine detail | Small |
+| 3 | **FLANN checks 48/64 → 24**, and skip guided matching when a pair already has many inliers | Matching | sfm.py:710, 715, 722, 733, 745, 758 | **Measured 1.45× per pair** at checks 24, same 22 verified pairs, −0.9 % matches | None | Low (measured small) | Small |
+| 4 | **Turn off nested threading**: `cv2.setNumThreads(1)` inside the 4 matching/feature workers, OpenCV and BLAS threads = 4 in single-threaded stages; keep threads rather than processes | Features, matching | sfm.py:543, 951; app.py / align.py startup | **Measured 1.44× on matching** with 4 workers (59.7 s → 41.5 s); processes were slower (63.6 s) | None | None for thread settings; process version changed verified pairs (181 vs 183) | Small |
+| 5 | **Cache the cross-check and index photo→tracks during growth**; limit cross-check comparisons to nearby cameras | Growth | sfm.py:1493-1496, 1547; cross_check.py:117-129 | Growth moves from about O(N²) towards O(N log N); large at 300–500 photos (estimated 2–5× on growth) | Small extra index | None if identical | Medium |
+| 6 | **Keyframe-first reconstruction**: align every 3rd frame (or a retrieval-chosen subset), then register the rest by PnP + local BA | Matching, growth, BA | sfm.py:646, 2450 | Matching pairs about 3–7× fewer; growth about 2–3×; end-to-end about 1.5–2.5× on video | Lower | Medium: drift if keyframes are too sparse; check overlap | Medium–large |
+| 7 | Early-exit two-view RANSAC: lower MAGSAC max iterations (10,000) and confidence for pairs with many matches; stop when the inlier ratio is clearly high | Verification | sfm.py:821 | Estimated 1.1–1.3× on matching for easy pairs | None | Low | Small |
+| 8 | Cheaper focal search without EXIF: 3 coarse guesses + refinement, early stop | Focal search | sfm.py:1340-1380 | Focal search 2–3×; 1–3 min saved on 300–500 photos without EXIF | None | Medium: wrong focal bends the model | Small–medium |
+| 9 | Vectorise the loop check; skip its lens-scale retries when the focal is known | Loop check | sfm.py:985-993, 1038, 1058 | Loop check 3–5×; a few minutes at 500 photos | None | Very low | Small |
+| 10 | BA: vectorise `evaluate`, batch Schur assembly, sparse/PCG Schur for large models, fewer global BA passes as N grows; index lookups instead of `np.vectorize` in triangulation | BA, triangulation | sfm.py:1938-1960, 2062, 2080-2083, 2466, 1809-1811 | BA 1.5–3× | Slightly lower | None if identical; fewer global passes: low–medium | Medium |
+| 11 | Disk cache of features and verified pairs; memory-mapped/streamed feature storage for big sets | Features, matching | sfm.py:537, 885 | Re-runs and retries skip extraction and matching; RAM capped | **Caps RAM** | None | Small–medium |
+| 12 | Parallel dense stereo with 4 workers, lower working resolution on this PC | Dense | dense.py:548 | Up to about 3–3.5× on dense | Bounded per worker | None if merged in order | Small–medium |
+| 13 | Global SfM (rotation averaging + translation estimation, GLOMAP-style) as an alternative mapper — **big bet** | Mapping | new module beside sfm.py:2450 | GLOMAP reports mapping "orders of magnitude" faster than incremental COLMAP on large sets (https://arxiv.org/abs/2407.20219); applies to mapping only | Similar | Medium on small or weakly connected sets | Large |
+| 14 | Divide-and-conquer clusters reconstructed in parallel (up to 4) and merged | Mapping | reuse src/rescue_parts.py, src/join_parts.py | Near-linear scaling for 500–1000 photos | Per-cluster RAM must be capped | Medium at cluster borders | Large |
+| 15 | ORB as Preview option; make ORB matching parallel | Features, matching | sfm.py:334, 887-895 | Extraction faster, but extraction is small | Lower | Medium–high | Small |
+| 16 | **Optional experiment only:** OpenCL on the Intel HD 630 for matching or dense stereo | Matching, dense | — | Unknown, likely small; iGPU shares system RAM | Uses shared RAM | Low | Medium |
+| 17 | **Not recommended on this PC:** SuperPoint/ALIKED/DISK + LightGlue, GPU SIFT, GPU BA | Matching, BA | — | Too slow on a CPU without a dedicated GPU, or needs hardware this PC lacks | High (torch) | — | Large |
+
+### Top 5 for this PC
+1. Pair pruning for ordered capture (window 6, retrieval k 8–10, EXIF/GPS neighbours).
+2. Feature cap about 6–8k at about 1600 px for large sets.
+3. FLANN checks 24 and guided matching only when needed (measured 1.45× per pair).
+4. Turn off nested OpenCV/BLAS threading inside the 4 worker threads (measured 1.44× on matching).
+5. Cached cross-check and photo→tracks index during growth.
+
+## 7. Auto-adaptation
+
+Goal: Alignner detects the hardware once at startup and chooses speed/quality settings automatically, from this i5-7500 with integrated graphics to a future PC with a dedicated GPU, without later code changes.
+
+### 7.1 What to detect and how
+All probes run once, are cached to `~/.alignner/hardware.json` (keyed by a hash of CPU model, core count, RAM and GPU names), and fall back to safe defaults if they fail.
+
+| Probe | How in Python | Fallback |
+|---|---|---|
+| Logical CPUs | `os.cpu_count()` | 2 |
+| Physical cores | `psutil.cpu_count(logical=False)` if psutil is installed; else Linux `/sys/devices/system/cpu/*/topology/core_id`, Windows `GetLogicalProcessorInformation`; else logical/1 | logical count |
+| Total and available RAM | `src/room.py:7` `free_gb` for available; total from `os.sysconf` (Linux) or `GlobalMemoryStatusEx` (Windows) | assume 8 GB total, 4 GB available |
+| CPU flags (AVX2) | Linux `/proc/cpuinfo` flags; Windows `IsProcessorFeaturePresent` | assume SSE4 only |
+| OpenCL | `cv2.ocl.haveOpenCL()`, `cv2.ocl.Device.getDefault()` name/type | treat as none |
+| CUDA | `cv2.cuda.getCudaEnabledDeviceCount()` (0 in normal pip wheels), or `torch.cuda.is_available()` only if torch is already installed | none |
+| VRAM | from the CUDA/OpenCL device info when present | 0 |
+| Free disk and SSD | `shutil.disk_usage(workdir)`; SSD detection is optional | assume enough disk, do not cache if unknown |
+
+On this PC the probes should report: 4 physical / 4 logical cores, about 16 GB RAM, AVX2, no CUDA, OpenCL possibly available on the HD 630 but ignored by default.
+
+### 7.2 Capability → profile
+Tier is chosen from cores, RAM and GPU. Settings are then scaled by dataset size (photo count, resolution, video vs stills).
+
+| Setting | **Low** (≤2 cores or ≤8 GB) | **Standard: i5-7500, 4 cores, 16 GB, no GPU** | **High** (8+ cores, 32 GB) | **GPU** (dedicated GPU ≥4 GB, optional backend installed) |
+|---|---|---|---|---|
+| Workers | 2 threads | **4 threads, OpenCV threads 1 inside workers** (3 if "keep PC responsive") | 6–8 threads | GPU batches; CPU processes as fallback |
+| `cv2` threads in workers / outside | 1 / 2 | **1 / 4** | 1 / 8 | as CPU fallback |
+| BLAS/OMP threads | 2 | **4** | 8 | as CPU fallback |
+| Features per photo | 4–6k | **8k above 150 photos, 16k below** | 16k | 16k |
+| Feature image long side | 1200–1400 px | **1600 px above 150 photos, 2400 px below** | 2400 px | 2400 px |
+| Matcher | RootSIFT + FLANN checks 24 | **RootSIFT + FLANN checks 24** | RootSIFT + FLANN checks 32 | optional GPU brute-force/ANN, CPU fallback |
+| Pair selection | seq window 5 + retrieval 6 | **video/ordered: window 6 + retrieval 8; unordered: window 12 + retrieval 12; + EXIF/GPS neighbours** | window 12 + retrieval 15 | same, larger k allowed |
+| Reconstruction | keyframe-first for video | **keyframe-first for video above 150 frames; incremental otherwise** | incremental or global | global mapper optional |
+| BA | local window 6, global every ~N/3 | **local window 8, global every max(5, N/5), at most ~6 global passes** | window 10 | GPU BA optional |
+| Dense resolution | 700 px | **1000 px, 4 workers** | 1600 px | GPU optional |
+| RAM caps | 3 GB | **feature memory 1.5 GB, index memory 1.5 GB, BA 400k observations, peak target < 8 GB** | larger | larger |
+
+Dataset scaling rules:
+- Above 150 photos, apply the feature cap and downscale.
+- Above 300 photos, enable keyframe-first for video.
+- Stills in unknown order rely on retrieval; keep retrieval k higher (12) unless GPS/EXIF time is present.
+- Very large photos (4K+) are downscaled to the profile's long side anyway.
+
+### 7.3 Pluggable backends
+One interface per stage, chosen at runtime:
+- `FeatureBackend.extract(image) -> keypoints, descriptors`
+- `MatchBackend.match(desc_i, desc_j) -> matches`
+- `BABackend.solve(problem) -> result`
+
+Implementations: `CpuSift`, `CpuFlann` (default); optional `OpenClMatch`, `CudaSift`, `CudaBA`. The selector tries the best backend the profile allows. On an exception, an out-of-memory error, or a missing library, it logs the reason and reruns that stage on the CPU backend. A future GPU is then used as soon as a backend is installed, without changing the pipeline code.
+
+### 7.4 Calibration and mid-run adaptation
+- **Self-benchmark (optional, a few seconds)**: extract features on 2 downscaled sample photos and match 3 pairs with 1, 2 and 4 workers. Store the measured throughput and pick the worker count that is fastest. Also time one small matrix product to see BLAS threading effects.
+- **Mid-run**: before each stage and every few seconds inside matching, read available RAM (`free_gb`). If available RAM drops below about 2 GB, shrink the FLANN index cache, spill matches to SSD, lower the BA observation cap, or reduce dense resolution. Log every change.
+
+### 7.5 User override and logging
+- Precedence: CLI flag (`align.py --profile low|standard|high|gpu|auto`, `--workers N`) > environment variable `ALIGNNER_PROFILE` > sidebar preset > automatic choice.
+- The existing sidebar presets (Preview / Normal / High detail, app.py:66-68) stay as quality choices on top of the hardware profile.
+- Log one line at start, and put it in the reconstruction log: `profile=standard cpu=i5-7500 cores=4 ram=16GB gpu=none workers=4 features=8000 side=1600 checks=24 pairs=seq6+retr8`.
+
+### 7.6 Where it hooks in
+- New module `src/hardware_profile.py`.
+- Startup: top of `app.py` and `align.py`, before NumPy is imported, to set BLAS/OMP thread environment variables.
+- `IncrementalSfM.__init__` (sfm.py:270): take defaults from the profile (features, `feature_max_side`, window, retrieval k).
+- Worker counts: sfm.py:543, 951, 1030, 1368; rescue.py:214.
+- Memory caps: `feature_memory` sfm.py:2213, `index_memory` sfm.py:664-667, `ba_max_obs` sfm.py:670.
+- Dense: `densify` dense.py:523 and the detail presets app.py:2828.
+
+### 7.7 Module sketch
+```python
+# src/hardware_profile.py
+import os, json, shutil, hashlib
+from dataclasses import dataclass, asdict
+
+@dataclass
+class Hardware:
+    physical_cores: int = 2
+    logical_cores: int = 2
+    ram_gb: float = 8.0
+    avail_gb: float = 4.0
+    avx2: bool = False
+    cuda_devices: int = 0
+    opencl: bool = False
+    vram_gb: float = 0.0
+    free_disk_gb: float = 0.0
+
+@dataclass
+class Profile:
+    name: str
+    workers: int
+    cv2_threads_outside: int
+    blas_threads: int
+    max_features: int
+    feature_max_side: int
+    flann_checks: int
+    seq_window: int
+    retrieval_k: int
+    keyframe_first: bool
+    ba_max_obs: int
+    dense_side: int
+    backend: str = "cpu"
+
+def detect() -> Hardware:
+    hw = Hardware()
+    try: hw.logical_cores = os.cpu_count() or 2
+    except Exception: pass
+    hw.physical_cores = _physical_cores() or hw.logical_cores   # psutil / sysfs / WinAPI, guarded
+    hw.ram_gb, hw.avail_gb = _memory_gb()                        # guarded, defaults above
+    hw.avx2 = _cpu_has("avx2")
+    hw.cuda_devices = _cuda_count()                              # cv2.cuda or torch if present, else 0
+    hw.opencl = _opencl()                                        # cv2.ocl.haveOpenCL(), guarded
+    try: hw.free_disk_gb = shutil.disk_usage(os.path.expanduser("~")).free / 1e9
+    except Exception: pass
+    return hw
+
+def choose(hw: Hardware, n_photos: int, video: bool, override: str | None = None) -> Profile:
+    override = override or os.environ.get("ALIGNNER_PROFILE")
+    if hw.cuda_devices and hw.vram_gb >= 4: tier = "gpu"
+    elif hw.physical_cores >= 8 and hw.ram_gb >= 24: tier = "high"
+    elif hw.physical_cores <= 2 or hw.ram_gb <= 8: tier = "low"
+    else: tier = "standard"
+    tier = override if override in {"low", "standard", "high", "gpu"} else tier
+    p = PROFILES[tier](hw)
+    if n_photos > 150:
+        p.max_features = min(p.max_features, 8000); p.feature_max_side = min(p.feature_max_side, 1600)
+    if video: p.seq_window = min(p.seq_window, 6); p.retrieval_k = min(p.retrieval_k, 8)
+    if video and n_photos > 150: p.keyframe_first = True
+    return p
+
+def apply_runtime(p: Profile) -> None:
+    import cv2
+    cv2.setNumThreads(p.cv2_threads_outside)
+```
+
+### 7.8 Tests to add
+- Probe fallbacks: monkeypatch each probe to raise, and check `detect()` returns defaults without crashing.
+- Tier choice: fake hardware for 2 cores/8 GB → low; 4 cores/16 GB/no GPU → standard; 8 cores/32 GB → high; CUDA with 6 GB → gpu.
+- i5-7500 profile: workers 4, features 8000 and side 1600 above 150 photos, checks 24, video window 6 and retrieval 8.
+- Overrides: env var and CLI beat automatic choice; invalid values are ignored.
+- Backend fallback: a fake GPU backend that raises or throws MemoryError falls back to CPU and logs it.
+- Cache: second call reads `hardware.json`; a changed hardware key invalidates it.
+- Determinism: results with 4 workers equal results with 1 worker on the synthetic scene.
+
+## 8. Phased roadmap (revised so Phase 1 gives the biggest share of the gain)
+
+**Phase 1 — biggest share, days to about 2 weeks, CPU only**
+- Pair pruning for ordered capture (#1), feature cap and downscale (#2), FLANN checks 24 and conditional guided matching (#3), nested threading off in the 4 worker threads (#4), cached cross-check and photo→tracks index (#5).
+- Minimal hardware profile: detect cores and RAM, set workers = min(4, cores) on this class of PC, set thread limits, log the profile.
+- Expected (estimate): 500 ordered photos from about 2–5 h to about 30–60 min.
+
+**Phase 2 — medium, 2–6 weeks**
+- Keyframe-first reconstruction for video (#6), early-exit RANSAC (#7), cheaper focal search (#8), vectorised loop check (#9), BA improvements (#10), disk cache and memory-mapped features (#11), parallel dense (#12).
+- Full auto-adaptation: tiers, dataset scaling, overrides, calibration, mid-run RAM monitor.
+- Expected (estimate): about 17–35 min for 500 ordered photos; 30–50 min for hard or unordered sets.
+
+**Phase 3 — big bets, months**
+- Global SfM mapper (#13), divide-and-conquer clusters (#14), backend interface with optional OpenCL/CUDA implementations that fall back to CPU (#16). Learned matchers stay out unless a dedicated GPU is present (#17).
+- Expected: large unordered sets and 1000-photo sets into the minutes range.
+
+**Benchmark protocol.** Run on the i5-7500 itself, idle: synthetic 24, 80 and, if time allows, 300 photos; one real ordered set of 300–500 photos; one unordered set. Record per-stage time, peak RAM, placed photos, points, mean reprojection error, and compare with the current version.
+
+## 9. Not done / caveats
+- Nothing was measured on an i5-7500. The box has 8 cores and was heavily loaded; two runs were killed by out-of-memory events on the shared box.
+- The 80-photo full run, the dense timing, and the count of verified pairs kept after pruning did not complete. The threads-vs-processes comparison ran on the 8-core box, not on an i5-7500.
+- All 300/500-photo runtimes, RAM figures and speedups are estimates unless marked measured.
+- No speed change was implemented.
