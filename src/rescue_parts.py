@@ -3,7 +3,7 @@ against all its neighbours at once, and leftover photos solved as a part and joi
 from __future__ import annotations
 
 import os
-from concurrent.futures import ThreadPoolExecutor
+from .cpu_threads import WorkerPool as ThreadPoolExecutor
 from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 

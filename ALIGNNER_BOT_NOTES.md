@@ -1,0 +1,695 @@
+# Custom splat trainer/renderer for Alignner
+
+Research and design notes for a Gaussian-splat trainer and renderer that is faster than Brush and gives stronger, more visible results, while staying compatible with Alignner's COLMAP export and dense cloud.
+Repo inspected: \`MalvinMakhuthe13/alignner\` at commit \`5135097\` (2026-12-29 09:58 SAST). Brush inspected: \`ArthurBrussee/brush\` main at \`f0c682c\` (2026-12-22 16:24 SAST).
+Nothing was committed or pushed. This file did not exist before these notes were written.
+
+Rules used below: every benchmark number has a source link. Numbers marked **estimate** are my own projections and have not been measured. "Unknown" means I found no published figure.
+
+---
+
+## 1. What Alignner produces and how it drives Brush
+
+### 1.1 Stack and limits
+- **Python + Streamlit**, CPU only, no AI and no GPU for alignment (README "What it does", "Current limitations"). Dependencies are in \`requirements.txt\`: opencv-python-headless, numpy, streamlit, plotly, pillow, scipy, scikit-image, cryptography. CI runs on Python 3.11 (\`.github/workflows/tests.yml\`).
+- README limitations: "a few minutes for ~50 photos; large sets (500+) are slow". The only camera model is **SIMPLE_RADIAL**, and fisheye is not supported.
+- The target machines are ordinary Windows PCs (the one-line installer in the README), plus macOS and Linux. That means **NVIDIA, AMD and Intel GPUs, and machines with no usable GPU**. This matters for the choice of backend.
+- GPU work is handed to Brush, which runs on the computer's graphics through WebGPU/wgpu and so covers AMD, Intel and NVIDIA (Brush README).
+
+### 1.2 COLMAP export: \`src/sfm.py::export_colmap\` (lines ~2541–2736)
+Layout written:
+\`\`\`
+out/images/…                 original photos, or undistorted copies
+out/masks/<stem>.png         optional; white = use, black = ignore (Brush reads this)
+out/sparse/0/cameras.{bin,txt}
+out/sparse/0/images.{bin,txt}
+out/sparse/0/points3D.{bin,txt}
+out/sparse_points.ply        ASCII xyz + rgb of the sparse points only
+out/dense_points.ply         optional, binary
+out/brush_points.ply         optional, binary
+\`\`\`
+- **Both binary and text** COLMAP models are written.
+- **Camera model is always PINHOLE** (binary model id 1; text \`PINHOLE fx fy cx cy\`), with fx = fy.
+- **Undistortion:** if \`|k1| + |k2| > 0.005\` (\`undistort_threshold\`), the images are undistorted with \`cv2.undistort\`. They are then **cropped to the largest fully valid rectangle** (\`_inner_rect\`), because trainers treat the black undistortion borders as real pixels and grow junk there. The principal point is shifted by the crop.
+- \`images.txt/bin\` hold the full 2D↔3D tracks for the sparse points.
+- **Dense or Brush-ready points are appended to points3D** through \`extra_points=(points, colors)\`. They get empty tracks (track length 0) and error 1.0. So the starting cloud a trainer sees is \`sparse/0/points3D\`.
+- **Colour/exposure evening** (\`src/color.py::estimate_color_correction\`) applies a per-photo RGB gain and offset to the exported images. It is on by default in the app (\`app.py\` ~2940, toggle "Even out exposure & colour between photos") and is skipped when the gain spread p90 is under 0.02.
+- Other export options: object cut-outs with a transparent background, and "Fill the side nobody filmed", which adds mirrored cameras (\`src/complete.py\`).
+
+### 1.3 Dense cloud output: \`src/dense.py\`
+- \`DenseCloud\` (lines 30–37) holds \`points (N,3) float32\`, \`colors (N,3) uint8\` and \`support (N,)\`, which counts how many stereo pairs saw the point.
+- \`write_ply\` (lines 624–633) writes a **binary little-endian PLY with only \`x y z red green blue\`. There are no normals**, even though \`estimate_normals\` (PCA, line 754) exists internally. Normals would have to be recomputed or exported for a splat initialiser.
+- Pipeline (\`densify\`, line 523): plane-sweep stereo depth per photo, then multi-view fusion (a point needs ≥ \`min_views\` other pairs to agree), voxel thinning, and photometric refinement along the normal (\`refine_points\`). **Per-view depth maps exist inside this pipeline but are not written to disk.** They could feed depth supervision.
+- \`brush_cloud\` (line 705) builds the **"Brush-ready"** cloud. It takes the dense surface, adds reliable sparse points (seen 3+ times) only where the dense cloud has gaps, removes outliers, thins to an even spacing for a target count (100k–800k, default 300k) and fills small holes (\`fill_small_gaps\`).
+- Export choices in \`app.py\` ~2985–3012: **Brush-ready (default)**, **Everything** (sparse + full dense), or **Sparse only**. \`dense_points.ply\` is written whenever a dense cloud exists. \`align.py --dense --brush N\` does the same from the command line.
+- Note: \`src/video_splat.py\` ~195 calls \`brush_cloud(rec, None, …)\`, so the video → splat path builds its Brush-ready cloud **without the dense cloud**. Worth checking.
+
+### 1.4 How Brush is invoked: \`src/brush_run.py\`, \`src/brush_job.py\`, \`src/pc_guard.py\`
+- Brush is found through \`ALIGNNER_BRUSH\`, saved settings, PATH, or \`~/.alignner/brush\` ("Get Brush" downloads a release). Binary names tried: \`brush_app\`, \`brush\`, \`brush-app\`, \`brush-cli\`.
+- Flags are **discovered from \`brush --help\`** (\`inspect\`, \`options\`), because Brush 0.3 uses \`--total-steps\` and newer builds use \`--total-train-iters\`.
+- Base command (\`build_command\`, ~380):
+  \`brush <run>/data --total-train-iters <steps> --export-path <run>/exports --export-name export_{iter}.ply --export-every <steps/10> [--max-resolution 1920] [--eval-split-every 8 --eval-every <steps>]\`
+  Optional: \`--with-viewer\`, \`--max-splats <ceiling>\`, and any user overrides from "Set every Brush setting myself".
+- **Staging** (\`stage\`, ~263): Brush gets a copy of \`images/\`, \`sparse/\` and \`masks/\` only. Loose PLYs are left out because Brush starts from a PLY in the folder if it finds one: \`init.ply\` first, otherwise the last PLY by name (Brush \`crates/brush-dataset/src/formats/mod.rs\` ~91–101). Without a PLY it starts from \`sparse/0/points3D\`, which already holds the chosen starting cloud. So **Brush-ready points reach Brush through points3D**.
+- **"Start from Alignner's own splats"** (default on, \`app.py\` ~1988): \`start_from_splats\` thins \`alignner_splats.ply\` from ⑥ to 80k splats, sampled by opacity and grown to cover the same area, and writes it as \`start.ply\`. This is already a **dense-seeded / splat-seeded hybrid**.
+- **Small photos first** (\`small_to_large\`, \`PARTS = ((0.25, .20), (0.5, .30), (1.0, .50))\`, minimum 160 px): training runs in 3 parts at ¼, ½ and full resolution. Each part resumes the previous one with \`--start-iter\`, and the position and scale learning rates are re-based to follow the planned schedule (\`resume_args\`). This is a coarse-to-fine schedule like DashGaussian's, done outside Brush by restarting the process. Each restart reloads the dataset and recompiles or re-tunes kernels, which costs some time (not measured).
+- Defaults in the UI: steps 30,000 (quick picks 5k / 30k / 50k), max resolution 1920 (choices 960–3840), grow on, clean afterwards on, hold-out scoring off.
+- **Guards** (\`src/pc_guard.py\`): Brush runs at below-normal priority. On NVIDIA it pauses above a chosen temperature (default 85 °C, \`HOT\`) and resumes 10 °C cooler. \`--max-splats\` is capped from GPU memory: \`free_GB_after_1.5 × 500k\`, clamped to 300k–10M. Pause and Stop are supported, and Stop keeps the last complete export (\`_whole\`).
+- **After training** (\`brush_job.finish\`): optional ⑦ clean-up (\`src/splat_clean.py\`: needle trimming, halo shrinking, haze and floater removal), then side-by-side pictures. The live view converts PLY to the 32-byte \`.splat\` format, limited to 250k splats (\`src/splat_live.py\`).
+- Resume ("carry on training") uses \`init.ply\` plus \`--start-iter\`.
+
+### 1.5 Alignner already has its own CPU splat maker (⑥)
+- \`src/splat_make.py\`: every dense point becomes a **flat disc on the surface**. The normal comes from PCA of the neighbours and the radius from neighbour spacing (overlap 0.65). Colour is solved from the training photos with depth-tested visibility. It writes a standard 3DGS PLY (x y z nx ny nz f_dc opacity scale rot, plus optional f_rest).
+- \`src/splat_polish.py\`: a **NumPy CPU differentiable splat optimiser** (Adam on colour, opacity, size, position, rotation and SH1; L1+SSIM; densify/prune). Profiles in \`app.py\` 3112–3118: Quick preview 0 steps, Balanced 300, High quality 1000, Photo finish 800 at width 640, Maximum 1800. The comment says Photo finish takes "~1.5 h on a laptop".
+- \`src/splat_eval.py\` / \`score_splats.py\`: a CPU EWA rasteriser with SH up to degree 3. It scores **every 8th photo held out** with PSNR, SSIM, covered PSNR and coverage, at width 640 by default. **No LPIPS.**
+- \`tests/test_splat_make.py\` ~45 notes a baseline of "~13 dB" on the synthetic scene, where plain-colour areas still have no dense points.
+- **Takeaway:** Alignner already owns a surface-disc initialiser, a CPU optimiser, a scorer, a cleaner and a Brush driver. A custom trainer can reuse all of them.
+
+### 1.6 Brush today (main, Dec 2026), from its CHANGELOG and config
+- Apache-2.0. Rust + Burn + CubeCL/WGSL kernels, running on WebGPU-class backends. The README says "Rendering and training are generally faster than gsplat" but gives no numbers, so the Brush vs gsplat speed is **unknown**.
+- Recent changes: fused L1+SSIM kernel, sparse gradients, a ~50% faster radix sort, **Mip-Splatting 2D/3D filter** (\`render_mode\`, \`min_scale_factor\`), **longer-edge split** and force-split (EDC-style), MCMC-like \`mean_noise_weight\` (default 50) and \`opac_decay\` (0.004), LOD baking, a C FFI (\`brush-c\`) and \`brush-js\`.
+- Defaults (\`crates/brush-train/src/config.rs\`): 30k iters, \`growth_stop_iter\` 15000, \`refine_every\` 200, \`max_splats\` 10M, SH degree 3, max resolution 1920.
+- **Implication:** Brush is actively improving and already includes several of the published speed and quality ideas. "Beating Brush" has to come mainly from **Alignner-specific inputs** (dense cloud, normals, depth maps, exposure) and scheduling, not only from kernel speed.
+
+---
+
+## 2. Box hardware (prototyping limits)
+| Item | Value |
+|---|---|
+| GPU | **None.** \`nvidia-smi\` not found, no \`/dev/dri\`, no \`vulkaninfo\` |
+| CPU | Intel Xeon, 8 vCPU, AVX2 + AVX-512F |
+| RAM | 15 GiB total, ~6.9 GiB available at check time, no swap |
+| Disk | 125 GB, ~115 GB free |
+| Toolchain | Python 3.13.5, Rust/Cargo 1.85.1 (Brush main asks for Rust 1.88+), Node present, no torch |
+
+Consequence: **no GPU training can be benchmarked on this box.** Brush needs a GPU adapter, and there isn't one. What can be done here: CPU baselines with Alignner's ⑥ maker and polish, data-pipeline work (initialiser, PLY I/O, scoring), and correctness tests. Speed comparisons against Brush need a machine with a GPU, ideally one NVIDIA, one AMD and one Intel.
+
+---
+
+## 3. Methods and implementations (2024–2026)
+
+All numbers are on **Mip-NeRF 360** unless noted. They come from different papers on different GPUs, so compare within a table, not across tables.
+
+| Method | Speed / quality (source) | License | Hardware | Fit with Alignner |
+|---|---|---|---|---|
+| **Brush** | Claims faster than gsplat; no numbers published (unknown) | Apache-2.0 | Any WebGPU-class GPU (AMD/NVIDIA/Intel/Apple), browser | Already integrated; cross-vendor like Alignner's users |
+| **gsplat** | MipNeRF360 avg, 30k: PSNR 28.95, 35m49s, 5.7 GB vs INRIA 37m13s, 9.0 GB. Ablation on A100: default 29.00 PSNR / 19.39 min / 3.24M GS; absgrad 29.11 / 18.10 min; **MCMC 1M: 29.18 / 15.42 min / 1.98 GB**; MCMC 3M: 29.65 / 27.63 min ([gsplat eval](https://github.com/nerfstudio-project/gsplat/blob/main/docs/source/tests/eval.rst)) | Apache-2.0 | CUDA (NVIDIA), ROCm builds exist | Fast to prototype, but Python+CUDA packaging is heavy for a desktop app and excludes AMD/Intel on Windows |
+| **Taming 3DGS** | "4–5× reduction in both model size and training time" in the budgeted setting; per-splat backward; score-based budgeted densification ([arXiv 2406.15643](https://arxiv.org/abs/2406.15643)) | code at github.com/nullptr81/3dgs-accel (license not checked) | CUDA; under 10 GB VRAM | Budget control fits \`--max-splats\`-style memory caps |
+| **DashGaussian** | Resolution schedule plus matching primitive growth; "accelerates … by 45.7% on average". With Taming-3DGS: MipNeRF360 **3.23 min, PSNR 27.92** vs Taming 5.51 min / 27.61 and 3DGS 18.31 min / 27.72 ([arXiv 2503.18402](https://arxiv.org/abs/2503.18402)) | **CC BY-NC 4.0** (non-commercial): reimplement the idea, don't copy code | CUDA | Alignner already does a 3-stage version outside Brush; an in-process continuous schedule avoids restarts |
+| **FastGS** (Nov 2025) | Multi-view-consistent densification/pruning. MipNeRF360: **1.93 min, PSNR 27.56, 0.40M GS**; FastGS-Big 3.58 min, 27.93. "3.32× … compared with DashGaussian". RTX 4090 ([arXiv 2511.04283](https://arxiv.org/abs/2511.04283)) | MIT (fastgs/FastGS) | CUDA | Strong candidate ideas for pruning by multi-view consistency; license-friendly |
+| **Speedy-Splat** | Tight bounds (SnugBox/AccuTile) plus pruning: rendering 6.71× faster, 10.6× fewer Gaussians, **training 1.47× faster** (23.2 → 15.7 min), A5000 ([arXiv 2412.00578](https://arxiv.org/abs/2412.00578)) | Inria non-commercial | CUDA | Accurate tile bounds help both speed and crispness |
+| **Mini-Splatting / Mini-Splatting2** | Blur split, depth reinitialisation, intersection-preserving simplification. Mini-Splatting outdoor: 17m56s vs 3DGS 30m8s, 0.57M vs 4.86M GS, RTX 3090 ([arXiv 2403.14166](https://arxiv.org/abs/2403.14166)). v2: "up to 4× fewer Gaussians and 3× faster" ([arXiv 2411.12788](https://arxiv.org/abs/2411.12788)) | mini-splatting2 Apache-2.0 | CUDA | Depth reinitialisation suits dense-cloud geometry |
+| **3DGS-MCMC** | Splats as MCMC samples; relocation instead of clone/split; fixed cap; robust to initialisation ([arXiv 2404.09591](https://arxiv.org/abs/2404.09591)). gsplat numbers above | Inria non-commercial | CUDA | Good for a fixed splat budget; Brush already has noise/opacity-decay pieces |
+| **AbsGS**, **Revising densification**, **EDC** | Fix gradient collision / over-reconstruction with absolute gradients, pixel-error densification, long-axis split ([AbsGS](https://arxiv.org/abs/2404.10484), [Revising](https://arxiv.org/abs/2404.06109), [EDC](https://arxiv.org/abs/2411.10133)) | research code | CUDA | Brush already has longer-edge split; absgrad is cheap to add |
+| **Mip-Splatting** | 3D smoothing filter plus 2D mip filter to remove aliasing and dilation ([arXiv 2311.16493](https://arxiv.org/abs/2311.16493)) | research code | CUDA | Brush already implements it; keep it on for "visible"/crisp results at other zoom levels |
+| **LichtFeld Studio** | Native C++/CUDA trainer and editor; MCMC, bilateral-grid appearance, 3DGUT ([repo](https://github.com/MrNeRF/LichtFeld-Studio)) | **GPL-3.0**; NVIDIA CC ≥ 7.5 only | CUDA | Not a fit for an MIT app on AMD/Intel |
+| **Bilateral grids / appearance modelling** | Per-image colour transforms absorb exposure and white-balance differences ([example 2506.05280](https://arxiv.org/abs/2506.05280)) | varies | — | Alignner already evens exposure at export; a small per-image affine colour matrix is a cheap addition |
+| Newer (Dec 2026) | VDGS virtual densification ([2612.33250](https://arxiv.org/abs/2612.33250)); feed-forward 4K4World, SampleSplat | unknown | GPU | Watch list; feed-forward methods are not COLMAP-optimised and are unlikely to beat per-scene optimisation on quality yet (unverified) |
+
+**Dense-cloud / depth / normal priors.** Alignner's dense MVS cloud is exactly the "good initialisation" that MCMC and Mini-Splatting say matters. Initialising from dense stereo points with surface-aligned discs is what ⑥ already does. Depth and normal supervision from MVS depth maps is common in surface-oriented splat work. I did not find a published speed or quality number for "3DGS initialised from MVS dense clouds on object captures", so the gain is **unknown** and must be measured.
+
+---
+
+## 4. Alternatives and hybrid approaches
+
+| Option | What it is | Pros | Cons |
+|---|---|---|---|
+| **A. Tune Brush only** | Better flags, init PLY, schedule | Zero new engine; works today | Limited by Brush's CLI; restarts for resolution stages; can't add depth/normal losses |
+| **B. Fork / extend Brush (Rust)** | Apache-2.0 fork or library use (brush-c FFI exists) adding dense-disc init, in-process resolution schedule, depth/normal loss, budget control | Same cross-vendor GPU reach as today; reuses mature kernels; license OK for MIT | Rust/CubeCL learning curve; must track upstream; Brush 1.88+ toolchain |
+| **C. gsplat-based trainer (Python/CUDA)** | Wrap gsplat with Alignner init and losses | Fastest research iteration; MCMC, absgrad, antialiased built in | NVIDIA-only in practice on Windows; large torch/CUDA install; packaging burden |
+| **D. Fully custom engine** | New rasteriser forward/backward (wgpu or CUDA) | Full control | Months of kernel work to match Brush; high risk |
+| **E. Hybrid CPU-seed + short GPU refine** | ⑥ makes surface splats; GPU trainer refines for a few thousand steps | Uses existing code; preview in minutes (**estimate**) | CPU polish is slow (~1.5 h for Photo finish, per app comment) |
+| **F. Hybrid mesh + splat** | Mesh from dense cloud for geometry, splats for appearance | Clean surfaces, fewer floaters | Extra meshing step; viewers expect splats; benefit unmeasured |
+
+**Recommendation: B + E.** Build Alignner's trainer as an extension of Brush's Rust/wgpu engine, or as a sibling crate that reuses \`brush-render\`. Seed it with Alignner's own surface-disc splats from the dense cloud (E). Keep Brush itself as a fallback backend behind the same interface. Use gsplat (C) only as an offline research baseline on an NVIDIA machine, not as the shipped engine, because Alignner's users include AMD and Intel GPUs.
+
+---
+
+## 5. Concrete design
+
+### 5.1 Backend
+- **Rust + wgpu/CubeCL**, matching Brush, shipped as one binary \`alignner_splat\` with a CLI that mirrors \`python -m src.brush_run\`: same progress lines where possible, \`export_{iter}.ply\` saves, Stop keeps the last whole save.
+- Start by depending on Brush crates (Apache-2.0) or forking at a pinned commit. Record the Brush version in the output metadata.
+- CPU fallback: keep ⑥ (maker + polish) for machines without a usable GPU.
+
+### 5.2 Inputs (compatibility)
+- Read the standard export: \`images/\`, \`sparse/0/{cameras,images,points3D}.bin\` (PINHOLE), optional \`masks/\`.
+- Starting geometry, in priority order:
+  1. \`alignner_splats.ply\` if ⑥ has run (oriented discs with solved colours).
+  2. \`dense_points.ply\` (full dense cloud), converted to discs.
+  3. points3D, which holds the Brush-ready cloud in the default export.
+- Optional new sidecar files, written by Alignner and ignored by other trainers: \`dense_normals.ply\` or normals added to the dense PLY, and per-view depth maps \`depths/<name>.npy\` or 16-bit PNG from the stereo fusion. Adding these is an Alignner export change and is backward compatible.
+
+### 5.3 Initialisation from the dense cloud
+- Reuse \`splat_make.make_splats\`: PCA normals, neighbour-spacing radius, \`snap_to_surface\`, colours solved from photos. Port it to Rust later, or call it from Python and pass the PLY.
+- Set initial opacity high (⑥ uses 0.97) for surface discs, so the preview looks solid early.
+- Make the third axis thin (⑥ uses flat 0.35 ratio) so splats lie on the surface. This reduces floaters and spikes.
+- Fill areas with no dense points (plain colours) with sparse points, as \`brush_cloud\` already does.
+
+### 5.4 Densification and pruning
+- Start from a dense, well-placed set, so **grow less and prune more**. Use a budget (Taming-style) sized by GPU memory, as \`pc_guard.splat_ceiling\` already does.
+- Split by absolute gradient (AbsGS) or pixel error, using long-axis split (already in Brush).
+- Use MCMC-style relocation of dead or low-opacity splats into high-error areas, under a fixed cap.
+- Prune with multi-view consistency (FastGS idea) and contribution-based pruning (Speedy-Splat), plus Alignner's ⑦ rules (needles, halos, haze).
+- Add a depth-consistency prune: remove splats far from the dense surface where the dense cloud is confident (using \`support\`).
+
+### 5.5 Schedules
+- **Preview mode (target: minutes, estimate):** start from ⑥ discs at ¼–½ resolution, about 2–5k steps (**estimate**), SH degree 0–1, no or little growth. Show it live through the existing \`splat_live\` path.
+- **Quality mode:** continue from the preview (no restart) with a continuous resolution ramp from ½ to full (DashGaussian-style, in-process), SH degree rising to 3, budgeted growth until ~50–60% of steps, then prune and fine-tune. Total steps about 15–30k (**estimate**; to be tuned against Brush 30k).
+- Keep Alignner's coarse-to-fine idea, but do it inside one process so the dataset and kernels are not reloaded.
+
+### 5.6 Making splats crisper and more visible
+- **Anti-aliasing:** Mip-Splatting 2D/3D filters (Brush has them). Keep minimum scale tied to sampling frequency.
+- **Surface flattening and normal alignment:** regularise discs to stay thin and aligned with dense normals, which gives sharper silhouettes.
+- **Depth supervision:** L1 on rendered expected depth vs MVS depth where confident. This reduces floaters and haze.
+- **Opacity shaping:** push opacities towards 0 or 1 late in training (binarisation regulariser), so surfaces look solid rather than hazy.
+- **Exposure:** keep Alignner's export-time evening. Optionally add a per-image 3×4 affine colour transform, trained and discarded at export, for leftovers.
+- **Loss:** L1 + SSIM (0.2), optionally a small LPIPS term late (Brush has \`lpips_loss_weight\`).
+- **Edge-aware densification:** split where image gradients are high, so text and seams get detail.
+- Finish with ⑦ clean-up as today.
+
+### 5.7 Output
+- **Standard 3DGS PLY** (INRIA layout, SH up to degree 3), which ⑥, ⑦, \`splat_eval\` and Brush already read.
+- **\`.splat\`** for the live studio (already produced by \`src/splat_live.py\`).
+- Optional **SPZ** (compressed) or compressed PLY for sharing. Brush reads .compressed.ply. SPZ export is optional and not needed for compatibility.
+
+### 5.8 Pipeline integration
+- Add a trainer choice in ⑤: "Brush (current)" or "Alignner trainer (preview)". Both are driven through a small interface: \`train(export_dir, run_dir, steps, max_resolution, hold_out, live, stop, pause) -> Result{ply, steps, seconds, splats, psnr, ssim}\`, the same shape as \`BrushResult\`.
+- Reuse \`brush_job\` threading, pause/stop, live view, \`finish()\` clean-up and comparison pictures.
+- Keep the guards (priority, temperature, memory cap).
+- CLI: \`python -m src.splat_train EXPORT --mode preview|quality\`.
+
+---
+
+## 6. Expected gains vs Brush (estimates unless cited)
+- **Dense-disc initialisation:** fewer steps to reach a given PSNR, because geometry and colour start close to the answer. Alignner already offers this for Brush ("Start from Alignner's own splats"), so the fair baseline is Brush *with* that option. Gain over Brush-with-seed: **unknown, estimate 10–30% fewer steps**.
+- **In-process resolution schedule:** DashGaussian reports 45.7% average speed-up over its backbones ([source](https://arxiv.org/abs/2503.18402)). Alignner already stages resolution through restarts, so the extra gain is the restart overhead plus a smoother ramp: **estimate 10–25%**.
+- **Budgeted / consistency pruning:** Speedy-Splat reports 1.47× training speed-up; FastGS reports large speed-ups with fewer Gaussians (sources above). On top of Brush, which already has EDC-style splits: **estimate 1.1–1.5×**.
+- **Quality / visibility:** depth and normal regularisation, opacity shaping and the mip filter should reduce floaters and haze and sharpen edges. **No published number for this combination on object captures; measure it.**
+- Overall target (**estimate, unverified**): preview in a few minutes, and quality mode at equal or better held-out PSNR/SSIM in about half of Brush's wall time. Treat this as a goal, not a result.
+
+---
+
+## 7. Phased prototype plan
+
+**Phase 0: benchmark harness (first milestone).**
+- Build a small benchmark script that runs, on the same export, (a) Brush default, (b) Brush starting from Alignner's splats, and (c) ⑥ CPU maker/polish. It scores all outputs with \`score_splats.py\` on every 8th held-out photo.
+- Record train wall time, step count, Gaussian count, PLY size, PSNR, SSIM, covered PSNR and coverage. Add LPIPS (e.g. the \`lpips\` package) as an optional extra.
+- Use 3–5 real captures (object, car, room) plus the synthetic scene.
+- On this box only CPU runs are possible, so record Brush numbers on a GPU machine.
+
+**Phase 1: dense-disc initialiser + Brush.** Measure the gain from the seed alone and from \`dense_points.ply\` vs Brush-ready points3D. Also check the video path, which skips the dense cloud.
+
+**Phase 2: Brush fork or library build** with an in-process resolution schedule and budget control. Compare against Brush at equal steps and at equal time.
+
+**Phase 3: geometry priors.** Export normals and depth maps; add depth, normal and flattening losses; add opacity shaping. Measure PSNR/SSIM/LPIPS and floater counts (⑦ report).
+
+**Phase 4: pruning and preview/quality modes.** Add consistency pruning and MCMC relocation; tune the preview and quality schedules; integrate into ⑤ behind the trainer interface; keep Brush as fallback.
+
+**Phase 5: packaging.** Single binary per OS, GPU fallback to CPU ⑥, and output checks in SuperSplat/Fumoca/Brush viewers.
+
+### Benchmark protocol
+- Same export folder, same held-out split (every 8th by name, as \`split_views\` does), same scoring resolution (640 and full).
+- Report time to reach Brush's final PSNR, as well as final metrics.
+- Report hardware (GPU model, driver), Brush version and commit.
+- Run each configuration 3 times and give the median.
+
+---
+
+## 8. Open questions
+- Which Brush version do users actually have (0.3 vs main)? Alignner supports both through \`--help\` discovery.
+- Is there a GPU machine available for benchmarking? This box has none.
+- Should the new trainer stay optional next to Brush, or replace it?
+
+---
+
+# Speed plan: cutting Alignner line-up time from hours to minutes
+
+*Added by the Alignner speed research on 29 Dec 2026 and revised the same day for the user's PC and for automatic hardware adaptation. Everything above this line belongs to another bot and is left as it was.*
+
+Code base: `origin/main` at **756791d** ("Optimize bundle adjustment parameters and iterations"). Line numbers below refer to that commit. Nothing was pushed.
+
+**Revision summary.** The plan is now tuned for the user's PC: an Intel Core i5-7500, 4 cores / 4 threads, about 16 GB RAM, SSD, and only the Intel HD 630 integrated GPU. CPU-only paths are the primary plan. GPU ideas are demoted to optional experiments. The first phase now carries the biggest share of the hours-to-minutes gain. A new section, "Auto-adaptation", describes how Alignner can pick these settings by itself on any PC.
+
+## 1. What the pipeline is
+
+- **Pure Python + OpenCV + NumPy/SciPy, CPU only.** No COLMAP, pycolmap, torch or GPU code. `requirements.txt`: opencv-python-headless, numpy, streamlit, plotly, pillow, scipy, scikit-image, cryptography. `psutil` is not installed; `src/room.py:7` (`free_gb`) already reads available memory without it.
+- **Stages** (`IncrementalSfM._run`, `src/sfm.py:2348`):
+  1. **Features**: RootSIFT on a copy no larger than 2400 px (`feature_max_side`, sfm.py:274), with contrast evening (sfm.py:440). Optionally ASIFT-style "wide-angle" features: 9 extra slanted views per photo (sfm.py:373-408). Thread pool of up to 6 (sfm.py:543).
+  2. **Pair selection** (`candidate_pairs`, sfm.py:646): every pair up to `exhaustive_limit` = 60 photos. Above that, sequential neighbours (window 12) plus bag-of-visual-words retrieval, top 20 per photo (`retrieval_k`, sfm.py:661-700).
+  3. **Matching**: FLANN kd-trees, ratio test plus mutual check (sfm.py:702-743), MAGSAC fundamental matrix with up to 10,000 iterations (sfm.py:821), essential-matrix and homography checks, then epipolar-guided matching (sfm.py:745). Thread pool of up to 8 (sfm.py:951). **ORB matching is single-threaded** (sfm.py:887-895).
+  4. **Loop check** against look-alike pairs (sfm.py:966-1098), which re-estimates rotations at up to 9 other focal guesses when many pairs disagree.
+  5. **Tracks**: union-find in Python (sfm.py:1100).
+  6. **Focal search** when there is no EXIF focal length and none was given: 6 partial reconstructions of up to 8 photos, in parallel (sfm.py:1340). If the lens moves more than 20 %, the loop check and tracks are redone (sfm.py:2369-2373).
+  7. **Incremental growth** (`_grow`, sfm.py:2450): PnP for the next photo (`register_next`, sfm.py:1487) with a look-alike cross-check (sfm.py:1547, `src/cross_check.py`), triangulation, local BA over the new photo plus 8 neighbours, and a global BA every max(5, n/5) photos.
+  8. **Rescue** of unplaced photos (`src/rescue.py`): multi-scale affine features at 800/1200 px (rescue.py:94), parts solved separately and joined.
+  9. **Final steps**: track completion (50 photos or fewer only, sfm.py:2417), false-join split, one final global BA (max_nfev 40, sfm.py:2429), colouring, COLMAP export.
+  10. **Wide-angle retry** (`_run_sets`, sfm.py:2248): a second line-up when too few photos were placed, for sets of up to 120 photos (160 for video shots).
+  11. **Dense cloud** (`src/dense.py:523`): plane-sweep stereo, **one reference photo after another** (dense.py:548), then fusion and photometric refinement.
+- **Bundle adjustment**: hand-written sparse Levenberg–Marquardt in NumPy with a Schur complement on the points (sfm.py:1837-2140). The Schur matrix is assembled in Python loops over photos and photo pairs (sfm.py:2062, 2080-2083). Capped at 600,000 observations (sfm.py:670).
+- **Parallelism**: threads only. Nothing sets `cv2.setNumThreads`, so OpenCV also uses its own internal threads inside each pool worker. There is no multiprocessing and no disk cache of features or matches between runs.
+- **Where this was measured**: a shared Linux box with 8 cores and 15 GB RAM, no GPU, OpenCV without OpenCL. It was heavily loaded by other jobs (load average 7–31), and two benchmark attempts were killed when the box ran out of memory. Absolute seconds are upper bounds; shares and ratios are more reliable. **Nothing was measured on an i5-7500 itself.**
+
+## 2. Measured timings
+
+Synthetic orbit scene from `tests/synthetic_scene.py`, Normal preset (16,000 features), no EXIF, so the focal search runs.
+
+### 24 photos, 1280×960: 107.9 s total (exclusive wall-clock timeline) — measured
+
+| Stage | Seconds | Share |
+|---|---|---|
+| Feature extraction (24 photos, threaded) | 2.9 | 3 % |
+| **Matching + verification + guided matching + loop check** (276 pairs, 183 verified) | **58.2** | **54 %** |
+| … of which loop check (2 calls, incl. lens retries) | 15.4 | 14 % |
+| Track building (twice) | 1.7 | 2 % |
+| **Focal search** (6 partial reconstructions, no EXIF) | **21.9** | **20 %** |
+| Loop recheck + tracks after lens moved | 1.5 | 1 % |
+| Initialisation | 0.3 | <1 % |
+| **Incremental growth** (PnP, cross-check, triangulation, local + periodic global BA) | **16.4** | **15 %** |
+| Track completion, false-join split | 1.6 | 1 % |
+| Final global BA + filtering + colouring | 3.9 | 4 % |
+
+Quality: 24/24 placed, 43,112 points, 0.219 px mean reprojection error. Peak RSS about 2.2–2.5 GB.
+
+### Micro-benchmarks — measured (contended box)
+
+| Measurement | Result |
+|---|---|
+| SIFT detect+describe, one 1920×1440 photo, long side 1920 / 1600 / 1200 / 800 | 0.66 / 0.42 / 0.27 / 0.11 s |
+| ORB detect+describe, same sizes | 0.09 / 0.17 / 0.10 / 0.06 s |
+| `_features_one`, normal vs wide-angle (affine) | 0.77 s vs **7.46 s (about 10×)** |
+| FLANN knnSearch (k=2, ~11.9k descriptors), checks 48 / 32 / 16 | 0.379 / 0.275 / 0.157 s |
+| 40 photos, 1280×960: pair count exhaustive / seq12+retrieval20 / seq12+retrieval10 / seq6+retrieval10 | **780 / 688 / 573 / 466** |
+| 40-photo sample of 40 pairs, whole pair (match + verify + guided), 1 thread, checks 48 vs 24 | 31.3 s vs 21.6 s (**1.45× faster**); verified pairs 22 vs 22; matches 33,808 vs 33,501 (**−0.9 %**) |
+| Retrieval (bag of visual words) on 40 photos | 2.4 s |
+
+The pair-count run was cut off by the box running out of memory before it could count how many of those pairs verify, so the quality effect of pruning is **not measured**. The 80-photo full run also did not finish. 
+**Threads vs processes, 24 photos, 276 pairs, matching + verification + guided (measured, box with 8 cores, moderately loaded):**
+
+| Setup | Time | Verified pairs | Matches |
+|---|---|---|---|
+| Serial, 1 thread | 158.5 s | 183 | 227,865 |
+| 4 threads, OpenCV internal threads = 1 | **41.5 s** | 183 | 227,865 |
+| 4 threads, OpenCV internal threads = 8 (nested, like the app today) | 59.7 s | 183 | 227,865 |
+| 8 threads, OpenCV internal threads = 1 | 35.6 s | 183 | 227,865 |
+| 8 threads, OpenCV internal threads = 8 | 36.9 s | 183 | 227,865 |
+| 4 processes (fork; each worker rebuilt the FLANN indexes) | 63.6 s | 181 | 227,464 |
+| 8 processes (same) | 48.3 s | 181 | 227,464 |
+
+What this shows:
+- **Nested OpenCV threading costs about 30 %** with 4 workers (59.7 s → 41.5 s). Setting `cv2.setNumThreads(1)` inside workers is a free win.
+- **Processes were slower than threads** here (63.6 s vs 41.5 s with 4 workers). Part of that is index rebuilding in each worker, and the box has 8 cores, so this does not prove processes never help. But it does not support switching to processes as a quick win. Keep threads, turn off nested threading, and only revisit processes if profiling on the i5-7500 shows GIL waits.
+- The process runs verified 181 pairs instead of 183, so results were not identical. That needs checking before any process version is used.
+
+## 3. Tuned for i5-7500 / 16 GB / no GPU
+
+### 3.1 The PC and what it means
+- **Intel Core i5-7500**: 4 cores, 4 threads, 3.4–3.8 GHz, AVX2 but no AVX-512. About 16 GB RAM, SSD, Intel HD 630 integrated graphics only. **Treat the GPU as unavailable**: every recommendation below works on the CPU. OpenCL on the HD 630 is at most an optional experiment.
+- **Parallelism today**: feature extraction uses `min(6, cpu_count)` threads (sfm.py:543) and matching `min(8, cpu_count)` (sfm.py:951). On this PC `cpu_count` is 4, so both pools use 4 threads. The oversubscription comes from **nested threading**: OpenCV's own pool (default = number of cores) runs inside each worker, and NumPy's OpenBLAS does the same for matrix work. That can put up to 4 × 4 threads on 4 cores, which costs time in scheduling and cache misses.
+- **What to set on this PC**:
+  - Pool size **4** for CPU-bound OpenCV work, **3** if the user wants the PC responsive (leave one core for Streamlit and the browser).
+  - `cv2.setNumThreads(1)` inside pool workers, and `cv2.setNumThreads(4)` for single-threaded stages such as BA and dense stereo, so OpenCV can use all cores there.
+  - `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4` (set before NumPy is imported, e.g. at the top of `app.py` and `align.py`), and 1 inside pool workers.
+  - **Keep a thread pool of 4** for matching, with OpenCV's internal threads set to 1 inside the workers. A process pool of 4 was measured slower than 4 threads on the box (63.6 s vs 41.5 s, partly because workers rebuilt FLANN indexes) and verified 181 pairs instead of 183. Revisit processes only if profiling on the i5-7500 shows threads waiting on the GIL.
+  - Use NumPy/OpenCV wheels built with AVX2 dispatch (the default PyPI wheels do). No AVX-512 is needed.
+
+### 3.2 Time budget per stage (estimates, i5-7500, line-up only, dense cloud separate)
+
+"Before" assumes today's defaults: Normal preset, sequential + retrieval pairs above 60 photos, no wide-angle retry. "After" assumes Phase 1 + Phase 2 of the roadmap below. These are **estimates** built from the measured 24-photo shares, the measured per-pair costs and the code's scaling. They are not measurements on this PC.
+
+| Stage | 300 photos before | 300 photos after | 500 photos before | 500 photos after |
+|---|---|---|---|---|
+| Decode + features (extraction) | 2–4 min | 1–2 min | 3–6 min | 1.5–3 min |
+| Pair selection / retrieval | 0.5–1 min | 0.5 min | 1–2 min | 0.5–1 min |
+| **Matching + verification + guided** | **35–70 min** | **5–10 min** | **60–120 min** | **8–15 min** |
+| Loop check + tracks | 3–8 min | 1–2 min | 6–15 min | 1–3 min |
+| Focal search (only without EXIF) | 1–3 min | 0.5–1 min | 1–3 min | 0.5–1 min |
+| **Growth + BA + cross-check** | **20–60 min** | **3–6 min** | **45–150 min** | **4–8 min** |
+| Rescue (if photos are left out) | 5–20 min | 2–5 min | 5–30 min | 2–6 min |
+| Final BA, export | 2–5 min | 1–2 min | 3–8 min | 1–2 min |
+| **Total line-up** | **about 1–2.5 h** | **about 12–25 min** | **about 2–5 h** | **about 17–35 min** |
+| Dense cloud (separate, optional) | 20–60 min | 5–15 min | 30–90 min | 8–20 min |
+
+**When minutes are realistic.** The "after" numbers assume:
+- **Ordered capture** (video frames or photos taken while walking around), so sequential neighbours carry most true pairs.
+- **No wide-angle retry** of the whole set. A retry re-extracts affine features at about 10× the cost per photo and matches again.
+- Reduced features (about 6–8k per photo at about 1600 px).
+- EXIF focal length present helps a little (saves the focal search, 1–3 min).
+
+Unordered photo dumps with many look-alike views need more retrieval pairs, and hard sets that trigger rescue or the wide-angle retry can take 1.5–2× the "after" time. For those, 500 photos may land at 30–50 min rather than under 20. Getting every case under 20 min needs the Phase 3 items.
+
+### 3.3 Peak RAM budget (estimates)
+Target: **peak under 8 GB**, hard ceiling 10 GB, leaving room for Windows, the browser and Streamlit.
+
+| Item | Today, 500 photos, 16k features | After, 500 photos, 8k features, compact |
+|---|---|---|
+| Descriptors | up to 2 GB float, or about 1 GB as bytes (compact mode, sfm.py:2210-2224) | about 0.5 GB bytes; older photos memory-mapped from SSD |
+| FLANN indexes | up to 2 GB held up front, or 1 GB of recent ones (sfm.py:664-667) | about 0.5–1 GB, built on demand, least-recently-used eviction |
+| Verified pair matches | hundreds of MB | store as int32, spill to SSD |
+| BA workspace | about 1.5 GB at the 600k-observation cap | about 1 GB with a 400k cap on this PC |
+| Images | decoded one at a time per worker | same, at most 4 at once |
+| **Peak** | about 5–8 GB | **about 3–5 GB** |
+
+## 4. Scaling argument: why 500 photos can go from hours to minutes (estimates)
+
+**Pair count.**
+- Today, N ≤ 60: every pair, N(N−1)/2. N > 60: up to 12N sequential + 20N retrieval pairs, so up to about 32N before overlap.
+- Measured at 40 photos: exhaustive 780; sequential 12 + retrieval 20 = 688; sequential 6 + retrieval 10 = 466.
+- At 300 photos today: up to about 9,600 pairs. At 500: up to about 16,000.
+- After, for ordered capture: sequential window 6 (about 6N) + retrieval 8 (about 8N), so up to about 14N. At 500 photos that is up to about 7,000 pairs, roughly **half**.
+- Keyframe-first matching: match fully only among about N/3 keyframes plus each non-keyframe to its 2–4 nearest keyframes. Pairs ≈ (N/3)·14/3 + 3N ≈ 4.5N, about **7× fewer** than 32N. At 500 photos, about 2,300 pairs.
+
+**Cost per pair.**
+- Feature cap 16k → 8k roughly halves the FLANN search work (about 0.55–0.7×).
+- FLANN checks 48 → 24: measured **1.45× faster** per pair with 0.9 % fewer matches.
+- Guided matching only when a pair has few inliers: estimated 1.1–1.3× on the pair.
+- Turning off nested OpenCV threading: **measured 1.44× on matching with 4 threads** (59.7 s → 41.5 s). Processes did not beat threads in the measurement.
+- Combined: about **2.5–4× cheaper per pair**.
+
+**Matching total.** Pairs ×0.5 (pruning) or ×0.15 (keyframe matching), times ×0.25–0.4 per pair, gives about **5–12× less matching time**. That turns an estimated 60–120 min at 500 photos into about 8–15 min.
+
+**Growth and BA cost.**
+- Today each newly placed photo rescans all tracks in Python to collect correspondences (sfm.py:1493-1496) and rebuilds the cross-check (sfm.py:1547), which compares against every placed photo (cross_check.py:117-129). Over N photos that is roughly O(N²) in tracks and photos.
+- A global BA runs about every N/5 photos, so about 5–10 times, and each costs more as the model grows. BA cost per solve grows roughly with observations, and observations grow with N × track length.
+- After: an index from photo to tracks makes correspondence lookup proportional to the photo's own tracks. The cross-check is built once per step and limited to nearby cameras. Keyframe-first growth places N/3 photos incrementally, and the rest are registered by PnP with local BA only. Global BA runs a fixed small number of times (for example 3–5, plus the final one) with a sparse Schur solve.
+- Growth then scales close to linearly with N. That turns an estimated 45–150 min into about 4–8 min at 500 photos.
+
+**Bottom line (estimate).** About 2–5 h today becomes about 17–35 min after Phases 1–2 for ordered 500-photo sets on the i5-7500. Phase 1 alone (pair pruning, feature cap, FLANN checks, nested threading off, cached cross-check) should deliver most of the matching gain, roughly 2–5 h → 30–60 min.
+
+## 5. Findings on the requested topics, under the consumer-PC constraint
+
+- **(a) Faster features.** Extraction is only about 3 % of the 24-photo run, so replacing SIFT matters little. **Capping features at about 6–8k and downscaling to about 1600 px** matters because it makes every pair cheaper. ORB is faster to extract but its matching is single-threaded and weaker under viewpoint change; keep it for Preview. AKAZE is missing from the installed OpenCV 5.1 build. **SuperPoint/ALIKED/DISK + LightGlue: too slow on this CPU** for hundreds of photos, unless run on tiny thumbnails for retrieval. Not recommended.
+- **(b) Parallel matching and pair pruning.** Pair pruning is the biggest lever for large sets. Use sequential/temporal neighbours for video, EXIF time and GPS neighbours when present, and the existing bag-of-words retrieval with a smaller k, or a compact global descriptor from downsampled thumbnails. Keep 4 threads with nested OpenCV threading off. Batched GPU matching is not available on this PC.
+- **(c) Approximate BA.** Local windowed BA already exists (sfm.py:2462-2463), and global BA is already thinned (sfm.py:2466). The remaining cost is Python/NumPy overhead in `evaluate` and Schur assembly. Use sparse Schur; for large models an iterative PCG Schur solver avoids forming the dense camera matrix. Run global BA less often as N grows. GPU BA is not applicable here.
+- **(d) Hierarchical.** Keyframe-first reconstruction, then PnP for the rest, fits video well. Divide-and-conquer clusters reconstructed in parallel fit large unordered sets, and can reuse the part-joining code (`src/rescue_parts.py`, `src/join_parts.py`). With 4 cores, parallel clusters give at most about 3–4×, but the algorithmic reduction in BA work is larger.
+- **(e) GPU-optional acceleration.** Only as a future option behind a backend interface (see Auto-adaptation). On this PC the CPU path is the product.
+- **(f) Other wins.** Cheaper focal search without EXIF, vectorised loop check, cached cross-check, photo→track index, removing `np.vectorize` in triangulation (sfm.py:1809-1811), early-exit RANSAC, disk cache, memory-mapped features, parallel dense stereo with 4 workers.
+
+## 6. Re-ranked recommendations for the i5-7500 / 16 GB / no GPU
+
+Speedups are estimates for this PC unless marked measured. "End-to-end" means the whole line-up of a 300–500 photo set.
+
+| # | Recommendation | Stage | Where | Expected speedup on i5-7500 | RAM impact | Quality risk | Effort |
+|---|---|---|---|---|---|---|---|
+| 1 | **Pair pruning for ordered capture**: sequential window 12 → 6 for video/ordered sets, retrieval k 20 → 8–10, plus EXIF-time/GPS neighbours when present; keep more pairs only around photos that end up weakly linked | Pair selection | sfm.py:646-661, 673-700; app.py:80-81 | Up to about 2× fewer pairs (measured 688 → 466 at 40 photos for seq6+retr10); matching about 1.5–2×; end-to-end about 1.3–1.6× | Lower (fewer stored matches) | Medium: missed loop closures. Mitigate by adding retrieval pairs for weakly linked photos | Small |
+| 2 | **Cap features at about 6–8k per photo and downscale to about 1600 px** for sets over about 150 photos | Features, matching | sfm.py:274, 484, 2215-2224; app.py:66-76 | Per-pair cost about 0.55–0.7×; extraction about 1.5× faster (measured SIFT 0.66 → 0.42 s from 1920 to 1600 px) | About half the descriptor and index memory | Low–medium: fewer points on fine detail | Small |
+| 3 | **FLANN checks 48/64 → 24**, and skip guided matching when a pair already has many inliers | Matching | sfm.py:710, 715, 722, 733, 745, 758 | **Measured 1.45× per pair** at checks 24, same 22 verified pairs, −0.9 % matches | None | Low (measured small) | Small |
+| 4 | **Turn off nested threading**: `cv2.setNumThreads(1)` inside the 4 matching/feature workers, OpenCV and BLAS threads = 4 in single-threaded stages; keep threads rather than processes | Features, matching | sfm.py:543, 951; app.py / align.py startup | **Measured 1.44× on matching** with 4 workers (59.7 s → 41.5 s); processes were slower (63.6 s) | None | None for thread settings; process version changed verified pairs (181 vs 183) | Small |
+| 5 | **Cache the cross-check and index photo→tracks during growth**; limit cross-check comparisons to nearby cameras | Growth | sfm.py:1493-1496, 1547; cross_check.py:117-129 | Growth moves from about O(N²) towards O(N log N); large at 300–500 photos (estimated 2–5× on growth) | Small extra index | None if identical | Medium |
+| 6 | **Keyframe-first reconstruction**: align every 3rd frame (or a retrieval-chosen subset), then register the rest by PnP + local BA | Matching, growth, BA | sfm.py:646, 2450 | Matching pairs about 3–7× fewer; growth about 2–3×; end-to-end about 1.5–2.5× on video | Lower | Medium: drift if keyframes are too sparse; check overlap | Medium–large |
+| 7 | Early-exit two-view RANSAC: lower MAGSAC max iterations (10,000) and confidence for pairs with many matches; stop when the inlier ratio is clearly high | Verification | sfm.py:821 | Estimated 1.1–1.3× on matching for easy pairs | None | Low | Small |
+| 8 | Cheaper focal search without EXIF: 3 coarse guesses + refinement, early stop | Focal search | sfm.py:1340-1380 | Focal search 2–3×; 1–3 min saved on 300–500 photos without EXIF | None | Medium: wrong focal bends the model | Small–medium |
+| 9 | Vectorise the loop check; skip its lens-scale retries when the focal is known | Loop check | sfm.py:985-993, 1038, 1058 | Loop check 3–5×; a few minutes at 500 photos | None | Very low | Small |
+| 10 | BA: vectorise `evaluate`, batch Schur assembly, sparse/PCG Schur for large models, fewer global BA passes as N grows; index lookups instead of `np.vectorize` in triangulation | BA, triangulation | sfm.py:1938-1960, 2062, 2080-2083, 2466, 1809-1811 | BA 1.5–3× | Slightly lower | None if identical; fewer global passes: low–medium | Medium |
+| 11 | Disk cache of features and verified pairs; memory-mapped/streamed feature storage for big sets | Features, matching | sfm.py:537, 885 | Re-runs and retries skip extraction and matching; RAM capped | **Caps RAM** | None | Small–medium |
+| 12 | Parallel dense stereo with 4 workers, lower working resolution on this PC | Dense | dense.py:548 | Up to about 3–3.5× on dense | Bounded per worker | None if merged in order | Small–medium |
+| 13 | Global SfM (rotation averaging + translation estimation, GLOMAP-style) as an alternative mapper — **big bet** | Mapping | new module beside sfm.py:2450 | GLOMAP reports mapping "orders of magnitude" faster than incremental COLMAP on large sets (https://arxiv.org/abs/2407.20219); applies to mapping only | Similar | Medium on small or weakly connected sets | Large |
+| 14 | Divide-and-conquer clusters reconstructed in parallel (up to 4) and merged | Mapping | reuse src/rescue_parts.py, src/join_parts.py | Near-linear scaling for 500–1000 photos | Per-cluster RAM must be capped | Medium at cluster borders | Large |
+| 15 | ORB as Preview option; make ORB matching parallel | Features, matching | sfm.py:334, 887-895 | Extraction faster, but extraction is small | Lower | Medium–high | Small |
+| 16 | **Optional experiment only:** OpenCL on the Intel HD 630 for matching or dense stereo | Matching, dense | — | Unknown, likely small; iGPU shares system RAM | Uses shared RAM | Low | Medium |
+| 17 | **Not recommended on this PC:** SuperPoint/ALIKED/DISK + LightGlue, GPU SIFT, GPU BA | Matching, BA | — | Too slow on a CPU without a dedicated GPU, or needs hardware this PC lacks | High (torch) | — | Large |
+
+### Top 5 for this PC
+1. Pair pruning for ordered capture (window 6, retrieval k 8–10, EXIF/GPS neighbours).
+2. Feature cap about 6–8k at about 1600 px for large sets.
+3. FLANN checks 24 and guided matching only when needed (measured 1.45× per pair).
+4. Turn off nested OpenCV/BLAS threading inside the 4 worker threads (measured 1.44× on matching).
+5. Cached cross-check and photo→tracks index during growth.
+
+## 7. Auto-adaptation
+
+Goal: Alignner detects the hardware once at startup and chooses speed/quality settings automatically, from this i5-7500 with integrated graphics to a future PC with a dedicated GPU, without later code changes.
+
+### 7.1 What to detect and how
+All probes run once, are cached to `~/.alignner/hardware.json` (keyed by a hash of CPU model, core count, RAM and GPU names), and fall back to safe defaults if they fail.
+
+| Probe | How in Python | Fallback |
+|---|---|---|
+| Logical CPUs | `os.cpu_count()` | 2 |
+| Physical cores | `psutil.cpu_count(logical=False)` if psutil is installed; else Linux `/sys/devices/system/cpu/*/topology/core_id`, Windows `GetLogicalProcessorInformation`; else logical/1 | logical count |
+| Total and available RAM | `src/room.py:7` `free_gb` for available; total from `os.sysconf` (Linux) or `GlobalMemoryStatusEx` (Windows) | assume 8 GB total, 4 GB available |
+| CPU flags (AVX2) | Linux `/proc/cpuinfo` flags; Windows `IsProcessorFeaturePresent` | assume SSE4 only |
+| OpenCL | `cv2.ocl.haveOpenCL()`, `cv2.ocl.Device.getDefault()` name/type | treat as none |
+| CUDA | `cv2.cuda.getCudaEnabledDeviceCount()` (0 in normal pip wheels), or `torch.cuda.is_available()` only if torch is already installed | none |
+| VRAM | from the CUDA/OpenCL device info when present | 0 |
+| Free disk and SSD | `shutil.disk_usage(workdir)`; SSD detection is optional | assume enough disk, do not cache if unknown |
+
+On this PC the probes should report: 4 physical / 4 logical cores, about 16 GB RAM, AVX2, no CUDA, OpenCL possibly available on the HD 630 but ignored by default.
+
+### 7.2 Capability → profile
+Tier is chosen from cores, RAM and GPU. Settings are then scaled by dataset size (photo count, resolution, video vs stills).
+
+| Setting | **Low** (≤2 cores or ≤8 GB) | **Standard: i5-7500, 4 cores, 16 GB, no GPU** | **High** (8+ cores, 32 GB) | **GPU** (dedicated GPU ≥4 GB, optional backend installed) |
+|---|---|---|---|---|
+| Workers | 2 threads | **4 threads, OpenCV threads 1 inside workers** (3 if "keep PC responsive") | 6–8 threads | GPU batches; CPU processes as fallback |
+| `cv2` threads in workers / outside | 1 / 2 | **1 / 4** | 1 / 8 | as CPU fallback |
+| BLAS/OMP threads | 2 | **4** | 8 | as CPU fallback |
+| Features per photo | 4–6k | **8k above 150 photos, 16k below** | 16k | 16k |
+| Feature image long side | 1200–1400 px | **1600 px above 150 photos, 2400 px below** | 2400 px | 2400 px |
+| Matcher | RootSIFT + FLANN checks 24 | **RootSIFT + FLANN checks 24** | RootSIFT + FLANN checks 32 | optional GPU brute-force/ANN, CPU fallback |
+| Pair selection | seq window 5 + retrieval 6 | **video/ordered: window 6 + retrieval 8; unordered: window 12 + retrieval 12; + EXIF/GPS neighbours** | window 12 + retrieval 15 | same, larger k allowed |
+| Reconstruction | keyframe-first for video | **keyframe-first for video above 150 frames; incremental otherwise** | incremental or global | global mapper optional |
+| BA | local window 6, global every ~N/3 | **local window 8, global every max(5, N/5), at most ~6 global passes** | window 10 | GPU BA optional |
+| Dense resolution | 700 px | **1000 px, 4 workers** | 1600 px | GPU optional |
+| RAM caps | 3 GB | **feature memory 1.5 GB, index memory 1.5 GB, BA 400k observations, peak target < 8 GB** | larger | larger |
+
+Dataset scaling rules:
+- Above 150 photos, apply the feature cap and downscale.
+- Above 300 photos, enable keyframe-first for video.
+- Stills in unknown order rely on retrieval; keep retrieval k higher (12) unless GPS/EXIF time is present.
+- Very large photos (4K+) are downscaled to the profile's long side anyway.
+
+### 7.3 Pluggable backends
+One interface per stage, chosen at runtime:
+- `FeatureBackend.extract(image) -> keypoints, descriptors`
+- `MatchBackend.match(desc_i, desc_j) -> matches`
+- `BABackend.solve(problem) -> result`
+
+Implementations: `CpuSift`, `CpuFlann` (default); optional `OpenClMatch`, `CudaSift`, `CudaBA`. The selector tries the best backend the profile allows. On an exception, an out-of-memory error, or a missing library, it logs the reason and reruns that stage on the CPU backend. A future GPU is then used as soon as a backend is installed, without changing the pipeline code.
+
+### 7.4 Calibration and mid-run adaptation
+- **Self-benchmark (optional, a few seconds)**: extract features on 2 downscaled sample photos and match 3 pairs with 1, 2 and 4 workers. Store the measured throughput and pick the worker count that is fastest. Also time one small matrix product to see BLAS threading effects.
+- **Mid-run**: before each stage and every few seconds inside matching, read available RAM (`free_gb`). If available RAM drops below about 2 GB, shrink the FLANN index cache, spill matches to SSD, lower the BA observation cap, or reduce dense resolution. Log every change.
+
+### 7.5 User override and logging
+- Precedence: CLI flag (`align.py --profile low|standard|high|gpu|auto`, `--workers N`) > environment variable `ALIGNNER_PROFILE` > sidebar preset > automatic choice.
+- The existing sidebar presets (Preview / Normal / High detail, app.py:66-68) stay as quality choices on top of the hardware profile.
+- Log one line at start, and put it in the reconstruction log: `profile=standard cpu=i5-7500 cores=4 ram=16GB gpu=none workers=4 features=8000 side=1600 checks=24 pairs=seq6+retr8`.
+
+### 7.6 Where it hooks in
+- New module `src/hardware_profile.py`.
+- Startup: top of `app.py` and `align.py`, before NumPy is imported, to set BLAS/OMP thread environment variables.
+- `IncrementalSfM.__init__` (sfm.py:270): take defaults from the profile (features, `feature_max_side`, window, retrieval k).
+- Worker counts: sfm.py:543, 951, 1030, 1368; rescue.py:214.
+- Memory caps: `feature_memory` sfm.py:2213, `index_memory` sfm.py:664-667, `ba_max_obs` sfm.py:670.
+- Dense: `densify` dense.py:523 and the detail presets app.py:2828.
+
+### 7.7 Module sketch
+```python
+# src/hardware_profile.py
+import os, json, shutil, hashlib
+from dataclasses import dataclass, asdict
+
+@dataclass
+class Hardware:
+    physical_cores: int = 2
+    logical_cores: int = 2
+    ram_gb: float = 8.0
+    avail_gb: float = 4.0
+    avx2: bool = False
+    cuda_devices: int = 0
+    opencl: bool = False
+    vram_gb: float = 0.0
+    free_disk_gb: float = 0.0
+
+@dataclass
+class Profile:
+    name: str
+    workers: int
+    cv2_threads_outside: int
+    blas_threads: int
+    max_features: int
+    feature_max_side: int
+    flann_checks: int
+    seq_window: int
+    retrieval_k: int
+    keyframe_first: bool
+    ba_max_obs: int
+    dense_side: int
+    backend: str = "cpu"
+
+def detect() -> Hardware:
+    hw = Hardware()
+    try: hw.logical_cores = os.cpu_count() or 2
+    except Exception: pass
+    hw.physical_cores = _physical_cores() or hw.logical_cores   # psutil / sysfs / WinAPI, guarded
+    hw.ram_gb, hw.avail_gb = _memory_gb()                        # guarded, defaults above
+    hw.avx2 = _cpu_has("avx2")
+    hw.cuda_devices = _cuda_count()                              # cv2.cuda or torch if present, else 0
+    hw.opencl = _opencl()                                        # cv2.ocl.haveOpenCL(), guarded
+    try: hw.free_disk_gb = shutil.disk_usage(os.path.expanduser("~")).free / 1e9
+    except Exception: pass
+    return hw
+
+def choose(hw: Hardware, n_photos: int, video: bool, override: str | None = None) -> Profile:
+    override = override or os.environ.get("ALIGNNER_PROFILE")
+    if hw.cuda_devices and hw.vram_gb >= 4: tier = "gpu"
+    elif hw.physical_cores >= 8 and hw.ram_gb >= 24: tier = "high"
+    elif hw.physical_cores <= 2 or hw.ram_gb <= 8: tier = "low"
+    else: tier = "standard"
+    tier = override if override in {"low", "standard", "high", "gpu"} else tier
+    p = PROFILES[tier](hw)
+    if n_photos > 150:
+        p.max_features = min(p.max_features, 8000); p.feature_max_side = min(p.feature_max_side, 1600)
+    if video: p.seq_window = min(p.seq_window, 6); p.retrieval_k = min(p.retrieval_k, 8)
+    if video and n_photos > 150: p.keyframe_first = True
+    return p
+
+def apply_runtime(p: Profile) -> None:
+    import cv2
+    cv2.setNumThreads(p.cv2_threads_outside)
+```
+
+### 7.8 Tests to add
+- Probe fallbacks: monkeypatch each probe to raise, and check `detect()` returns defaults without crashing.
+- Tier choice: fake hardware for 2 cores/8 GB → low; 4 cores/16 GB/no GPU → standard; 8 cores/32 GB → high; CUDA with 6 GB → gpu.
+- i5-7500 profile: workers 4, features 8000 and side 1600 above 150 photos, checks 24, video window 6 and retrieval 8.
+- Overrides: env var and CLI beat automatic choice; invalid values are ignored.
+- Backend fallback: a fake GPU backend that raises or throws MemoryError falls back to CPU and logs it.
+- Cache: second call reads `hardware.json`; a changed hardware key invalidates it.
+- Determinism: results with 4 workers equal results with 1 worker on the synthetic scene.
+
+## 8. Phased roadmap (revised so Phase 1 gives the biggest share of the gain)
+
+**Phase 1 — biggest share, days to about 2 weeks, CPU only**
+- Pair pruning for ordered capture (#1), feature cap and downscale (#2), FLANN checks 24 and conditional guided matching (#3), nested threading off in the 4 worker threads (#4), cached cross-check and photo→tracks index (#5).
+- Minimal hardware profile: detect cores and RAM, set workers = min(4, cores) on this class of PC, set thread limits, log the profile.
+- Expected (estimate): 500 ordered photos from about 2–5 h to about 30–60 min.
+
+**Phase 2 — medium, 2–6 weeks**
+- Keyframe-first reconstruction for video (#6), early-exit RANSAC (#7), cheaper focal search (#8), vectorised loop check (#9), BA improvements (#10), disk cache and memory-mapped features (#11), parallel dense (#12).
+- Full auto-adaptation: tiers, dataset scaling, overrides, calibration, mid-run RAM monitor.
+- Expected (estimate): about 17–35 min for 500 ordered photos; 30–50 min for hard or unordered sets.
+
+**Phase 3 — big bets, months**
+- Global SfM mapper (#13), divide-and-conquer clusters (#14), backend interface with optional OpenCL/CUDA implementations that fall back to CPU (#16). Learned matchers stay out unless a dedicated GPU is present (#17).
+- Expected: large unordered sets and 1000-photo sets into the minutes range.
+
+**Benchmark protocol.** Run on the i5-7500 itself, idle: synthetic 24, 80 and, if time allows, 300 photos; one real ordered set of 300–500 photos; one unordered set. Record per-stage time, peak RAM, placed photos, points, mean reprojection error, and compare with the current version.
+
+## 9. Not done / caveats
+- Nothing was measured on an i5-7500. The box has 8 cores and was heavily loaded; two runs were killed by out-of-memory events on the shared box.
+- The 80-photo full run, the dense timing, and the count of verified pairs kept after pruning did not complete. The threads-vs-processes comparison ran on the 8-core box, not on an i5-7500.
+- All 300/500-photo runtimes, RAM figures and speedups are estimates unless marked measured.
+- No speed change was implemented.
+
+
+## 10. Phase 1 implementation log
+
+*29 Dec 2026, branch `perf/phase1-quick-wins` (from `bot/speed-notes`). This supersedes "No speed change was implemented" in section 9.*
+
+**Summary.** Three changes are in. With default settings the reconstruction is bit-identical to before (same hash of all poses and 3D points). The gain is small: about 2–4 % less CPU time on 16–24 photos. **These safe changes alone do not turn hours into minutes.** The lighter FLANN search is available as a setting but left off by default because it cost quality on sparse photos.
+
+### Changes
+
+1. **No nested threads in worker pools** (`ea28a81`). New `src/cpu_threads.py`. `configure_env()` runs from `src/__init__.py` (and `app.py` imports `src` before NumPy) and sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` to the number of physical cores unless the user set them. `WorkerPool` replaces `ThreadPoolExecutor` in `src/sfm.py` (extract, match, `_rotations_at`, `_sweep_focal`), `src/rescue.py`, `src/rescue_parts.py` and `src/join_parts.py`. While a pool runs, OpenCV and OpenBLAS use one thread; afterwards they get theirs back. `cv2.setNumThreads` is process-wide, so it is set around the pool. Worker counts are unchanged and threads are kept. Overrides: `ALIGNNER_THREADS=N` caps threads; `ALIGNNER_NESTED_THREADS=1` restores the old behaviour. Tests: `tests/test_cpu_threads.py`.
+2. **FLANN effort is a setting** (`aa5485f`). `FLANN_CHECKS` and `GUIDED_CHECKS` in `src/sfm.py`, also `IncrementalSfM(flann_checks=, guided_checks=)` or `ALIGNNER_FLANN_CHECKS` / `ALIGNNER_GUIDED_CHECKS`. Used by `_flann_matches`, `_matcher` and `_guided`. Defaults stay 48 and 64 (see below). Wide-angle and rescue matching keep 64 regardless. Tests: `tests/test_flann_checks.py`.
+3. **Growth index, cached cross-check, batched loop check** (`9650509`).
+   - New `src/track_index.py` (`TrackIndex`): observations per photo, built once per growth loop (`_grow`, `register_ready`, `_partial_fit`) and rebuilt when `filter_points` removes observations. Used for correspondences in `register_next`/`_register_plain`, neighbours (`_near`) and point selection in local `bundle_adjust`. Order is preserved. Calls outside these loops use the old code.
+   - `src/cross_check.py`: a whole `CrossCheck` can't be reused between steps because BA moves the points. Instead tables come from the index, keypoint search trees are kept across steps, each photo's own geometry is computed once, point sets are built lazily, and cameras that provably can't share 10 points are skipped (`_bounds`, `_maybe`).
+   - `IncrementalSfM._loop_bad`: rotation comparisons are batched in NumPy; values within 1e-6° of the limit are recomputed the old way.
+   - Tests: `tests/test_growth_index.py` compares against the old code.
+
+### Where it was measured
+
+Shared Linux VM: 8 vCPU Intel Xeon (AVX-512), 16 GB RAM, no GPU, Python 3.11, OpenCV 5.1.0, NumPy 2.4.6, SciPy 1.17.1. **Not an i5-7500.** Runs were pinned to 4 vCPUs and told there were 4 cores. Other jobs kept the load average around 25–37 on 8 cores, so **wall times are too noisy to compare** (identical code varied by 20–40 %). CPU time was stable within about 3 % and is the better guide. Fixed seeds. Scenes come from `tests/synthetic_scene.py`; the repo ships no `bench.json` or real photo set for `bench.py`.
+
+### Timings (measured)
+
+| 16 photos, 960×720 (measured, medians) | Baseline (4 runs) | + threads (4 runs) | + index, cache, batched loop check (3 runs) |
+|---|---|---|---|
+| Total CPU time (s) | 80.2 | 80.1 | 78.4 |
+| Total wall time (s), range | 52.8 (49–56) | 51.1 (49–64) | 66.1 (52–73) |
+| Load average during runs | 27 | 31 | 35 |
+| Features (s) | 2.3 | 2.1 | 2.6 |
+| Matching incl. loop check (s) | 21.2 | 22.3 | 25.0 |
+| Loop check, both calls (s) | 3.5 | 3.0 | 2.3 |
+| … of which `_loop_bad` (s) | 1.81 | 1.59 | 0.04 |
+| Focal search (s) | 20.5 | 20.3 | 23.6 |
+| Growth (s) | 5.2 | 5.8 | 5.1 |
+| … `register_next` (s) | 0.83 | 0.85 | 0.49 |
+| … cross-check build (s) | 0.38 | 0.43 | 0.23 |
+| Bundle adjustment, main thread (s) | 4.6 | 5.4 | 4.9 |
+
+| 24 photos, 1280×960 (measured, 1 run each) | Baseline | All changes |
+|---|---|---|
+| Total CPU time (s) | 253.6 | 244.2 |
+| Total wall time (s) | 122.8 | 116.1 |
+| Load average at start | 1 | 37 |
+| Features (s) | 3.4 | 4.9 |
+| Matching incl. loop check (s) | 57.7 | 61.0 |
+| Loop check (s) | 14.0 | 4.3 |
+| … of which `_loop_bad` (s) | 9.69 | 0.16 |
+| Focal search (s) | 32.0 | 25.5 |
+| Growth (s) | 20.5 | 16.5 |
+| … `register_next` (s) | 3.45 | 1.48 |
+| … cross-check build (s) | 1.74 | 0.66 |
+| Bundle adjustment, main thread (s) | 16.7 | 16.0 |
+
+Matching only, 16 photos, 4 interleaved rounds (medians): nested threads 14.8 s wall / 40.7 s CPU; limited 13.8 s / 40.9 s; limited with FLANN 24: 10.4 s / 33.7 s. **The earlier 1.44× from limiting nested threads did not reproduce.** It was one comparison on a loaded box. The change is kept because results are identical and it costs nothing measurable.
+
+Isolated growth helpers, 120-photo synthetic drum, 80 placed, 30,000 tracks (best of 3; outputs identical):
+
+| Isolated measurement (CPU time) | Before | After | Speedup |
+|---|---|---|---|
+| Correspondences for the next photo | 158 ms | 22 ms | 7.2× |
+| Neighbours for local BA | 30 ms | 11 ms | 2.6× |
+| Cross-check build | 353 ms | 101 ms | 3.5× |
+| Cross-check `share_seen` | 66 ms | 53 ms | 1.3× |
+| Cross-check `table` | 10.1 s | 9.1 s | 1.1× |
+| `_loop_bad`, 60 photos, 540 pairs | 968 ms | 26 ms | 37× |
+
+### Quality (measured)
+
+| Scene (measured) | Version | Registered | 3D points | Mean reproj. error (px) | Mean track length | Verified pairs | Pose error vs truth |
+|---|---|---|---|---|---|---|---|
+| 16 photos | baseline, + threads, all changes | 16/16 | 23,685 | 0.1765 | 3.045 | 60 | 0.00184 |
+| 24 photos | baseline, all changes | 24/24 | 43,112 | 0.2194 | 4.168 | 183 | 0.00058 |
+
+### Backed off: lighter FLANN search
+
+| Scene | FLANN / guided checks | Registered | 3D points | Reproj. (px) | Track length | Verified pairs | CPU s |
+|---|---|---|---|---|---|---|---|
+| 16 photos | 48 / 64 (default) | 16/16 | 23,685 | 0.1765 | 3.045 | 60 | 80 |
+| 16 photos | 24 / 64 | 16/16 | 23,747 (+0.3 %) | 0.1753 | 3.031 | 60 | 71 |
+| 16 photos | 24 / 48 | 16/16 | 23,187 (−2.1 %) | 0.1693 | 2.958 | 60 | 64 |
+| 16 photos | 24 / 32 | 16/16 | 22,067 (−6.8 %) | 0.1636 | 2.872 | 60 | 58 |
+| 12 photos, lens distortion | 48 / 64 (default) | 12/12 | 18,602 | 0.1627 | 2.497 | 38 | 40 |
+| 12 photos, lens distortion | 24 / 64 | 12/12 | 18,356 (−1.3 %) | 0.1570 | 2.484 | 37 | 35 |
+
+| FLANN checks (14 photos, 640×480, 2,000 features) | Pairs, normal indexes | Pairs, compact big-set mode | Pairs in common | Existing test |
+|---|---|---|---|---|
+| 48 (default) | 30 | 29 | 29 | pass |
+| 40 | 29 | 29 | 28 | pass (derived) |
+| 32 | 28 | 27 | 25 | fail |
+| 24 | 27 | 24 | 23 | fail |
+
+- FLANN 24 saves about 17 % of matching CPU (1.2×, not the 1.45× seen earlier). It looked acceptable on well-textured scenes, but on the small sparse scene in `tests/test_big_sets.py` it lost 10–17 % of verified pairs and failed `test_matching_with_indexes_built_as_needed_finds_the_same_pairs`. 32 failed too. Default left at 48; `ALIGNNER_FLANN_CHECKS=24` opts in.
+- Guided matching below 64 lost more than 2 % of points. Left at 64.
+
+### Tests
+
+The full suite (271 tests) took 46 minutes in an earlier run on this commit, so the 14 SfM-related files were run: ba_memory, big_sets, cross_check, degenerate_pairs, lens_choice, look_alike_pairs, loop_check, one_line_up, retry_left_out, same_but_faster, sfm, triangulate_fast, dark_photos, versions.
+- After: **78 passed** (66 existing + 12 new).
+- Before: **56 passed** in this session; the other 10 (`test_sfm.py` end-to-end) were skipped to save time and passed in the earlier full run (267 passed, 4 skipped).
+
+### Estimate for the i5-7500 (not measured)
+
+With defaults, expect roughly **0–5 % off** on small sets and perhaps **5–15 % off** on 300–500 photo sets, where the loop check and growth bookkeeping weigh more. A 2–5 hour run of 500 photos stays in the hours. Opting in to FLANN 24 might add about 5–10 %.
+
+### Next steps
+
+1. Re-time on the idle i5-7500 with one real 100–300 photo set.
+2. Try a lighter FLANN search only for pairs that are clearly strong, falling back to 48 for weak pairs, and validate on real photos.
+3. Move on to the larger levers, each behind a quality check on real data: pair pruning with a safety net for weakly linked photos, keyframe-first reconstruction, a cheaper focal search, and faster BA (BA is most of growth).
+4. Reconcile with the separate hardware-profile work on `perf-notes` (`src/hw_profile.py`), which overlaps with `src/cpu_threads.py`.

@@ -38,12 +38,14 @@ import copy
 import os
 import threading
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from .cpu_threads import WorkerPool as ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from . import cpu_threads
 from .track_diagnostics import TrackDiagnostics
+from .track_index import TrackIndex, kps_of, xyz_of
 from . import ignore
 from .cross_check import REAL, CrossCheck
 from .join_parts import pose_from_points
@@ -52,7 +54,30 @@ from .rescue import Rescue, cells, pose_is_real
 import cv2
 import numpy as np
 
+cpu_threads.apply_override()
+
 logger = logging.getLogger(__name__)
+
+# How hard FLANN looks for each feature's nearest neighbours (leaves visited). Fewer is
+# faster but finds fewer true matches. The defaults keep the matches Alignner always had:
+# in tests 24 or 32 for the first matching lost 7-17 % of the verified pairs on small,
+# sparse photos, and 48 or 32 for guided matching cost more than 2 % of the 3D points.
+# ALIGNNER_FLANN_CHECKS / ALIGNNER_GUIDED_CHECKS in the environment, or the same names
+# (lower case) given to IncrementalSfM, opt in to a lighter search.
+FLANN_CHECKS = 48           # first matching: 2 nearest neighbours and the check back
+GUIDED_CHECKS = 64          # guided matching: 8 nearest neighbours along the epipolar line
+
+
+def _checks(given, env: str, default: int) -> int:
+    """A positive whole number from the argument, else the environment, else the default."""
+    for v in (given, os.environ.get(env)):
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            return n
+    return default
 
 # ─────────────────────────────────────────────────────────────── data types
 
@@ -267,6 +292,9 @@ class _IndexCache:
 
 
 class IncrementalSfM:
+    flann_checks = FLANN_CHECKS
+    guided_checks = GUIDED_CHECKS
+
     def __init__(
         self,
         detector: str = "sift",
@@ -288,6 +316,8 @@ class IncrementalSfM:
         per_image_lens="auto",
         local_contrast: bool = True,
         rescue: bool = True,
+        flann_checks: Optional[int] = None,
+        guided_checks: Optional[int] = None,
     ):
         self.detector_name = detector.lower()
         self.max_features = max_features
@@ -300,6 +330,8 @@ class IncrementalSfM:
         self.sequential_window = sequential_window
         self.focal_override = focal_px
         self.affine_mode = affine            # True / False / "auto"
+        self.flann_checks = _checks(flann_checks, "ALIGNNER_FLANN_CHECKS", FLANN_CHECKS)
+        self.guided_checks = _checks(guided_checks, "ALIGNNER_GUIDED_CHECKS", GUIDED_CHECKS)
         self.guided = guided                 # epipolar-guided matching after verification
         self.complete = complete             # track completion before the final refinement
         self.loop_check = loop_check         # leave out pairs whose rotation doesn't fit the way round
@@ -536,7 +568,7 @@ class IncrementalSfM:
 
     def extract(self, paths: List[str]) -> Tuple[Dict[int, Camera], List[View]]:
         import os
-        from concurrent.futures import ThreadPoolExecutor
+        from .cpu_threads import WorkerPool as ThreadPoolExecutor
         cameras: Dict[Tuple, Camera] = {}
         views: List[View] = []
         # photos in parallel (OpenCV releases the GIL); results and progress in order, on this thread
@@ -626,7 +658,7 @@ class IncrementalSfM:
     def _matcher(self):
         if self.detector_name == "orb":
             return cv2.BFMatcher(cv2.NORM_HAMMING)
-        return cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=48))
+        return cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=self.flann_checks))
 
     def _ratio_matches(self, matcher, d1, d2) -> np.ndarray:
         """Lowe ratio test one way, then a mutual-nearest check on the survivors only."""
@@ -707,13 +739,13 @@ class IncrementalSfM:
         check accepts any description of the same spot."""
         if pts_i is not None:
             return self._flann_matches_spatial(idx_j, d_i, idx_i, d_j, pts_i, pts_j)
-        nn, dd = idx_j.knnSearch(d_i, 2, params=dict(checks=48))
+        nn, dd = idx_j.knnSearch(d_i, 2, params=dict(checks=self.flann_checks))
         ok = dd[:, 0] < (self.ratio ** 2) * dd[:, 1]                 # squared L2 distances
         q = np.flatnonzero(ok).astype(np.int64)
         if not len(q):
             return np.zeros((0, 2), dtype=np.int64)
         t = nn[q, 0].astype(np.int64)
-        back, _ = idx_i.knnSearch(np.ascontiguousarray(d_j[t]), 1, params=dict(checks=48))
+        back, _ = idx_i.knnSearch(np.ascontiguousarray(d_j[t]), 1, params=dict(checks=self.flann_checks))
         keep = back[:, 0].astype(np.int64) == q
         return np.stack([q[keep], t[keep]], axis=1)
 
@@ -759,7 +791,9 @@ class IncrementalSfM:
             return g
 
         def one_way(idx_b, d_a, pa, pb, Fab, knn=None):
-            nn, dd = knn if knn is not None else idx_b.knnSearch(d_a, k, params=dict(checks=64))
+            # wide-angle (affine) matching is the retry for hard photos: it keeps its full search
+            checks = 64 if self.affine else self.guided_checks
+            nn, dd = knn if knn is not None else idx_b.knnSearch(d_a, k, params=dict(checks=checks))
             nn = nn.astype(np.int64)
             la = np.c_[pa, np.ones(len(pa))] @ Fab.T                    # epipolar lines in b
             la /= np.linalg.norm(la[:, :2], axis=1, keepdims=True) + 1e-12
@@ -898,7 +932,7 @@ class IncrementalSfM:
         else:
             # one FLANN index per photo, pairs matched in parallel (OpenCV releases the GIL)
             import os
-            from concurrent.futures import ThreadPoolExecutor
+            from .cpu_threads import WorkerPool as ThreadPoolExecutor
             used = sorted({k for pair in cand for k in pair})
             # an index is about 1.5x its photo's descriptors as float32 (4 bytes a number)
             per_index = 1.5 * sum(len(views[k].descriptors) * 128 * 4 for k in used) / max(1, len(used))
@@ -1038,10 +1072,27 @@ class IncrementalSfM:
         def deg(R):
             return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))))
 
-        def readings(a, b):                     # rotations from photo a to photo b
-            if (a, b) in cands:
-                return cands[(a, b)]
-            return [R.T for R in cands.get((b, a), [])]
+        stacks: Dict[Tuple[int, int], np.ndarray] = {}
+
+        def readings(a, b):                     # rotations from photo a to photo b, stacked
+            got = stacks.get((a, b))
+            if got is None:
+                if (a, b) in cands:
+                    got = np.array(cands[(a, b)], np.float64).reshape(-1, 3, 3)
+                else:
+                    got = np.array([R.T for R in cands.get((b, a), [])], np.float64).reshape(-1, 3, 3)
+                stacks[(a, b)] = got
+            return got
+
+        def agree(Rs, Vs):
+            """(len(Rs), len(Vs)): whether each two rotations are within max_deg. The trace of
+            R @ V.T is the sum of R * V; right on the limit the one-by-one sum decides."""
+            tr = Rs.reshape(-1, 9) @ Vs.reshape(-1, 9).T
+            d = np.degrees(np.arccos(np.clip((tr - 1) / 2, -1, 1)))
+            ok = d <= max_deg
+            for x, y in zip(*np.nonzero(np.abs(d - max_deg) < 1e-6)):
+                ok[x, y] = deg(Rs[x] @ Vs[y].T) <= max_deg
+            return ok
 
         nbr: Dict[int, set] = {}
         for i, j in cands:
@@ -1052,10 +1103,18 @@ class IncrementalSfM:
             if len(cs) < 2:
                 continue
             votes = [0] * len(cs)
-            for c in nbr[a] & nbr[b]:
-                via = [R2 @ R1 for R1 in readings(a, c) for R2 in readings(c, b)]
-                for x, R in enumerate(cs):
-                    votes[x] += min(deg(R @ V.T) for V in via) <= max_deg
+            via, owner = [], []
+            for n, c in enumerate(nbr[a] & nbr[b]):
+                r1, r2 = readings(a, c), readings(c, b)
+                if not len(r1) or not len(r2):
+                    raise ValueError("min() arg is an empty sequence")
+                via.append((r2[None] @ r1[:, None]).reshape(-1, 3, 3))
+                owner.append(np.full(len(via[-1]), n))
+            if via:
+                ok = agree(readings(a, b), np.concatenate(via))
+                owner = np.concatenate(owner)
+                # one vote per third photo when any route through it agrees
+                votes = [len(np.unique(owner[row])) for row in ok]
             choice[(a, b)] = max(range(len(cs)), key=lambda x: (votes[x], x == 0))
         adj: Dict[int, list] = {}
         for (i, j) in cands:
@@ -1083,16 +1142,26 @@ class IncrementalSfM:
                 for w2, a2, b2 in adj[b]:
                     if b2 not in comp:
                         heapq.heappush(heap, (-w2, a2, b2))
-        bad, n_ok, n_all = set(), 0, 0
-        for k in cands:
-            if k in tree or comp[k[0]] != comp[k[1]]:
-                continue
-            want = world[k[1]] @ world[k[0]].T
-            n_all += 1
-            if min(deg(R @ want.T) for R in cands[k]) > max_deg:
-                bad.add(k)
-            else:
-                n_ok += 1
+        bad, n_ok = set(), 0
+        keys = [k for k in cands if k not in tree and comp[k[0]] == comp[k[1]]]
+        n_all = len(keys)
+        if keys:
+            want = np.array([world[k[1]] for k in keys]) @ np.array([world[k[0]].T for k in keys])
+            cnt = np.array([len(cands[k]) for k in keys])
+            if not cnt.all():
+                raise ValueError("min() arg is an empty sequence")
+            Rs = np.concatenate([readings(*k) for k in keys])
+            owner = np.repeat(np.arange(n_all), cnt)
+            tr = np.einsum("nij,nij->n", Rs, want[owner])
+            d = np.degrees(np.arccos(np.clip((tr - 1) / 2, -1, 1)))
+            over = d > max_deg
+            for x in np.flatnonzero(np.abs(d - max_deg) < 1e-6).tolist():
+                over[x] = deg(Rs[x] @ want[owner[x]].T) > max_deg
+            # as min(): a NaN in front stays in front, and NaN > max_deg is False
+            first = np.cumsum(cnt) - cnt
+            all_over = np.logical_and.reduceat(over, first) & ~np.isnan(d[first])
+            bad = {keys[x] for x in np.flatnonzero(all_over).tolist()}
+            n_ok = n_all - len(bad)
         return bad, n_ok, n_all
 
     # -- 4 tracks ------------------------------------------------------------
@@ -1311,12 +1380,14 @@ class IncrementalSfM:
         free intrinsics. Returns (registered, median reprojection px, focal per camera)."""
         if not self.initialize(cams, views, pairs, tracks):
             return 0, float("inf"), {}
-        while len([v for v in views if v.registered]) < max_views:
-            vid = self.register_next(cams, views, tracks)
-            if vid is None:
-                break
-            self.triangulate(cams, views, tracks)
-            self.bundle_adjust(cams, views, tracks, refine_intrinsics=False, max_nfev=15)
+        def steps():
+            while len([v for v in views if v.registered]) < max_views:
+                vid = self.register_next(cams, views, tracks)
+                if vid is None:
+                    break
+                self.triangulate(cams, views, tracks)
+                self.bundle_adjust(cams, views, tracks, refine_intrinsics=False, max_nfev=15)
+        self._indexed(views, tracks, steps)
         for _ in range(2):
             self.bundle_adjust(cams, views, tracks, max_nfev=40)
             self.triangulate(cams, views, tracks)
@@ -1452,10 +1523,31 @@ class IncrementalSfM:
         return float(np.median(angs)) if angs else 0.0
 
     # -- 6 registration ------------------------------------------------------
-    def _register_plain(self, cams, views, tracks) -> Optional[int]:
-        """The quick way, for live capture and rough setups (rescue off): most points first,
-        and stop at the first photo with too few."""
-        # 2D–3D correspondences per unregistered image
+    _scope = None           # (views, tracks) while a growth loop runs: observations only change in filter_points
+    _index = None
+
+    def _indexed(self, views, tracks, fn, *args):
+        """Run a growth loop with a photo -> tracks index (same results, less walking)."""
+        outer = (self._scope, self._index)
+        self._scope, self._index = (views, tracks, len(tracks)), None
+        try:
+            return fn(*args)
+        finally:
+            self._scope, self._index = outer
+
+    def _track_index(self, views, tracks) -> Optional[TrackIndex]:
+        s = self._scope
+        if s is None or s[0] is not views or s[1] is not tracks or s[2] != len(tracks):
+            return None
+        if self._index is None:
+            self._index = TrackIndex(tracks, len(views))
+        return self._index if self._index.usable else None
+
+    def _correspondences(self, views, tracks) -> dict:
+        """2D–3D correspondences per unregistered image."""
+        index = self._track_index(views, tracks)
+        if index is not None:
+            return index.correspondences(views)
         corr: Dict[int, List[Tuple[int, np.ndarray]]] = {}
         for t in tracks:
             if t.xyz is None:
@@ -1463,12 +1555,23 @@ class IncrementalSfM:
             for vid, kp in t.obs.items():
                 if not views[vid].registered:
                     corr.setdefault(vid, []).append((kp, t.xyz))
+        return corr
+
+    def _near(self, views, tracks, vid, k) -> List[int]:
+        index = self._track_index(views, tracks)
+        return self._neighbours(views, tracks, vid, k) if index is None else index.neighbours(views, vid, k)
+
+    def _register_plain(self, cams, views, tracks) -> Optional[int]:
+        """The quick way, for live capture and rough setups (rescue off): most points first,
+        and stop at the first photo with too few."""
+        # 2D–3D correspondences per unregistered image
+        corr = self._correspondences(views, tracks)
         for vid, items in sorted(corr.items(), key=lambda kv: -len(kv[1])):
             if len(items) < max(12, self.min_inliers // 2):
                 return None
             v, cam = views[vid], cams[views[vid].camera_id]
-            obj = np.array([x for _, x in items], dtype=np.float64)
-            img = undistort_points(cam, v.keypoints[[k for k, _ in items]])
+            obj = xyz_of(items)
+            img = undistort_points(cam, v.keypoints[kps_of(items)])
             try:
                 ok, rvec, tvec, inl = cv2.solvePnPRansac(
                     obj, img, np.eye(3), None, iterationsCount=2000,
@@ -1490,20 +1593,14 @@ class IncrementalSfM:
         and is tried again once it has clearly more points to hold on to."""
         if not self.rescue:
             return self._register_plain(cams, views, tracks)
-        corr: Dict[int, List[Tuple[int, np.ndarray]]] = {}
-        for t in tracks:
-            if t.xyz is None:
-                continue
-            for vid, kp in t.obs.items():
-                if not views[vid].registered:
-                    corr.setdefault(vid, []).append((kp, t.xyz))
+        corr = self._correspondences(views, tracks)
         tried = self.__dict__.setdefault("_pnp_tried", {})
 
         check = None
 
         def rank(kv):
             v, cam = views[kv[0]], cams[views[kv[0]].camera_id]
-            return -cells(v.keypoints[[k for k, _ in kv[1]]], cam.width, cam.height) * min(len(kv[1]), 200)
+            return -cells(v.keypoints[kps_of(kv[1])], cam.width, cam.height) * min(len(kv[1]), 200)
         may = getattr(self, "_may_place", None)       # set while a part is built (src/rescue_parts.py)
         for vid, items in sorted(corr.items(), key=rank):
             if may is not None and not may(views, vid):
@@ -1512,8 +1609,8 @@ class IncrementalSfM:
                 continue
             self._borrow_lens(cams, views, vid)
             v, cam = views[vid], cams[views[vid].camera_id]
-            obj = np.array([x for _, x in items], dtype=np.float64)
-            kps = v.keypoints[[k for k, _ in items]]
+            obj = xyz_of(items)
+            kps = v.keypoints[kps_of(items)]
             img = undistort_points(cam, kps)
             tried[vid] = len(items)
             try:
@@ -1556,6 +1653,9 @@ class IncrementalSfM:
 
     def cross_check(self, cams, views, tracks) -> CrossCheck:
         """The cross-check, with how much agreement this scan can be expected to show."""
+        index = self._track_index(views, tracks)
+        if index is not None:
+            return CrossCheck(cams, views, tracks, getattr(self, "_bar", None) or REAL, index=index)
         return CrossCheck(cams, views, tracks, getattr(self, "_bar", None) or REAL)
 
     def split_false_joins(self, cams, views, tracks, strict: bool = False) -> int:
@@ -1596,10 +1696,13 @@ class IncrementalSfM:
 
     def register_ready(self, cams, views, tracks) -> int:
         """Place the photos the last one opened the way for, without a full refinement."""
+        return self._indexed(views, tracks, self._register_ready_steps, cams, views, tracks)
+
+    def _register_ready_steps(self, cams, views, tracks) -> int:
         n = 0
         while (vid := self.register_next(cams, views, tracks)) is not None:
             self.triangulate(cams, views, tracks)
-            self.bundle_adjust(cams, views, tracks, view_ids=[vid] + self._neighbours(views, tracks, vid, 8),
+            self.bundle_adjust(cams, views, tracks, view_ids=[vid] + self._near(views, tracks, vid, 8),
                                refine_intrinsics=False, max_nfev=25, max_points=6000)
             n += 1
         return n
@@ -1850,7 +1953,11 @@ class IncrementalSfM:
         fixed = set(fix_first or [reg[0].id])
         free_views = [v for v in free_views if v.id not in fixed]
         free_set = {v.id for v in free_views}
-        pts = [t for t in tracks if t.xyz is not None and (view_ids is None or any(v in free_set for v in t.obs))]
+        index = self._track_index(views, tracks) if view_ids is not None else None
+        if index is not None:
+            pts = index.seen_by(free_set)
+        else:
+            pts = [t for t in tracks if t.xyz is not None and (view_ids is None or any(v in free_set for v in t.obs))]
         if not pts:
             if self._diagnostics is not None:
                 self._diagnostics.bundle_adjust_event(0, 0.0)
@@ -2184,6 +2291,8 @@ class IncrementalSfM:
         for k, vids in bad.items():
             for vid in vids:
                 live[k].obs.pop(vid, None)
+        if bad and self._index is not None:
+            self._index = None                      # observations changed: index them again
         removed = 0
         for k, t in enumerate(live):
             if err_n[k] < 2:
@@ -2449,6 +2558,9 @@ class IncrementalSfM:
 
     def _grow(self, cams, views, tracks) -> int:
         """Place photo after photo until none fits; refine along the way."""
+        return self._indexed(views, tracks, self._grow_steps, cams, views, tracks)
+
+    def _grow_steps(self, cams, views, tracks) -> int:
         n_total, since_global, placed = len(views), 0, 0
         while True:
             vid = self.register_next(cams, views, tracks)
@@ -2464,7 +2576,7 @@ class IncrementalSfM:
             self.triangulate(cams, views, tracks)
             if self._diagnostics is not None:
                 self._diagnostics.stage_snapshot(f'after_registration_{vid}', tracks, views, cams)
-            neigh = self._neighbours(views, tracks, vid, 8)
+            neigh = self._near(views, tracks, vid, 8)
             self.bundle_adjust(cams, views, tracks, view_ids=[vid] + neigh, refine_intrinsics=False, max_nfev=25,
                                max_points=6000)
             since_global += 1
