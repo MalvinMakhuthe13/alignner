@@ -732,9 +732,10 @@ class IncrementalSfM:
     # ALIGNNER_PRIOR_PAIRS=1 turns it on (any set from 3 photos), "auto" on the instance uses it
     # from prior_pairs_from photos. OFF by default for now: on the 48-photo flyover grid it
     # verified 398 of 402 candidates (overlap much denser than ~12 per photo) and camera centres
-    # came out less exact than with every pair (median 0.48% vs 0.39% of scene size). Orbits
-    # were equal or better at 2x speed. Turn on by default once the budget adapts to how many
-    # candidates verify (see docs/ALIGNMENT_PRIORS_PLAN.md).
+    # came out less exact than with every pair (median 0.48% vs 0.39% of scene size). The
+    # adaptive budget (PairChooser.denser) brings that back to exactly main's 0.39%/0.61%. Still
+    # off: on orbit_gap the median camera-centre error is 0.014% vs 0.011% with every pair
+    # (max equal, 0.029%), and peak RAM on orbit48 is ~8% higher.
     prior_pairs = False
     prior_pairs_from = 30
 
@@ -1089,6 +1090,20 @@ class IncrementalSfM:
                         out += got
                         cand += extra
                         self._note(f"weakly linked photos: {len(got)} of {len(extra)} extra pairs verified")
+                    ch = self._chooser
+                    if self._scale is None and ch.ordered and len(out) >= ch.dense_rate * len(cand):
+                        # nearly every candidate verified: overlap is denser than the budget
+                        for rnd in range(ch.dense_rounds):
+                            extra = ch.denser(rnd)
+                            if not extra:
+                                break
+                            self._p(0.5, f"Photos overlap a lot: trying {len(extra)} more pairs")
+                            got = [g for g in ex.map(work, extra) if g is not None]
+                            out += got
+                            cand += extra
+                            self._note(f"dense overlap: {len(got)} of {len(extra)} more pairs verified")
+                            if len(got) < ch.keep_rate * len(extra):
+                                break
                     out.sort(key=lambda g: (g.i, g.j))
                     if self.guided and defer:
                         from .pair_select import needs_guidance

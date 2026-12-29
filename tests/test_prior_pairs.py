@@ -63,3 +63,15 @@ def test_env_switches_it_on(monkeypatch):
     n = 40
     s = IncrementalSfM()
     assert len(s.candidate_pairs(n, _walk(n, loop=True))) < n * (n - 1) // 2
+
+
+def test_denser_adds_untried_look_alikes_only():
+    n = 40
+    s = IncrementalSfM()
+    s.prior_pairs = "auto"
+    first = set(s.candidate_pairs(n, _walk(n, loop=True)))
+    ch = s._chooser
+    more = ch.denser(0)
+    assert more and not (set(more) & first)                     # nothing tried twice
+    assert len(more) <= ch.dense_k * n
+    assert not (set(ch.denser(1)) & (set(more) | first))
