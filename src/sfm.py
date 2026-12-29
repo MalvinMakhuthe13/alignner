@@ -57,6 +57,27 @@ cpu_threads.apply_override()
 
 logger = logging.getLogger(__name__)
 
+# How hard FLANN looks for each feature's nearest neighbours (leaves visited). Fewer is
+# faster but finds fewer true matches. The defaults keep the matches Alignner always had:
+# in tests 24 or 32 for the first matching lost 7-17 % of the verified pairs on small,
+# sparse photos, and 48 or 32 for guided matching cost more than 2 % of the 3D points.
+# ALIGNNER_FLANN_CHECKS / ALIGNNER_GUIDED_CHECKS in the environment, or the same names
+# (lower case) given to IncrementalSfM, opt in to a lighter search.
+FLANN_CHECKS = 48           # first matching: 2 nearest neighbours and the check back
+GUIDED_CHECKS = 64          # guided matching: 8 nearest neighbours along the epipolar line
+
+
+def _checks(given, env: str, default: int) -> int:
+    """A positive whole number from the argument, else the environment, else the default."""
+    for v in (given, os.environ.get(env)):
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            return n
+    return default
+
 # ─────────────────────────────────────────────────────────────── data types
 
 
@@ -270,6 +291,9 @@ class _IndexCache:
 
 
 class IncrementalSfM:
+    flann_checks = FLANN_CHECKS
+    guided_checks = GUIDED_CHECKS
+
     def __init__(
         self,
         detector: str = "sift",
@@ -291,6 +315,8 @@ class IncrementalSfM:
         per_image_lens="auto",
         local_contrast: bool = True,
         rescue: bool = True,
+        flann_checks: Optional[int] = None,
+        guided_checks: Optional[int] = None,
     ):
         self.detector_name = detector.lower()
         self.max_features = max_features
@@ -303,6 +329,8 @@ class IncrementalSfM:
         self.sequential_window = sequential_window
         self.focal_override = focal_px
         self.affine_mode = affine            # True / False / "auto"
+        self.flann_checks = _checks(flann_checks, "ALIGNNER_FLANN_CHECKS", FLANN_CHECKS)
+        self.guided_checks = _checks(guided_checks, "ALIGNNER_GUIDED_CHECKS", GUIDED_CHECKS)
         self.guided = guided                 # epipolar-guided matching after verification
         self.complete = complete             # track completion before the final refinement
         self.loop_check = loop_check         # leave out pairs whose rotation doesn't fit the way round
@@ -629,7 +657,7 @@ class IncrementalSfM:
     def _matcher(self):
         if self.detector_name == "orb":
             return cv2.BFMatcher(cv2.NORM_HAMMING)
-        return cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=48))
+        return cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=self.flann_checks))
 
     def _ratio_matches(self, matcher, d1, d2) -> np.ndarray:
         """Lowe ratio test one way, then a mutual-nearest check on the survivors only."""
@@ -710,13 +738,13 @@ class IncrementalSfM:
         check accepts any description of the same spot."""
         if pts_i is not None:
             return self._flann_matches_spatial(idx_j, d_i, idx_i, d_j, pts_i, pts_j)
-        nn, dd = idx_j.knnSearch(d_i, 2, params=dict(checks=48))
+        nn, dd = idx_j.knnSearch(d_i, 2, params=dict(checks=self.flann_checks))
         ok = dd[:, 0] < (self.ratio ** 2) * dd[:, 1]                 # squared L2 distances
         q = np.flatnonzero(ok).astype(np.int64)
         if not len(q):
             return np.zeros((0, 2), dtype=np.int64)
         t = nn[q, 0].astype(np.int64)
-        back, _ = idx_i.knnSearch(np.ascontiguousarray(d_j[t]), 1, params=dict(checks=48))
+        back, _ = idx_i.knnSearch(np.ascontiguousarray(d_j[t]), 1, params=dict(checks=self.flann_checks))
         keep = back[:, 0].astype(np.int64) == q
         return np.stack([q[keep], t[keep]], axis=1)
 
@@ -762,7 +790,9 @@ class IncrementalSfM:
             return g
 
         def one_way(idx_b, d_a, pa, pb, Fab, knn=None):
-            nn, dd = knn if knn is not None else idx_b.knnSearch(d_a, k, params=dict(checks=64))
+            # wide-angle (affine) matching is the retry for hard photos: it keeps its full search
+            checks = 64 if self.affine else self.guided_checks
+            nn, dd = knn if knn is not None else idx_b.knnSearch(d_a, k, params=dict(checks=checks))
             nn = nn.astype(np.int64)
             la = np.c_[pa, np.ones(len(pa))] @ Fab.T                    # epipolar lines in b
             la /= np.linalg.norm(la[:, :2], axis=1, keepdims=True) + 1e-12
