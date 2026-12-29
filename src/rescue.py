@@ -33,6 +33,7 @@ import numpy as np
 
 from .rescue_parts import PooledStages
 from .room import free_gb
+from . import hw_profile
 
 
 # ─────────────────────────────────────────────── is a fit real, or luck?
@@ -211,7 +212,7 @@ class Rescue(PooledStages):
                 at += len(d)
                 P.append(r["pts"]); D.append(d); C.append(r["colors"])
             return i, (_Wide(np.vstack(P), np.vstack(D), np.vstack(C), levels) if P else None)
-        with ThreadPoolExecutor(max_workers=max(1, min(max(3, int(free_gb() / 2)), 8, os.cpu_count() or 2))) as ex:
+        with ThreadPoolExecutor(max_workers=max(1, min(max(3, int(free_gb() / 2)), hw_profile.get_settings().rescue_workers))) as ex:
             for i, w in ex.map(one, todo):
                 self.wide[i] = w
 

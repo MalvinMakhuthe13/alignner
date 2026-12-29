@@ -27,6 +27,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from scipy.spatial import cKDTree
+from . import hw_profile
 
 
 class Surface:
@@ -230,7 +231,7 @@ def fit_parts(cams, views_a, views_b, links, Xa, Xb, hints=None, thr_rel: float 
     # drawn one after the other, worked out side by side, kept in the order drawn
     picks = [sure[rng.integers(0, len(sure), (2000, 3))] if turn % 4 and len(sure) >= 12 else
              rng.integers(0, len(A), (2000, 3)) for turn in range(max(1, rounds // 2000))]
-    with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+    with ThreadPoolExecutor(max_workers=hw_profile.get_settings().aux_workers) as ex:
         for got in ex.map(tried, picks):
             best += got
     if not best:

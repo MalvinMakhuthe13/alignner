@@ -17,6 +17,7 @@ import logging
 import sys
 from pathlib import Path
 
+from src import hw_profile  # hardware detection and thread limits, before NumPy loads
 from src.sfm import IncrementalSfM, export_colmap
 
 EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
@@ -51,6 +52,10 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.WARNING if a.quiet else logging.INFO, format="%(message)s")
+    hw_profile.get_settings()
+    if not a.quiet:
+        for _line in hw_profile.describe():
+            print(_line)
     folder = Path(a.images).expanduser()
     if not folder.is_dir():
         print(f"Photo folder not found: {folder}\n"

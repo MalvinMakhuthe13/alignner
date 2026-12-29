@@ -2,6 +2,49 @@
 
 ## Performance bottlenecks (Alignner Performance Optimizer, 2026-12-29)
 
+### Auto-adaptation (hardware detection and automatic settings)
+
+Implemented on `perf-notes`. New module `src/hw_profile.py`. It detects the hardware once per session and picks settings by rules on cores and RAM, not by machine name. Upgrades (more RAM, a new GPU, another PC or laptop) are picked up on the next start without code changes.
+
+**Detected** (`detect_hardware()`, cached, never raises, every probe has a timeout):
+- OS, physical cores and logical cores. Uses psutil if installed (it isn't a dependency), else `/proc/cpuinfo`, `sysctl hw.physicalcpu`, or PowerShell/wmic `Win32_Processor`.
+- RAM total and available: psutil, else Windows `GlobalMemoryStatusEx`, Linux `/proc/meminfo`, macOS `sysctl hw.memsize` and `vm_stat`.
+- GPUs, in order: `torch.cuda` (if installed), `nvidia-smi`, `cv2.cuda`, then Windows `Win32_VideoController` (PowerShell, then wmic; VRAM corrected from the registry `qwMemorySize` because `AdapterRAM` caps at 4 GB), Linux `lspci` (AMD VRAM from sysfs), macOS `system_profiler`.
+- Free disk space (`shutil.disk_usage`), and battery/AC: Windows `GetSystemPowerStatus`, Linux `/sys/class/power_supply`, macOS `pmset`.
+- If detection fails, it plans as a 2-core, 8 GB machine with no GPU.
+
+**Rules** (`pick_settings(profile)`):
+
+| Profile | Workers (extraction / matching and others) | OpenCV / BLAS threads | Priority | Memory budgets | Low-RAM mode | GPU |
+|---|---|---|---|---|---|---|
+| i5-7500: 4 cores / 4 threads, 16 GB, Intel HD 630 | 3 / 3 | 1 / 1 | below normal | unchanged: features 2 GB, indexes 2 GB (1 GB kept), BA 600,000 obs | no | no (CPU) |
+| 8 GB, 2-core laptop | 1 / 1 | 1 / 1 | below normal | halved: 1 GB, 1 GB (0.5 GB), 300,000 | yes, fewer extraction threads | no |
+| 16 cores / 32 threads, 64 GB, 12 GB NVIDIA | 6 / 8 (same caps as before) | 1 / 1 | normal | unchanged | no | no: no GPU alignment path exists yet |
+| 8 cores / 8 threads, 16 GB (the audit box) | 6 / 7 | 1 / 1 | below normal | unchanged | no | no |
+| Detection failed | as 2 cores, 8 GB | 1 / 1 | below normal | halved | yes | no |
+
+- Workers = logical cores − 1 (one core kept for the UI and OS), at least 1, capped at 6 for extraction and 8 for matching, as before. On machines with 9 or more threads the caps give the old values.
+- Memory budgets stay at the old values when total RAM is 12 GB or more. Below that they scale by total RAM / 16, never below a quarter. Budgets follow **total** RAM, not free RAM, so the same photos on the same PC always get the same descriptor format and the same result.
+- Low-RAM safe mode: total RAM 8.5 GB or less, or less than 3 GB available. On machines with 8.5 GB or less, extraction and rescue threads are halved.
+- On battery: workers limited to half the logical cores.
+- Below-normal priority when there are 8 or fewer logical cores, in low-RAM mode, or on battery.
+- GPU: used only if a GPU alignment path exists (`GPU_PATH_AVAILABLE`, currently False), the GPU is usable with CUDA, and it has at least 4 GB VRAM. The CPU path is always the fallback.
+
+**Overrides** (environment wins over the file):
+- `ALIGNNER_THREADS=N` sets all worker counts. `ALIGNNER_EXTRACT_WORKERS`, `ALIGNNER_MATCH_WORKERS`, `ALIGNNER_CV2_THREADS`, `ALIGNNER_BLAS_THREADS` set one each.
+- `ALIGNNER_FORCE_CPU=1` keeps everything on the CPU.
+- Any `Settings` field can be set as `ALIGNNER_<FIELD>`, for example `ALIGNNER_FEATURE_MEMORY`.
+- A JSON file: `ALIGNNER_SETTINGS=/path/settings.json`, else `~/.alignner/settings.json`, with keys such as `{"match_workers": 4}`.
+
+**Where it is wired in:**
+- Worker pools: `src/sfm.py` extraction, matching, rotation re-reads and focal search; `src/rescue.py`; `src/rescue_parts.py`; `src/join_parts.py`.
+- Memory budgets: set per `IncrementalSfM` instance from the settings. Tests that set them on an instance still work.
+- `cv2.setNumThreads` and BLAS limits are applied when settings are first read. `app.py` and `align.py` import `hw_profile` before NumPy, so the BLAS environment variables are set in time. If NumPy was already loaded, the loaded OpenBLAS libraries are limited directly (Linux and Windows).
+- Below-normal priority is set once, at the start of an alignment.
+- The Streamlit sidebar has an expander, "This computer and its settings". The CLI prints the same lines, and the Alignment log gets a one-line hardware summary.
+
+**Upgrades:** detection runs at each start, so added RAM, a new GPU or a different PC changes the settings automatically. The result is cached per session, so restart Alignner after a hardware change.
+
 ### Primary target: user's PC (i5-7500)
 
 The user's PC: **Intel Core i5-7500** (Kaby Lake, 4 cores / 4 threads, no hyper-threading, AVX2 but no AVX-512), about **16 GB RAM**, an **SSD**, and **no dedicated GPU**. Assume Intel HD 630 integrated graphics at best, so treat it as **CPU-only**. Every fix must make Alignner run well **and stay responsive** on this machine: the Streamlit UI and the OS must not freeze during a run.

@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from .cross_check import ENOUGH
+from . import hw_profile
 from .join_parts import Surface, fit_parts, move_camera, place_pooled
 
 
@@ -338,7 +339,7 @@ class PooledStages:
                 some = todo[c:c + 40]
                 self._wide_features(sorted({k for p in some for k in p}))
                 ready = [p for p in some if self.wide.get(p[0]) is not None and self.wide.get(p[1]) is not None]
-                with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+                with ThreadPoolExecutor(max_workers=hw_profile.get_settings().aux_workers) as ex:
                     fits.update(ex.map(look, ready))
                 self.tidy_indices()
             # links used for the refinement only: a point of their own for each match
@@ -528,7 +529,7 @@ class PooledStages:
         for c in range(0, len(todo), 96):
             some = todo[c:c + 96]
             self._wide_features(sorted({k for p in some for k in p}))
-            with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+            with ThreadPoolExecutor(max_workers=hw_profile.get_settings().aux_workers) as ex:
                 looked.update(zip(some, ex.map(look, some)))
         return done | set(sorted(new, key=lambda p: -looked[p])[:keep])
 
@@ -538,7 +539,7 @@ class PooledStages:
         for c in range(0, len(pairs), 48):
             chunk = pairs[c:c + 48]
             self._wide_features(sorted({k for p in chunk for k in p}))
-            with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+            with ThreadPoolExecutor(max_workers=hw_profile.get_settings().aux_workers) as ex:
                 list(ex.map(lambda p: self.wide_matches(*p), chunk))
 
     def _check_all(self, pairs) -> list:
@@ -548,7 +549,7 @@ class PooledStages:
         joining parts draws its samples from them, so a scan would come out differently on each computer."""
         pairs = list(pairs)
         new = [p for p in pairs if p not in self.raw]
-        with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+        with ThreadPoolExecutor(max_workers=hw_profile.get_settings().aux_workers) as ex:
             got = list(ex.map(self._match, pairs))
         for kept in (self.raw, self.hint):               # as if done one after the other: later stages go by order
             for p in new:

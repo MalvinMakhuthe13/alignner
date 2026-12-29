@@ -45,6 +45,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .track_diagnostics import TrackDiagnostics
 from . import ignore
+from . import hw_profile
 from .cross_check import REAL, CrossCheck
 from .join_parts import pose_from_points
 from .rescue import Rescue, cells, pose_is_real
@@ -315,6 +316,13 @@ class IncrementalSfM:
         self.per_image_lens = per_image_lens
         self.local_contrast = local_contrast   # find features in the shadows too
         self.settle = True                     # and pull what it joined on tight
+        # memory budgets for this machine (the class values on a PC with 12 GB RAM or more);
+        # a test or caller can still set them on the instance afterwards
+        _hw = hw_profile.get_settings()
+        self.feature_memory = _hw.feature_memory
+        self.index_memory = _hw.index_memory
+        self.index_memory_kept = _hw.index_memory_kept
+        self.ba_max_obs = _hw.ba_max_obs
         self.rescue = rescue                   # go back for photos the first pass couldn't place
 
     # -- helpers ------------------------------------------------------------
@@ -540,7 +548,7 @@ class IncrementalSfM:
         cameras: Dict[Tuple, Camera] = {}
         views: List[View] = []
         # photos in parallel (OpenCV releases the GIL); results and progress in order, on this thread
-        workers = max(1, min(6, (os.cpu_count() or 2)))
+        workers = hw_profile.get_settings().extract_workers      # was min(6, cores): now cores - 1, at most 6
         results = []
         # The wide-angle retry only redoes the photos the first try left out (and their
         # neighbours); every other photo keeps the features it already has.
@@ -948,7 +956,7 @@ class IncrementalSfM:
                         pass                     # keep the pair as verified, without extra matches
                 return g
 
-            workers = max(1, min(8, (os.cpu_count() or 2)))
+            workers = hw_profile.get_settings().match_workers    # was min(8, cores): now cores - 1, at most 8
             # progress is reported here, on the calling thread: UIs such as
             # Streamlit can only be updated from the thread that runs the app
             with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -1027,7 +1035,7 @@ class IncrementalSfM:
                 return None
 
         keys = list(rot)
-        with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as ex:
+        with ThreadPoolExecutor(max_workers=hw_profile.get_settings().aux_workers) as ex:
             return {k: r for k, r in zip(keys, ex.map(one, keys)) if r is not None}
 
     @staticmethod
@@ -1365,7 +1373,7 @@ class IncrementalSfM:
 
             results = []
             self._p(0.5, f"Finding the lens: trying {len(factors)} focal lengths…")
-            with ThreadPoolExecutor(max_workers=max(1, min(len(factors), os.cpu_count() or 2))) as ex:
+            with ThreadPoolExecutor(max_workers=max(1, min(len(factors), hw_profile.get_settings().focal_workers))) as ex:
                 for n, (fac, (nreg, err, fs)) in enumerate(zip(factors, ex.map(one, enumerate(factors))), start=1):
                     results.append((nreg, err, fac, fs))
                     self._p(0.5, f"Finding the lens: {n} of {len(factors)} focal lengths tried")
@@ -2349,10 +2357,14 @@ class IncrementalSfM:
         # OpenCV's random numbers (FLANN trees, RANSAC) are per thread and carry over from
         # whatever ran before: start from the same state so a set always aligns the same way
         cv2.setRNGSeed(0)
+        hw = hw_profile.get_settings()
+        if hw.lower_priority:
+            hw_profile.lower_process_priority()
         self.log = []
         self._gauge = None
         from src.versions import library_versions
         self._note(library_versions())
+        self._note(hw_profile.summary_line())
         self._said_ba_cap = False
         if self.diagnostics_dir:
             self._diagnostics = TrackDiagnostics(self.diagnostics_dir, paths, self)

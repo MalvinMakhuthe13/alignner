@@ -18,6 +18,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from src import hw_profile  # hardware detection and thread limits, before NumPy loads
+hw_profile.get_settings()
 import cv2
 import numpy as np
 import plotly.graph_objects as go
@@ -112,6 +114,12 @@ with st.sidebar:
     review_threshold = st.slider("Flag blur below", 5.0, 80.0, 18.0, 1.0)
     from src.versions import library_versions
     st.caption(library_versions())
+    try:
+        with st.expander("This computer and its settings"):
+            for _line in hw_profile.describe():
+                st.caption(_line)
+    except Exception:  # noqa: BLE001 - showing the hardware must never stop the app
+        pass
 
 ss = st.session_state
 def _is_local() -> bool:
