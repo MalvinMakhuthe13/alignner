@@ -189,10 +189,14 @@ class VideoSplatJob:
             out_dir = work / "colmap"
             shutil.rmtree(out_dir, ignore_errors=True)
             extra, binfo = None, None
+            dense, dense_note = None, None
             if int(ex.get("brush_points") or 0) > 0:
                 from .dense import brush_cloud
+                if ex.get("dense", True):
+                    dense, dense_note = _dense_cloud(rec, ex.get("dense", True),
+                                                     lambda f, m: self._bar("export", 0.8 * f, m))
                 try:
-                    bp, bc, binfo = brush_cloud(rec, None, target=int(ex["brush_points"]))
+                    bp, bc, binfo = brush_cloud(rec, dense, target=int(ex["brush_points"]))
                     extra = (bp, bc)
                 except ValueError:
                     extra, binfo = None, None
@@ -211,10 +215,14 @@ class VideoSplatJob:
             if binfo:
                 import numpy as np
                 from .dense import DenseCloud, write_ply
+                if dense is not None:
+                    write_ply(str(out_dir / "dense_points.ply"), dense, rec=rec)
                 write_ply(str(out_dir / "brush_points.ply"),
                           DenseCloud(points=extra[0], colors=extra[1], support=np.zeros(len(extra[0]), np.int32),
-                                     pairs_used=0))
+                                     pairs_used=0), rec=rec, source=dense)
                 info["brush"] = binfo
+                if dense_note:
+                    info["dense_note"] = dense_note
             if corr:
                 info["colour"] = cinfo
             report = {**rec.stats(), **info, "made_from_video": Path(self.video_path).name,
@@ -337,3 +345,27 @@ def forget(live_id: str) -> None:
 def _stop_all() -> None:
     for j in list(_JOBS.values()):
         j.stop()
+
+
+# A lighter dense build than the Normal preset: enough to seed from without holding up the one-click run.
+VIDEO_DENSE = {"max_side": 800, "per_image": 2, "step": 2, "voxels_across": 600, "refine": False}
+
+
+def _dense_cloud(rec, how, progress):
+    """(DenseCloud, None), or (None, why) when the frames give no usable surface."""
+    from . import dense as D
+    kw = dict(VIDEO_DENSE, **(how if isinstance(how, dict) else {}))
+    try:
+        from .sfm import IncrementalSfM
+        if "voxel" not in kw and sum(1 for v in rec.views if IncrementalSfM._shot_of(v.path)) >= 0.5 * len(rec.views):
+            try:
+                from .quick_preview import _orbit_frame
+                kw["voxel"] = 0.55 * _orbit_frame(rec)[3] * 2 / (0.7 * kw["voxels_across"])
+            except Exception:
+                pass
+        cloud = D.densify(rec, progress=progress, **kw)
+        if len(cloud) < 100:
+            return None, "The dense cloud came out nearly empty, so only sparse points were used."
+        return cloud, None
+    except Exception as e:  # noqa: BLE001 — carry on from sparse points, as before
+        return None, f"No dense cloud ({e}); only sparse points were used."
