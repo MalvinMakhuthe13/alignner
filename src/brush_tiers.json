@@ -1,0 +1,163 @@
+{
+  "_comment": "Brush auto-adapt settings. Tiers are chosen by kind of graphics and memory, never by model, so a new GPU needs no code change. To change values on one computer, copy this file to ~/.alignner/brush_tiers.json (or point ALIGNNER_TIERS at a copy). Flags are Brush 0.3.0 names; Alignner swaps --total-steps for --total-train-iters on newer builds and leaves out flags a build lacks.",
+  "version": 1,
+  "order": ["cpu","igpu","entry","mid","high"],
+  "presets": {"fast":"Fast preview","balanced":"Balanced","max":"Max quality"},
+  "default_preset": "balanced",
+  "rules": [
+    {"kind":"discrete","min_vram_gb":11,"tier":"high"},
+    {"kind":"discrete","min_vram_gb":4.5,"tier":"mid"},
+    {"kind":"discrete","min_vram_gb":0,"tier":"entry"},
+    {"kind":"unified","min_ram_gb":15,"tier":"entry"},
+    {"kind":"unified","tier":"igpu"},
+    {"kind":"integrated","tier":"igpu"},
+    {"kind":"unknown","tier":"igpu"},
+    {"kind":"none","tier":"cpu"}
+  ],
+  "adapters": {
+    "software": [
+      "microsoft basic",
+      "basic render",
+      "llvmpipe",
+      "softpipe",
+      "swiftshader",
+      "remote display",
+      "virtual display",
+      "parsec",
+      "vmware",
+      "virtualbox",
+      "qxl",
+      "virtio",
+      "cirrus",
+      "aspeed",
+      "bochs",
+      "hyper-v",
+      "citrix",
+      "displaylink"
+    ],
+    "integrated": [
+      "radeon graphics",
+      "radeon\\(tm\\) graphics",
+      "radeon\\(tm\\) \\d{3,4}m",
+      "radeon \\d{3,4}m",
+      "vega \\d+ graphics",
+      "vega graphics",
+      "radeon\\(tm\\) vega",
+      "graphics \\(radeon",
+      "arc\\(tm\\) graphics",
+      "arc graphics",
+      "arc\\(tm\\) 1\\d0[vt]",
+      "arc 1\\d0[vt]",
+      "arc\\(tm\\) pro 1[34]0",
+      "adreno",
+      "qualcomm"
+    ],
+    "discrete": ["arc\\(tm\\)? (pro )?[ab]\\d{2,3}","arc (pro )?[ab]\\d{2,3}","dg2","battlemage"],
+    "integrated_below_gb": 1
+  },
+  "ram_modifiers": [
+    {"below_gb":10,"resolution":0.75,"splats":0.6,"steps":0.75,"note":"lighter for about 8 GB RAM"},
+    {"below_gb":28,"resolution":1,"splats":1,"steps":1,"note":""},
+    {"below_gb":100000,"resolution":1,"splats":1.25,"steps":1,"tiers":["igpu"],"note":"more splats for 32 GB+ RAM"}
+  ],
+  "safety": {
+    "max_retries": 2,
+    "warn_free_ram_gb": 5,
+    "lower_below_free_ram_gb": 3,
+    "critical_free_ram_gb": 1,
+    "critical_seconds": 30,
+    "min_free_disk_gb": 10,
+    "low_threads": 4,
+    "fallback_max_splats": 350000,
+    "failure_markers": [
+      "out of memory",
+      "out of graphics memory",
+      "outofmemory",
+      "out_of_device_memory",
+      "out_of_host_memory",
+      "e_outofmemory",
+      "0x8007000e",
+      "buffertoobig",
+      "buffer too big",
+      "not enough memory",
+      "failed to allocate",
+      "memory allocation of",
+      "can't allocate",
+      "cannot allocate",
+      "device lost",
+      "devicelost",
+      "device_lost",
+      "device is lost",
+      "device was lost",
+      "lost device",
+      "device removed",
+      "device_removed",
+      "device_hung",
+      "device hung",
+      "device_reset",
+      "parent device is lost"
+    ],
+    "unsupported_markers": [
+      "no possible adapter",
+      "failed to find an appropriate adapter",
+      "total number of workgroup invocations",
+      "exceeds the per-dimension limit",
+      "no suitable gpu",
+      "unable to find a gpu"
+    ]
+  },
+  "tiers": {
+    "cpu": {"label":"No usable GPU (CPU splats)","brush_like":"igpu","cpu_profile":"Quick preview"},
+    "igpu": {
+      "label": "Integrated graphics",
+      "small_first": [[0.25,0.15],[0.5,0.2],[1,0.65]],
+      "stall_seconds": 900,
+      "ram_guard": true,
+      "retry_lighter_preset": true,
+      "presets": {
+        "fast": {"steps":3000,"max_resolution":800,"sh_degree":0,"max_splats":250000,"growth_stop_iter":2250,"start_points":80000,"preview_saves":15},
+        "balanced": {"steps":8000,"max_resolution":1024,"sh_degree":1,"max_splats":350000,"growth_stop_iter":6000,"start_points":120000,"preview_saves":20},
+        "max": {"steps":15000,"max_resolution":1200,"sh_degree":1,"max_splats":500000,"growth_stop_iter":11250,"start_points":150000,"preview_saves":25}
+      }
+    },
+    "entry": {
+      "label": "Entry GPU (4 GB or less)",
+      "small_first": [[0.25,0.15],[0.5,0.2],[1,0.65]],
+      "stall_seconds": 600,
+      "ram_guard": true,
+      "presets": {
+        "fast": {"steps":5000,"max_resolution":1024,"sh_degree":1,"max_splats":500000,"growth_stop_iter":3500,"start_points":150000,"preview_saves":30},
+        "balanced": {"steps":15000,"max_resolution":1280,"sh_degree":2,"max_splats":800000,"growth_stop_iter":10500,"start_points":200000,"preview_saves":30},
+        "max": {"steps":25000,"max_resolution":1600,"sh_degree":2,"max_splats":1000000,"growth_stop_iter":17500,"start_points":200000,"preview_saves":30}
+      }
+    },
+    "mid": {
+      "label": "Mid-range GPU (6–8 GB)",
+      "small_first": [[0.25,0.15],[0.5,0.2],[1,0.65]],
+      "stall_seconds": 420,
+      "ram_guard": false,
+      "use_card_ceiling": true,
+      "min_growth_stop": 15000,
+      "classic_steps": true,
+      "presets": {
+        "fast": {"steps":5000,"max_resolution":1280,"sh_degree":3,"max_splats":1000000,"growth_stop_iter":3500,"start_points":300000,"preview_saves":60},
+        "balanced": {"steps":30000,"max_resolution":1920,"sh_degree":3,"max_splats":2000000,"growth_stop_iter":21000,"start_points":300000,"preview_saves":60},
+        "max": {"steps":50000,"max_resolution":1920,"sh_degree":3,"max_splats":2500000,"growth_stop_iter":35000,"start_points":300000,"preview_saves":60}
+      }
+    },
+    "high": {
+      "label": "High-end GPU (12 GB+)",
+      "small_first": [[0.25,0.15],[0.5,0.2],[1,0.65]],
+      "stall_seconds": 300,
+      "ram_guard": false,
+      "use_card_ceiling": true,
+      "min_growth_stop": 15000,
+      "classic_steps": true,
+      "presets": {
+        "fast": {"steps":5000,"max_resolution":1600,"sh_degree":3,"max_splats":1500000,"growth_stop_iter":3500,"start_points":300000,"preview_saves":60},
+        "balanced": {"steps":30000,"max_resolution":1920,"sh_degree":3,"max_splats":5000000,"growth_stop_iter":21000,"start_points":300000,"preview_saves":60},
+        "max": {"steps":50000,"max_resolution":2560,"sh_degree":3,"max_splats":6000000,"growth_stop_iter":35000,"start_points":500000,"preview_saves":60}
+      }
+    }
+  }
+}
