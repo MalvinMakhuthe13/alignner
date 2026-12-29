@@ -145,6 +145,22 @@ def solve_pose(s, cam, v, obj, kps):
     from .rescue import cells, pose_is_real
     from .sfm import project, undistort_points
     img = undistort_points(cam, kps)
+    if not s.rescue:                         # the quick way of _register_plain
+        need = max(12, s.min_inliers // 2)
+        if len(obj) < need:
+            return None
+        try:
+            cv2.setRNGSeed(1 + v.id)
+            ok, rvec, tvec, inl = cv2.solvePnPRansac(obj, img, np.eye(3), None, iterationsCount=2000,
+                                                     reprojectionError=s.max_reproj_px / cam.f,
+                                                     confidence=0.9999, flags=cv2.SOLVEPNP_SQPNP)
+            if not ok or inl is None or len(inl) < need:
+                return None
+            inl = inl.ravel()
+            rvec, tvec = cv2.solvePnPRefineLM(obj[inl], img[inl], np.eye(3), None, rvec, tvec)
+        except cv2.error:
+            return None
+        return rvec.reshape(3), tvec.reshape(3)
     try:
         cv2.setRNGSeed(1 + v.id)
         got = pose_from_points(obj, img, s.max_reproj_px / cam.f)

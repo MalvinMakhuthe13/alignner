@@ -142,13 +142,15 @@ def make_plan(n: int, *, scalable=None, scale_from=None, feature_cap=None, disk_
 
     cap = number(feature_cap, "ALIGNNER_FEATURE_CAP", None)
     if cap is None:
-        # Work grows with photos x features. Fewer cores or less RAM: cap sooner.
+        # Work grows with photos x features. Fewer cores or less RAM: cap sooner. Never
+        # below 8000 on a 4-core PC with 16 GB: fewer features can cost placed photos.
+        # More than the default 16000 asked for ("High detail") is left alone.
         work = n * (4.0 / max(2, min(cores, 16)))
-        cap = 0 if work < 200 else 10000 if work < 400 else 8000 if work < 1000 else 6000
+        cap = 0 if work < 300 or max_features > 16000 else 10000 if work < 1000 else 8000
         if cap and room < 3:
-            cap = min(cap, 6000)
-        if work >= 400:
-            p.feature_side = 2000 if work < 1000 else 1600
+            cap = 6000
+        if cap and work >= 1000:
+            p.feature_side = 2000
     p.feature_cap = cap if 0 < cap < max_features else 0
     feats = p.feature_cap or max_features
 
@@ -158,8 +160,8 @@ def make_plan(n: int, *, scalable=None, scale_from=None, feature_cap=None, disk_
     p.disk = (n * feats * 128 > min(0.5e9, room * 0.1e9)) if disk == "auto" else bool(disk)
     p.batch = int(max(4, min(16, n // 20)))
     cl = mode(clusters, "ALIGNNER_CLUSTERS")
-    # Measured slower than batched growth up to 1000 photos (Python threads share the GIL
-    # and the joined model needs a long refinement), so "auto" leaves it off for now.
+    # Measured up to 1000 photos: no CPU saving over batched growth and more memory
+    # (though less drift at 1000), so "auto" leaves it off until tested on real big sets.
     p.clusters = False if cl == "auto" else bool(cl)
     p.cluster_workers = int(max(1, min(cores, room // 1.0, 6)))
     if room < 3:

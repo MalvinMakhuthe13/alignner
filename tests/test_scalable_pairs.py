@@ -25,7 +25,8 @@ def test_plan_adapts_to_the_pc():
     i5 = make_plan(1000, cores=4, ram=(16, 10))
     big = make_plan(1000, cores=16, ram=(64, 50))
     small = make_plan(1000, cores=2, ram=(4, 2))
-    assert i5.disk and i5.feature_cap == 6000
+    assert i5.disk and i5.feature_cap == 8000
+    assert make_plan(1000, max_features=24000, cores=4, ram=(16, 10)).feature_cap == 0
     assert small.ba_obs < i5.ba_obs <= big.ba_obs
     assert small.index_bytes < i5.index_bytes and small.cluster_workers <= i5.cluster_workers
     assert make_plan(1000, feature_cap=0, cores=4, ram=(16, 10)).feature_cap == 0
