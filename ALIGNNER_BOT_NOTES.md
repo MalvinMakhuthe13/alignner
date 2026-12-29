@@ -693,3 +693,124 @@ With defaults, expect roughly **0–5 % off** on small sets and perhaps **5–15
 2. Try a lighter FLANN search only for pairs that are clearly strong, falling back to 48 for weak pairs, and validate on real photos.
 3. Move on to the larger levers, each behind a quality check on real data: pair pruning with a safety net for weakly linked photos, keyframe-first reconstruction, a cheaper focal search, and faster BA (BA is most of growth).
 4. Reconcile with the separate hardware-profile work on `perf-notes` (`src/hw_profile.py`), which overlaps with `src/cpu_threads.py`.
+
+## 11. Phase 2: scalable reconstruction
+
+*Branch `perf/scalable-sfm`, built on top of Phase 1. 29 Dec 2026.*
+
+### Starting point
+
+Alignner had no hard cap on photo count in `IncrementalSfM`, and already avoided the worst cases: above 60 photos it matched 12 sequential neighbours plus 20 bag-of-words look-alikes per photo, stored features as bytes on big sets, built FLANN indexes on demand, used local BA and capped global BA at 600k observations. What remained expensive was the number of pairs (about 20 per photo), guided matching on every verified pair (about 70 % of a verified pair's cost in a probe), and growth that did work proportional to the whole model for every photo placed.
+
+### What is implemented
+
+Sets under 100 photos, ORB, live capture and runs with diagnostics take the old route unchanged.
+
+1. **Adaptive plan** (`src/scale_plan.py`). From 100 photos, budgets come from photo count, physical cores (`cpu_threads.budget()`) and RAM: FLANN index memory, BA observation budget (100k–400k), disk spill, batch size and feature cap. Switches on `IncrementalSfM`, `align.py` and the environment: `scalable` (`--scalable`, `ALIGNNER_SCALABLE`), `scale_from` (`ALIGNNER_SCALE_FROM`), `feature_cap` (`--feature-cap`, `ALIGNNER_FEATURE_CAP`, 0 = off), `disk_features` (`--disk-features`, `ALIGNNER_DISK_FEATURES`), `clusters` (`--clusters`, `ALIGNNER_CLUSTERS`).
+2. **Pair selection** (`src/pair_select.py`).
+   - Retrieval uses one VLAD vector per photo (48 words, bounded training sample, at most 2000 descriptors per photo) and finds neighbours in blocks. On the 100-photo grid, 95 % of the top 8 were true neighbours against 72 % for the old 512-word bag of words.
+   - If consecutive photos (file order, or EXIF time) look alike, each photo is matched at offsets 1, 2, 3, 4, 6, 8 plus its 2 best look-alikes and 4 look-alikes further away. Otherwise it gets its 10 best look-alikes. EXIF GPS adds the 6 nearest.
+   - Safety net: photos with fewer than 4 verified links get up to 8 more candidates per round for up to 3 rounds, and separate groups get bridging candidates.
+   - Guided matching runs on pairs with fewer than 150–400 inliers, on all pairs of photos with fewer than 6 links, and on each photo's strongest pair.
+3. **Memory** (`src/disk_store.py`). When descriptors would pass about 0.5 GB they are written to a temporary file and read through memory maps; matches follow. A full disk falls back to RAM. `ALIGNNER_SCRATCH` picks the folder. Automatic feature cap on 4 cores: 10,000 from 300 photos, 8,000 and 2000 px from 1000. Requests above 16,000 ("High detail") are not capped.
+4. **Batched growth** (`src/scalable_grow.py`). Several frontier photos are placed per round with the same acceptance tests as before. Only their tracks are triangulated, one local BA covers the batch, the cross-check looks at nearby cameras only, and global BA runs each time the model grows 1.6×. The final false-join check uses the same rules with per-group bookkeeping.
+5. **Sparse BA** (`src/sparse_ba.py`). Same loss, priors and Schur complement as the existing solver, with a sparse reduced system and sparse LU (conjugate gradients as fallback). Points are chosen per photo across a 6×6 grid and each track contributes at most 10 observations. Used from 24 free cameras. On a 150-camera, 72k-observation problem: 0.9 s against 2.4 s, same result.
+6. **Hierarchical parts** (`src/hier_sfm.py`, opt-in). The match graph is split by recursive normalised cut into parts of about 120 photos with overlap. Parts are built in threads, joined by a RANSAC similarity transform on shared points (using `similarity` and `move_camera` from `src/join_parts.py`), checked by reprojection and refined together. Leftovers go to ordinary growth; if less than half joins, the model is built in one go.
+
+### Measured results
+
+Shared 8-vCPU Xeon VM, each run pinned to 4 cores (the two ordered real-photo runs were not pinned). "Before" is the Phase 1 branch. One run per row. Stage columns are wall / CPU seconds. "Growth" excludes the final refinement, which is in the total. Pose error is camera-centre distance after similarity alignment, in scene units. Load is the 1-minute load average at start and end; compare CPU time when loads differ.
+
+Synthetic grid: a lawn-mower flight over uniquely textured ground with raised blocks, 640×480, 1200 features, known focal length, 1.3 units between photos.
+
+| Photos | Run | Total wall / CPU s | Features | Matching | Growth / mapping | Peak RSS MB | Pairs tried (verified) | Placed | Points | Reproj px | Track len | Pose err mean / max | Load |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 24 | before | 9 / 21 | 1 / 2 | 5 / 14 | 2 / 3 | 433 | 276 (189) | 24/24 | 4784 | 0.16 | 4.1 | 0.0017 / 0.0035 | 6–8 |
+| 24 | after | 8 / 21 | 1 / 2 | 4 / 14 | 2 / 3 | 440 | 276 (189) | 24/24 | 4784 | 0.16 | 4.1 | 0.0017 / 0.0035 | 5–6 |
+| 100 | before | 60 / 123 | 3 / 9 | 31 / 81 | 23 / 27 | 578 | 1866 (875) | 100/100 | 17333 | 0.17 | 4.8 | 0.0019 / 0.0042 | 8–9 |
+| 100 | after | 22 / 49 | 3 / 10 | 9 / 28 | 7 / 8 | 670 | 843 (635) | 100/100 | 18123 | 0.16 | 4.9 | 0.0017 / 0.0035 | 6–6 |
+| 300 | before | 237 / 422 | 7 / 29 | 89 / 242 | 127 / 135 | 1101 | 6666 (2276) | 300/300 | 48106 | 0.18 | 5.3 | 0.0066 / 0.0220 | 9–11 |
+| 300 | after | 54 / 135 | 8 / 30 | 22 / 80 | 15 / 15 | 1287 | 2543 (1845) | 300/300 | 50100 | 0.17 | 5.3 | 0.0030 / 0.0085 | 8–9 |
+| 1000 | after | 214 / 467 | 32 / 102 | 82 / 262 | 57 / 58 | 2777 | 8454 (5724) | 1000/1000 | 163526 | 0.17 | 5.4 | 0.0152 / 0.0507 | 9–7 |
+
+- 24 photos: identical output, as intended.
+- 100 photos: 2.7× less wall time, 2.5× less CPU. 300 photos: 4.4× less wall time, 3.1× less CPU; growth alone about 9× less.
+- Scaling exponent (time ∝ N^k, k = 1 is linear), from CPU time: before, 100→300, total 1.12 and growth 1.46. After, 300→1000, total 1.03, matching 0.99, growth 1.14 (wall total 1.14).
+- The 300 and 1000 "after" rows are a back-to-back repeat. An earlier 1000-photo run under load up to 21 took 334 s wall and 487 s CPU with the same result.
+- "Before" was not run at 1000. Extrapolating its measured exponents gives roughly 15–25 minutes on this scene (**estimate**), so about 4–7×.
+
+Other scenes. The orbit is two turns round the textured box from `tests/synthetic_scene.py`. The real set is COLMAP's South Building, resized to 1600×1200, 4000 features, compared with its reference reconstruction (extent about 9 units).
+
+| Photos | Run | Total wall / CPU s | Features | Matching | Growth / mapping | Peak RSS MB | Pairs tried (verified) | Placed | Points | Reproj px | Track len | Pose err mean / max | Load |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 100 grid | after, shuffled | 27 / 45 | 4 / 9 | 10 / 23 | 9 / 9 | 678 | 659 (568) | 100/100 | 18419 | 0.16 | 4.9 | 0.0019 / 0.0042 | 28–24 |
+| 120 orbit | before | 198 / 275 | 7 / 18 | 57 / 116 | 119 / 123 | 672 | 2245 (1204) | 120/120 | 11219 | 0.29 | 9.3 | 0.0034 / 0.0085 | 22–24 |
+| 120 orbit | after | 53 / 84 | 7 / 18 | 13 / 35 | 27 / 25 | 705 | 958 (810) | 120/120 | 14101 | 0.25 | 8.7 | 0.0029 / 0.0070 | 24–22 |
+| 128 real | before | 311 / 566 | 35 / 93 | 141 / 342 | 116 / 111 | 2622 | 2373 (993) | 128/128 | 48600 | 0.24 | 5.1 | 0.0019 / 0.0053 | 22–18 |
+| 128 real | after | 194 / 285 | 45 / 90 | 87 / 146 | 45 / 35 | 2773 | 1103 (772) | 128/128 | 50049 | 0.21 | 5.2 | 0.0018 / 0.0048 | 12–27 |
+| 128 real | after, shuffled | 105 / 260 | 23 / 90 | 31 / 116 | 37 / 37 | 2742 | 894 (678) | 128/128 | 51146 | 0.20 | 5.2 | 0.0021 / 0.0055 | 8–5 |
+| 120 orbit | after, no focal given | 48 / 89 | 5 / 16 | 9 / 33 | 24 / 24 | 741 | 958 (816) | 120/120 | 14058 | 0.25 | 8.7 | 0.0028 / 0.0053 | 7–8 |
+
+Every photo was placed in every run, with pose and reprojection error close to or below "before". On the orbit, mean track length fell from 9.3 to 8.7 while the point count rose. On the real set CPU time halved.
+
+Hierarchical parts (35 photos per part at 100, 80 at 300, 120 at 1000). All parts joined.
+
+| Photos | Run | Total wall / CPU s | Features | Matching | Growth / mapping | Peak RSS MB | Pairs tried (verified) | Placed | Points | Reproj px | Track len | Pose err mean / max | Load |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 100 | after, parts | 24 / 53 | 3 / 9 | 11 / 29 | 7 / 11 | 697 | 843 (635) | 100/100 | 18216 | 0.16 | 4.9 | 0.0016 / 0.0033 | 10–9 |
+| 300 | after, parts | 76 / 162 | 8 / 30 | 29 / 81 | 26 / 37 | 1550 | 2543 (1845) | 300/300 | 50579 | 0.17 | 5.3 | 0.0027 / 0.0090 | 8–8 |
+| 1000 | after, parts | 299 / 516 | 49 / 111 | 126 / 273 | 83 / 90 | 3237 | 8454 (5737) | 1000/1000 | 164035 | 0.17 | 5.4 | 0.0084 / 0.0308 | 21–15 |
+
+Parts saved no CPU and used more memory, so they stay opt-in. At 1000 they roughly halved the pose error in this one run.
+
+### COLMAP and GLOMAP (measured)
+
+pycolmap 4.2.1 on CPU, 4 threads, same images, 1200-feature limit, known focal length, one shared camera. Exhaustive matching at 24, otherwise default sequential matching (overlap 10, quadratic). Defaults otherwise; COLMAP's extractor upsamples by default, which costs it time here.
+
+| Photos | Run | Total wall / CPU s | Features | Matching | Growth / mapping | Peak RSS MB | Pairs tried (verified) | Placed | Points | Reproj px | Track len | Pose err mean / max | Load |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 24 | COLMAP | 5 / 13 | 2 / 7 | 1 / 5 | 2 / 2 | 448 | 276 (227) | 24/24 | 4054 | 0.16 | 5.5 | 0.0010 / 0.0019 | 5–6 |
+| 24 | GLOMAP | 7 / 16 | 2 / 7 | 1 / 5 | 4 / 4 | 447 | 276 (227) | 24/24 | 4047 | 0.16 | 5.6 | 0.0010 / 0.0018 | 8–9 |
+| 100 | COLMAP | 22 / 53 | 8 / 29 | 5 / 10 | 9 / 13 | 449 | 573 (365) | 100/100 | 14099 | 0.15 | 6.1 | 0.0013 / 0.0036 | 6–6 |
+| 100 | GLOMAP | 22 / 64 | 8 / 30 | 4 / 11 | 10 / 23 | 448 | 573 (365) | 100/100 | 14057 | 0.15 | 6.2 | 0.0013 / 0.0030 | 6–6 |
+| 300 | COLMAP | 101 / 175 | 22 / 88 | 15 / 36 | 64 / 50 | 570 | 2189 (1188) | 300/300 | 41862 | 0.15 | 6.4 | 0.0025 / 0.0064 | 6–25 |
+| 300 | GLOMAP | 131 / 190 | 48 / 89 | 25 / 36 | 58 / 65 | 901 | 2189 (1186) | 300/300 | 41832 | 0.16 | 6.4 | 0.0024 / 0.0062 | 25–28 |
+| 1000 | COLMAP | 327 / 766 | 79 / 295 | 56 / 152 | 193 / 319 | 1212 | 8977 (3118) | 1000/1000 | 167577 | 0.14 | 5.0 | 0.0059 / 0.0240 | 8–7 |
+| 1000 | GLOMAP | 308 / 764 | 89 / 295 | 64 / 150 | 155 / 319 | 2257 | 8977 (3112) | 1000/1000 | 167406 | 0.15 | 5.0 | 0.0076 / 0.0335 | 24–8 |
+
+Alignner now costs about the same as these tools on this easy synthetic scene, and somewhat less at 1000. That is not evidence of being faster in general: COLMAP spent most of its extra time in feature extraction, matched faster than Alignner, used less memory and had lower pose error (0.006–0.008 against 0.015 at 1000). A 1000× lead over existing tools is not in sight. Against Alignner's own old route the gain is about 3–4× at 300 photos and grows with N.
+
+### Estimates for the i5-7500 (not measured)
+
+Line-up only, ordered capture, focal length known. Scaled from the real 128-photo run (per-photo cost, matching proportional to features) and the measured exponents, with a wide margin.
+
+| Photos | Before (estimate) | After (estimate) | Peak RAM after (estimate) |
+|---|---|---|---|
+| 300 | 30–90 min | 10–20 min | 3–4 GB |
+| 1000 | 2–6 h | 25–50 min | 4–6 GB |
+| 3000 | 6–15 h | 1.5–3 h | 6–10 GB |
+
+The "before" figures are lower than in section 3.2, which was extrapolated from a small, slow run. Hard sets that need rescue can take longer than these ranges. Under an hour for 1000 photos looks plausible for clean, ordered sets but is unproven.
+
+### Tests
+
+94 passed: the 66 existing SfM tests used in Phase 1 (including `test_big_sets.py` and `test_sfm.py`), the 12 Phase 1 tests and 16 new ones in `test_scalable_pairs.py`, `test_sparse_ba.py` and `test_hier_sfm.py`. The full suite was not run.
+
+### Limitations
+
+- Only one real set, with 128 clean photos. No real set of 300+ photos, no difficult or repetitive scene, and no run that needed rescue.
+- The automatic feature cap and the selective guided matching have not been validated on hard real photos. A comment in `app.py` records 8k features placing 51 of 52 phone photos where 16k placed all.
+- Peak memory was slightly higher than before in these runs. Disk spill was exercised only in small forced runs. Tracks and keypoints still live in RAM, so memory keeps growing with N and 3000 photos may pass 8 GB.
+- Drift grows with scene size. The existing loop check dropped 109 pairs at 1000 photos, probably from accumulated rotation drift.
+- Retrieval compares every photo with every other (in blocks), which is fine for thousands but not for hundreds of thousands.
+- Not addressed: rescue cost on large sets, the dense cloud, export, and the app's 300-frame limit on video sliders. There is no switch in the app UI yet.
+- On Windows the scratch files are removed at exit and can be left behind after a crash.
+- `src/scale_plan.py` reads RAM itself and overlaps in purpose with `src/hw_profile.py` on the separate `perf-notes` branch.
+
+### Next steps
+
+1. Run one real 300–1000 photo set on the i5-7500, before and after, and tune the feature cap there.
+2. Store tracks in compact arrays and find out why feature extraction alone reaches about 2 GB on 1600 px photos.
+3. Reduce drift: try parts by default above about 1000 photos, or a global rotation averaging step.
+4. Cheaper matching (reuse neighbour searches, or match a subset first) and a bounded rescue for large sets.
+5. Add a UI switch, raise the video frame limit, and merge hardware detection with `src/hw_profile.py`.
