@@ -12,6 +12,8 @@ jobs:
         with: { python-version: '3.11' }
       - name: Install
         run: pip install opencv-python-headless numpy scipy pillow pytest "scikit-image>=0.22.0" "cryptography>=41" streamlit plotly
+      - name: Every src module imports
+        run: python -m pytest -q tests/test_src_imports.py
       - name: SfM, scene tools, dense and Brush-ready cloud
         run: python -m pytest -q tests
       - name: Desktop launcher starts and stops a server
