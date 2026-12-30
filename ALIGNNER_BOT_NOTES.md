@@ -1145,3 +1145,44 @@ All numbers in this section are estimated from sizes in the code, not measured o
 **Fix first:** #1, reusing the kNN search in guided matching. Matching is the largest measured stage, the same trick is already proven on the affine path, and the result should be identical.
 
 **Tests to check quality after a fix:** `tests/test_sfm.py` (orbit pose and error, lens distortion, shuffled retrieval, flyover), `tests/test_ba_memory.py`, `tests/test_big_sets.py`, `tests/test_same_but_faster.py`, `tests/test_triangulate_fast.py`, `tests/test_loop_check.py`, `tests/test_look_alike_pairs.py`, `tests/test_retry_left_out.py`. CI runs `python -m pytest -q tests` plus a CLI run on 16 synthetic photos. The synthetic scene reports registered count, points, mean reprojection error and mean track length, which can be compared before and after.
+
+---
+
+# Measurement tools
+
+*Added 29 Dec 2026 from PR #105 (`feature/splat-measure`). Ported onto current main, which uses `hw_tier` rather than the closed `hw_adapt` stack from PR #101.*
+
+## What was built
+- `src/pick_index.py`: a cached KD-tree over the dense cloud (with normals). The point budget and snap radius come from `hw_tier`. Integrated graphics, the i5-7500 + HD 630 class, keep 80 000 points and a 14 px snap. CPU-only machines split by RAM and threads: under 12 GB or fewer than 4 threads keep 40 000 / 16 px; 12+ threads and 24+ GB keep 150 000 / 12 px. Discrete cards follow the hw_tier entry / mid / high buckets (120 000 / 200 000 / 300 000).
+- `src/splat_measure.py`: unit conversion (mm, cm, m, in, ft), distance, polyline, height along the levelled up-axis, angle, polygon area, bounding-box dimensions, uncertainty, scale records, and CSV/JSON export.
+- `src/measure_ui.py` and `components/splat_measure`: the Measure panel in ④ Scene and ⑥ Make splats. Click the cloud, save, list, delete and download measurements.
+- Scale sidecars `alignner_scale.json` and `alignner_measurements.json` written next to the COLMAP export.
+- Existing scale sources still apply: scale sheet, GPS, camera-to-camera distance, and levelling. Each of those now also writes the scale record.
+
+## How scale is stored and applied
+Alignner's scene tools already move cameras and points together, so a uniform scale keeps COLMAP, the dense cloud and a trained splat in one frame. Two-point scale therefore **changes the coordinates**: cameras, sparse points, the in-memory dense cloud, and any `dense_points.ply` / `brush_points.ply` / splat PLY already on disk (splat log-scales grow by `log(s)`). After that the model is in metres.
+
+COLMAP has no scale field, so the sidecar records the source, the factor that was applied, the up-axis and the uncertainty. Exports stay readable by Brush and COLMAP; the sidecar is Alignner's own note. If the scene is not scaled yet, the panel says so and lengths are shown in model units.
+
+## How picking and accuracy work
+The viewer draws the thinned pick cloud, not the fuzzy splat. A click sends the camera ray to Python. The index finds the front-most point inside a snap cone whose width grows with depth, then slides the hit onto that point's tangent plane using the dense-cloud normal. If there is no dense cloud, opacity-weighted splat centres are used, then sparse points.
+
+Each pick's uncertainty is the local plane residual of nearby points plus a share of neighbour spacing. A length also folds in the relative scale error from the sheet, GPS, or the two-point reference.
+
+## What the user sees
+In ④ Scene, after the dense cloud (or even before, on sparse points): a warning when there is no real-world scale, metric or imperial units, tools for distance, polyline, height, angle, area, bounding box, and set-scale. Saved measurements can be deleted or downloaded as CSV or JSON. The same panel appears in ⑥ once an export exists.
+
+## Known limits
+- The measure view draws the pick cloud, not the live splat. That keeps picking on real geometry and stays light on an HD 630.
+- The index is a thinned sample. Fine detail smaller than the neighbour spacing is not resolved.
+- Height is only meaningful after Level scene (or the sheet / GPS, which set Z-up).
+- Area assumes a nearly planar polygon (Newell's method).
+- Uncertainty is a local geometric estimate, not a full bundle-adjustment covariance.
+- Two-point scale after export asks for the export to be prepared again so COLMAP matches the new metres. On-disk dense and splat PLYs are scaled in place.
+- Reprojection error of the sparse model is not yet mixed into the pick uncertainty.
+
+## Next steps
+1. Overlay the live splat under the pick cloud, still snapping to the dense geometry.
+2. Mix per-point stereo support and sparse reprojection error into the uncertainty.
+3. Let a saved measurement be re-opened and its picks nudged.
+4. Time pick-index build and click latency on the i5-7500.

@@ -109,7 +109,9 @@ def main(argv=None) -> int:
     # save the alignment first: the dense and Brush steps are the heavy ones, and if
     # one of them runs out of memory the finished alignment must not be lost with it
     info = export_colmap(rec, a.out)
-    print(f"Saved the alignment to {a.out} (sparse/0, {info.get('points', len(rec.points)):,} points)", flush=True)
+    n_comp = info.get("components", 1)
+    where = "sparse/0" if n_comp == 1 else f"sparse/0 … sparse/{n_comp - 1}"
+    print(f"Saved the alignment to {a.out} ({where}, {info.get('points', len(rec.points)):,} points)", flush=True)
     if a.dense:
         from src.dense import densify, write_ply
         cloud = densify(rec)

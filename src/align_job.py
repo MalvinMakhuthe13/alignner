@@ -34,19 +34,20 @@ def _read_json(path: Path) -> Optional[dict]:
         return None
 
 
+def _lower_own_priority() -> None:
+    """Lower alignment-process priority without depending on an optional hardware module."""
+    if os.name != "nt":
+        try:
+            os.setpriority(os.PRIO_PROCESS, 0, 10)
+        except (OSError, AttributeError):
+            pass
+
+
 def child_main(job_dir: str) -> int:
     job = Path(job_dir)
     with open(job / "job.pkl", "rb") as f:
         spec = pickle.load(f)
-    from src import hw_profile
-    hw = hw_profile.get_settings()
-    if hw.lower_priority:
-        hw_profile.lower_process_priority()
-    elif os.name != "nt":
-        try:
-            os.setpriority(os.PRIO_PROCESS, 0, 10)
-        except OSError:
-            pass
+    _lower_own_priority()
 
     def prog(f, m):
         _write_json(job / "progress.json", {"fraction": float(f), "message": str(m), "time": time.time()})
@@ -158,9 +159,7 @@ def start(job_dir: str, spec: dict) -> AlignJob:
     proc = subprocess.Popen([sys.executable, "-m", "src.align_job", str(job)], cwd=str(ROOT), env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
     try:
-        from src import hw_profile
-        if hw_profile.get_settings().lower_priority:
-            pc_guard.step_back(proc.pid)
+        pc_guard.step_back(proc.pid)
     except Exception:  # noqa: BLE001
         pass
     return AlignJob(str(job), proc)

@@ -16,6 +16,7 @@ Overrides (environment variables):
 from __future__ import annotations
 
 import ctypes
+import contextlib
 import functools
 import logging
 import os
@@ -231,3 +232,33 @@ class WorkerPool(ThreadPoolExecutor):
             if self._limited:
                 self._limited = False
                 _leave()
+
+
+@contextlib.contextmanager
+def thread_limit(n):
+    """Limit OpenCV and BLAS threads while an operation runs, then restore them."""
+    if not n:
+        yield
+        return
+    n = max(1, int(n))
+    saved = []
+    try:
+        import cv2
+        saved.append((cv2.setNumThreads, cv2.getNumThreads()))
+        cv2.setNumThreads(n)
+    except Exception:  # noqa: BLE001
+        logger.debug("could not limit OpenCV threads", exc_info=True)
+    for get, put in _blas_libs():
+        try:
+            saved.append((put, get()))
+            put(n)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        yield
+    finally:
+        for put, old in reversed(saved):
+            try:
+                put(old)
+            except Exception:  # noqa: BLE001
+                pass

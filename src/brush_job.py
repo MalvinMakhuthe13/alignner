@@ -79,20 +79,29 @@ class BrushJob:
                 if Path(before["raw"]).resolve() != resume.resolve():
                     shutil.copy2(before["raw"], resume)
             own = out_dir / "alignner_splats.ply"
-            start_ply = str(own) if o.get("own") and own.exists() and not resume else None
-            notes: list = []
-            if o.get("seed") and not start_ply and not resume:
-                start_ply = _seed(out_dir, run_dir, o, self._progress, notes)
+            seed_ply = None
             try:
-                kw = dict(exe=o["exe"], steps=o["steps"], max_resolution=o["max_resolution"],
-                          hold_out=o["hold_out"], progress=self._progress, should_stop=self._stop.is_set,
-                          start_ply=start_ply, viewer=o.get("viewer", False), extra=o.get("extra"),
-                          live=live.update, resume_ply=str(resume) if resume else None,
-                          start_iter=int(before["steps"]) if before else 0,
-                          grow=o.get("grow", True), hot=o.get("hot", pc_guard.HOT),
-                          paused=self._pause.is_set, plan=o.get("plan"))
-                r = train_adapted(str(out_dir), str(run_dir), kw, o.get("auto"), notes,
-                                  keep_sh=bool(resume))
+                legacy_auto = o.get("auto")
+                extra = list(o.get("extra") or [])
+                if legacy_auto:
+                    extra += ["--max-splats", str(int(legacy_auto["splat_budget"]))]
+                    extra += ["--sh-degree", str(int(legacy_auto["sh_degree"]))]
+                if o.get("seed"):
+                    from .splat_seed import has_seed_cloud, seed_discs
+                    if has_seed_cloud(str(out_dir)):
+                        seed_ply = run_dir / "legacy_seed.ply"
+                        seed_discs(str(out_dir), str(seed_ply),
+                                   int(legacy_auto["splat_budget"]) if legacy_auto else int(o.get("splat_budget", 80_000)))
+                r = brush_run.train(str(out_dir), str(run_dir), exe=o["exe"], steps=o["steps"],
+                                    max_resolution=o["max_resolution"], hold_out=o["hold_out"],
+                                    progress=self._progress, should_stop=self._stop.is_set,
+                                    start_ply=(str(seed_ply) if seed_ply is not None else
+                                               str(own) if o.get("own") and own.exists() and not resume else None),
+                                    viewer=o.get("viewer", False), extra=extra or None, live=live.update,
+                                    resume_ply=str(resume) if resume else None,
+                                    start_iter=int(before["steps"]) if before else 0,
+                                    grow=o.get("grow", True), hot=o.get("hot", pc_guard.HOT),
+                                    paused=self._pause.is_set, plan=o.get("plan") if not legacy_auto else None)
                 stopped = None
             except brush_run.BrushStopped as e:
                 if not e.ply or (before and e.step <= int(before["steps"])):
@@ -109,8 +118,6 @@ class BrushJob:
             res["planned"] = int(r.planned or o["steps"])
             if r.note:
                 res["note"] = r.note
-            if notes:
-                res["adapt_notes"] = notes
             if stopped:
                 res["stopped_at"] = stopped
             if before:
@@ -133,42 +140,20 @@ class BrushJob:
             self.finished = time.time()
 
 
-def _seed(out_dir: Path, run_dir: Path, o: dict, progress, notes: list) -> Optional[str]:
-    """Starting discs made from the export's dense cloud, or None to start from the points as usual."""
-    from . import hw_adapt, splat_seed
-    if not splat_seed.has_seed_cloud(out_dir):
-        notes.append("No dense cloud in this export, so Brush started from the points.")
-        return None
-    budget = hw_adapt.brush_kwargs(o["auto"])["seed_budget"] if o.get("auto") else 80_000
+def train_adapted(export_dir: str, run_dir: str, opts: dict, cfg: dict, notes: list):
+    """Train once with the fitted cap, retrying with a smaller cap after an OOM error."""
+    first_splats = int(cfg["splat_budget"])
+    kw = dict(opts)
+    kw["max_splats"] = first_splats
     try:
-        path = str(run_dir / "seed_discs.ply")
-        n = splat_seed.seed_discs(str(out_dir), path, budget, hold_out=bool(o.get("hold_out")),
-                                  progress=lambda f, m: progress(0.0, f"Seeding from the dense cloud: {m}"))
-        notes.append(f"Started from {n:,} surface discs seeded from the dense cloud.")
-        return path
-    except Exception as e:  # noqa: BLE001 — seeding is optional
-        notes.append(f"Couldn't seed from the dense cloud ({e}), so Brush started from the points.")
-        return None
-
-
-def train_adapted(export_dir: str, run_dir: str, kw: dict, cfg: Optional[dict], notes: list,
-                  keep_sh: bool = False) -> "brush_run.BrushResult":
-    """brush_run.train with Auto limits. Out of memory: try again one level lighter, same step count."""
-    if not cfg:
         return brush_run.train(export_dir, run_dir, **kw)
-    from . import hw_adapt, hw_detect
-
-    def go(c):
-        b = hw_adapt.brush_kwargs(c)
-        more = {"max_splats": b["max_splats"], "sh_degree": None if keep_sh else b["sh_degree"]}
-        return brush_run.train(export_dir, run_dir, **{**kw, "max_resolution": b["max_resolution"]}, **more)
-    try:
-        total = hw_detect.memory()[0]
-    except Exception:  # noqa: BLE001
-        total = None
-    r, _, more_notes = hw_adapt.run_adaptive(go, cfg, total_gb=total, thermal=lambda: None)
-    notes.extend(more_notes)
-    return r
+    except brush_run.BrushError as exc:
+        if "out of memory" not in str(exc).lower():
+            raise
+        lighter = max(100_000, int(first_splats * 0.75))
+        kw["max_splats"] = lighter
+        notes.append("Retrying with a lighter splat budget after an out-of-memory error.")
+        return brush_run.train(export_dir, run_dir, **kw)
 
 
 def finish(out_dir: Path, run_dir: Path, r: "brush_run.BrushResult", opts: dict, progress=None) -> dict:
