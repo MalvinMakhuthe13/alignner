@@ -50,7 +50,7 @@ from . import ignore
 from .mem_trim import trim_memory
 from .cross_check import REAL, CrossCheck
 from .join_parts import pose_from_points
-from .rescue import Rescue, cells, pose_is_real
+from .rescue import Rescue, cells, drop_odd_cameras, odd_camera_ids, pose_is_real, weak_alignment_warnings
 
 import cv2
 import numpy as np
@@ -2782,6 +2782,12 @@ class IncrementalSfM:
                     if not moved or not rescue.missing():
                         break
                     got += rescue.run(lambda: self._grow(cams, views, tracks))     # the way may be open now
+                odd = [i for i in odd_camera_ids(views, tracks, gauge=self._gauge) if views[i].registered]
+                if odd:
+                    moved, out = rescue.recheck(odd)
+                    if moved or out:
+                        self._note(f"checked cameras that stood apart from their neighbours: "
+                                   f"{moved} photo(s) moved to where they fit, {out} left out")
                 n = rescue.settle([v.id for v in views if v.registered and v.id not in early])
                 if n:
                     self._note(f"pulled the joints tight with {n} links between neighbouring photos")
@@ -2825,6 +2831,12 @@ class IncrementalSfM:
             self.triangulate(cams, views, tracks)
             if self.drop_loose(cams, views, tracks):
                 self._note("left out photo(s) hardly any point agreed with")
+        odd = drop_odd_cameras(views, tracks, gauge=self._gauge)
+        if odd:
+            names = [Path(views[i].path).name for i in odd]
+            self._note(f"left out {len(odd)} photo(s) that stood far from their neighbours: "
+                       + ", ".join(names[:10]) + ("…" if len(names) > 10 else ""))
+            self.filter_points(cams, views, tracks)
         self.filter_points(cams, views, tracks)
         self.colorize(views, tracks)
         for extra in extras:
@@ -2847,6 +2859,8 @@ class IncrementalSfM:
                        + "; ".join(names))
         if unreg:
             self._note(f"{len(unreg)} image(s) could not be placed: {', '.join(unreg[:10])}{'…' if len(unreg) > 10 else ''}")
+        for msg in weak_alignment_warnings(cams, views, pairs, exhaustive_limit=self.exhaustive_limit):
+            self._note(msg)
         self._p(1.0, self._done_message(rec))
         if self._diagnostics is not None:
             self._diagnostics.finalize(tracks, views, cams, pairs, self.log)

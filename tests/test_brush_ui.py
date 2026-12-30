@@ -16,7 +16,7 @@ from streamlit.testing.v1 import AppTest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from src import brush_run, hw_tier  # noqa: E402
+from src import brush_run, hw_detect, hw_tier  # noqa: E402
 from src.sfm import IncrementalSfM  # noqa: E402
 from tests.synthetic_scene import make_scene  # noqa: E402
 
@@ -38,6 +38,7 @@ IGPU_PC = hw_tier.Hardware([hw_tier.adapter("Intel(R) HD Graphics 630", "Intel",
 def app(tmp_path, rec, monkeypatch, pc=MID_PC):
     monkeypatch.setattr(hw_tier, "_FOUND", pc)                        # the same made-up computer everywhere
     monkeypatch.setattr(hw_tier, "free_ram_gb", lambda: 10.0)
+    monkeypatch.setattr(hw_detect, "memory", lambda: (16.0, 10.0))    # keep adaptive Brush settings off host RAM
     monkeypatch.delenv("ALIGNNER_TIER", raising=False)
     monkeypatch.setenv("ALIGNNER_BRUSH", FAKE)
     monkeypatch.setattr(brush_run, "SETTINGS", tmp_path / "home" / "settings.json")

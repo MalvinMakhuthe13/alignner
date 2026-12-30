@@ -71,6 +71,94 @@ def cells(px: np.ndarray, w: int, h: int, grid: int = 12) -> int:
     return len(np.unique(gy * grid + gx))
 
 
+def strong_pair_limits(n_wide_i: int, n_wide_j: int, cover_i: int, cover_j: int) -> Tuple[int, int, int]:
+    """Match, inlier and cell floors for a pair the late-placement recheck may treat as strong.
+
+    Well-textured photos keep the old floors (300 matches, 300 inliers, 40 of 144 cells).
+    Low-texture photos still grow thousands of wide-angle features, but the verified
+    matches sit on the few dull patches and often cover only 22–33 cells, so a fixed
+    40-cell floor skipped every neighbour pair and a misplaced camera stayed in.
+    The floors follow the wide-feature count and how many cells those features occupy."""
+    nwide = max(1, min(int(n_wide_i), int(n_wide_j)))
+    cover = max(1, min(int(cover_i), int(cover_j)))
+    need_matches = max(40, min(300, int(round(0.12 * nwide))))
+    need_inliers = max(30, min(300, int(round(0.10 * nwide))))
+    need_cells = 40 if cover >= 90 else max(16, int(round(0.30 * cover)))
+    return need_matches, need_inliers, need_cells
+
+
+def odd_camera_ids(views, tracks, gauge=(), spacing_factor: float = 3.0, obs_ratio: float = 0.4) -> List[int]:
+    """Cameras that sit far from every neighbour and hold on by far fewer points.
+
+    A photo in the wrong place can still reproject its own few points at about 1 px.
+    What gives it away is the gap to the nearest camera, compared with the usual
+    spacing, together with an observation count well below the rest of the set."""
+    from .sfm import camera_center
+    reg = [v for v in views if v.registered]
+    if len(reg) < 6:
+        return []
+    centres = {v.id: camera_center(v) for v in reg}
+    ids = [v.id for v in reg]
+    nearest = {i: min(float(np.linalg.norm(centres[i] - centres[j])) for j in ids if j != i) for i in ids}
+    typical = float(np.median(list(nearest.values())))
+    if typical <= 1e-12:
+        return []
+    hold = {i: 0 for i in ids}
+    for t in tracks:
+        if t.xyz is None:
+            continue
+        for vid in t.obs:
+            if vid in hold:
+                hold[vid] += 1
+    typical_obs = float(np.median(list(hold.values())))
+    odd = []
+    for i in ids:
+        if i in (gauge or ()):
+            continue
+        far = nearest[i] > spacing_factor * typical
+        few = typical_obs > 0 and hold[i] < obs_ratio * typical_obs
+        if far and few:
+            odd.append(i)
+    return odd
+
+
+def drop_odd_cameras(views, tracks, gauge=()) -> List[int]:
+    """Un-place cameras that the spacing and observation check still finds out of place."""
+    gone = odd_camera_ids(views, tracks, gauge=gauge)
+    for uid in gone:
+        views[uid].rvec = views[uid].tvec = None
+        for t in tracks:
+            t.obs.pop(uid, None)
+    if gone:
+        tracks[:] = [t for t in tracks if len(t.obs) >= 2]
+    return gone
+
+
+def weak_alignment_warnings(cams, views, pairs, exhaustive_limit: int = 60) -> List[str]:
+    """User-facing notes when the match graph or the lens is too thin to trust a full registration."""
+    notes = []
+    n, verified = len(views), len(pairs)
+    if n >= 8 and verified < n:
+        candidates = n * (n - 1) // 2 if n <= exhaustive_limit else 0
+        of = f" of {candidates}" if candidates else ""
+        notes.append(f"warning: only {verified}{of} photo pairs were verified; "
+                     "the alignment is weakly linked and a camera can land in the wrong place")
+    for cam in cams.values():
+        start = cam.f_prior or (1.2 * max(cam.width, cam.height))
+        drifted = start > 0 and abs(math.log(cam.f / start)) > math.log(1.25)
+        bent = abs(cam.k) + abs(cam.k2) > 0.08
+        if drifted or bent:
+            bits = []
+            if drifted:
+                bits.append(f"focal length moved from {start:.0f}px to {cam.f:.0f}px")
+            if bent:
+                bits.append(f"distortion k={cam.k:.3f}")
+            notes.append("warning: " + " and ".join(bits)
+                         + "; check that the photos share one lens and have enough overlap")
+            break
+    return notes
+
+
 # ─────────────────────────────────────────────── the rescue stage
 
 @dataclass

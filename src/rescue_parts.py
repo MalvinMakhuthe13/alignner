@@ -158,7 +158,7 @@ class PooledStages:
         from the strong match, using the depth of the surface in the other photo. If that doesn't
         work out either it stays out: a photo in the wrong place harms a model more than a missing one.
         Photos still missing are placed the same way. Returns (photos moved or placed, photos left out)."""
-        from .rescue import cells, pair_is_real
+        from .rescue import cells, pair_is_real, strong_pair_limits
         s, views, cams = self.s, self.views, self.cams
         placed = {v.id for v in views if v.registered}
         pairs = set()
@@ -175,10 +175,14 @@ class PooledStages:
             if self.wide.get(i) is None or self.wide.get(j) is None:
                 continue
             m = self.wide_matches(i, j)
-            if len(m) < 300:
+            ci, cj = cams[views[i].camera_id], cams[views[j].camera_id]
+            need_m, need_k, need_cells = strong_pair_limits(
+                len(self.wide[i].pts), len(self.wide[j].pts),
+                cells(self.wide[i].pts, ci.width, ci.height),
+                cells(self.wide[j].pts, cj.width, cj.height))
+            if len(m) < need_m:
                 continue
             a, b = self.wide[i].pts[m[:, 0]], self.wide[j].pts[m[:, 1]]
-            ci, cj = cams[views[i].camera_id], cams[views[j].camera_id]
             cv2.setRNGSeed(1 + i * 100003 + j)
             thr = 1.5 + max(ci.width, ci.height) / 1000
             try:
@@ -188,9 +192,9 @@ class PooledStages:
             if F is None or k is None:
                 continue
             k = k.ravel() > 0
-            # matches all over both pictures: at least 40 of the 144 cells, and a third of all matches
-            if k.sum() >= 300 and k.mean() >= 0.33 and pair_is_real(len(m), int(k.sum()), thr, ci.width, ci.height) \
-                    and min(cells(a[k], ci.width, ci.height), cells(b[k], cj.width, cj.height)) >= 40:
+            # matches spread over the picture: a third of them, and enough cells for this texture
+            if k.sum() >= need_k and k.mean() >= 0.33 and pair_is_real(len(m), int(k.sum()), thr, ci.width, ci.height) \
+                    and min(cells(a[k], ci.width, ci.height), cells(b[k], cj.width, cj.height)) >= need_cells:
                 strong[(i, j)] = (m[k], a[k], b[k])
         self.tidy_indices()
 
