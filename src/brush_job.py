@@ -79,16 +79,29 @@ class BrushJob:
                 if Path(before["raw"]).resolve() != resume.resolve():
                     shutil.copy2(before["raw"], resume)
             own = out_dir / "alignner_splats.ply"
+            seed_ply = None
             try:
+                legacy_auto = o.get("auto")
+                extra = list(o.get("extra") or [])
+                if legacy_auto:
+                    extra += ["--max-splats", str(int(legacy_auto["splat_budget"]))]
+                    extra += ["--sh-degree", str(int(legacy_auto["sh_degree"]))]
+                if o.get("seed"):
+                    from .splat_seed import has_seed_cloud, seed_discs
+                    if has_seed_cloud(str(out_dir)):
+                        seed_ply = run_dir / "legacy_seed.ply"
+                        seed_discs(str(out_dir), str(seed_ply),
+                                   int(legacy_auto["splat_budget"]) if legacy_auto else int(o.get("splat_budget", 80_000)))
                 r = brush_run.train(str(out_dir), str(run_dir), exe=o["exe"], steps=o["steps"],
                                     max_resolution=o["max_resolution"], hold_out=o["hold_out"],
                                     progress=self._progress, should_stop=self._stop.is_set,
-                                    start_ply=str(own) if o.get("own") and own.exists() and not resume else None,
-                                    viewer=o.get("viewer", False), extra=o.get("extra"), live=live.update,
+                                    start_ply=(str(seed_ply) if seed_ply is not None else
+                                               str(own) if o.get("own") and own.exists() and not resume else None),
+                                    viewer=o.get("viewer", False), extra=extra or None, live=live.update,
                                     resume_ply=str(resume) if resume else None,
                                     start_iter=int(before["steps"]) if before else 0,
                                     grow=o.get("grow", True), hot=o.get("hot", pc_guard.HOT),
-                                    paused=self._pause.is_set, plan=o.get("plan"))
+                                    paused=self._pause.is_set, plan=o.get("plan") if not legacy_auto else None)
                 stopped = None
             except brush_run.BrushStopped as e:
                 if not e.ply or (before and e.step <= int(before["steps"])):
@@ -125,6 +138,22 @@ class BrushJob:
             live.update({"state": "stopped"})
         finally:
             self.finished = time.time()
+
+
+def train_adapted(export_dir: str, run_dir: str, opts: dict, cfg: dict, notes: list):
+    """Train once with the fitted cap, retrying with a smaller cap after an OOM error."""
+    first_splats = int(cfg["splat_budget"])
+    kw = dict(opts)
+    kw["max_splats"] = first_splats
+    try:
+        return brush_run.train(export_dir, run_dir, **kw)
+    except brush_run.BrushError as exc:
+        if "out of memory" not in str(exc).lower():
+            raise
+        lighter = max(100_000, int(first_splats * 0.75))
+        kw["max_splats"] = lighter
+        notes.append("Retrying with a lighter splat budget after an out-of-memory error.")
+        return brush_run.train(export_dir, run_dir, **kw)
 
 
 def finish(out_dir: Path, run_dir: Path, r: "brush_run.BrushResult", opts: dict, progress=None) -> dict:
