@@ -3,13 +3,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src import hw_profile as hw  # noqa: E402
+from src.scale_plan import make_plan  # noqa: E402
 from src.sfm import IncrementalSfM  # noqa: E402
 
-
-def i5():
-    return hw.HardwareProfile(system="Windows", physical_cores=4, logical_cores=4, ram_total_gb=16.0,
-                              ram_available_gb=10.0, has_battery=False)
+I5 = dict(cores=4, ram=(16.0, 10.0))
 
 
 def test_feature_plan_keeps_large_sets_usable():
@@ -30,10 +27,12 @@ def test_pair_selection_does_not_drop_photos():
 
 
 def test_memory_budget_estimate_under_available_ram():
-    st = hw.pick_settings(i5())
     avail = 10.0e9
-    for n in (1000, 2000):
-        compact, cap = IncrementalSfM()._feature_plan(n)
-        desc = n * cap * 128 * (1 if compact else 4)
-        est = desc + st.index_memory_kept + st.ba_max_obs * 3000 + 0.6e9
+    s = IncrementalSfM()
+    for n in (1000, 2000, 5000):
+        plan = make_plan(n, max_features=s.max_features, exhaustive_limit=s.exhaustive_limit, **I5)
+        assert plan is not None, n
+        feats = plan.feature_cap or s.max_features
+        desc = 0 if plan.disk else n * feats * 128
+        est = desc + plan.index_bytes + plan.ba_obs * 3000 + 0.6e9
         assert est < avail, (n, est)
