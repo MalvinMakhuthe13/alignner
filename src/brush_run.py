@@ -469,7 +469,8 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
           extra: Optional[List[str]] = None, live: Optional[Callable[[dict], None]] = None,
           resume_ply: Optional[str] = None, start_iter: int = 0, grow: bool = False,
           hot: Optional[float] = pc_guard.HOT, paused: Optional[Callable[[], bool]] = None,
-          _part: Optional[dict] = None, plan: Optional[dict] = None) -> BrushResult:
+          _part: Optional[dict] = None, plan: Optional[dict] = None,
+          max_splats: Optional[int] = None, sh_degree: Optional[int] = None) -> BrushResult:
     """Train the export in Brush and return the finished splat.
 
     viewer: also open Brush's own window, so the splat can be watched forming step by step (orbit,
@@ -497,6 +498,11 @@ def train(export_dir: str, run_dir: str, *, exe: Optional[str] = None, steps: in
                               exe=exe, hold_out=hold_out, progress=progress, should_stop=should_stop, poll=poll,
                               start_ply=start_ply, viewer=viewer, extra=extra, live=live, resume_ply=resume_ply,
                               start_iter=start_iter, grow=grow, hot=hot, paused=paused)
+    extra = list(extra or [])
+    if max_splats is not None and "--max-splats" in info.flags and "--max-splats" not in extra:
+        extra += ["--max-splats", str(max(1, int(max_splats)))]
+    if sh_degree is not None and "--sh-degree" in info.flags and "--sh-degree" not in extra:
+        extra += ["--sh-degree", str(max(0, int(sh_degree)))]
     if _part is None and "--max-splats" in info.flags and "--max-splats" not in (extra or []):
         top = pc_guard.splat_ceiling(pc_guard.read_card())     # don't let a long run fill the card's memory
         if not top:                                            # no NVIDIA card: a ceiling all the same

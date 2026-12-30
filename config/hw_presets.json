@@ -1,0 +1,365 @@
+{
+  "_about": "Hardware tiers for Alignner's Auto splat settings. 'select' is checked top to bottom and the first rule that matches wins. To support new hardware, add a tier and a rule here; no code change is needed. A copy at ~/.alignner/hw_presets.json (or the file named by ALIGNNER_HW_PRESETS) replaces this one.",
+  "_fields": "when: <fact>_min / <fact>_max for numbers, a value or list for equality, <fact>_match for a regex. Facts: gpu_kind (discrete|integrated|none), gpu_vendor, gpu_name, vram_gb (0 when unknown), shared_gb, gpu_cores, cpu_name, cores, threads, ram_gb, avx2, avx512, neon, os, arch. Presets: steps, resolution (px), splat_budget, sh_degree; CPU presets add crop and max_growth. fallback_tier supplies settings when the other backend is used. Numbers are starting estimates.",
+  "version": 1,
+  "preset_labels": {
+    "quick": "Quick preview",
+    "balanced": "Balanced",
+    "quality": "Quality"
+  },
+  "rules": {
+    "default_tier": "cpu_low",
+    "default_preset": "balanced",
+    "ram_reserve_gb": 2,
+    "low_ram_gb": 1.5,
+    "low_ram_fraction": 0.08,
+    "kb_per_splat": {
+      "cpu": 4,
+      "brush-gpu": 2
+    },
+    "min_splat_budget": 50000,
+    "seed_share": 0.8,
+    "brush_seed_max": 80000,
+    "bench_seconds": 1.5,
+    "max_step_downs": 2,
+    "bottom_scale": 0.6,
+    "hot_c": 95,
+    "slowdown_factor": 2.5,
+    "oom_patterns": [
+      "out of memory",
+      "outofmemory",
+      "out-of-memory",
+      "oom",
+      "failed to allocate",
+      "allocation failed",
+      "memory allocation",
+      "device lost",
+      "device is lost",
+      "bad_alloc",
+      "insufficient memory"
+    ]
+  },
+  "select": [
+    {
+      "tier": "dgpu_high",
+      "when": {
+        "gpu_kind": "discrete",
+        "vram_gb_min": 11.5
+      }
+    },
+    {
+      "tier": "dgpu_mainstream",
+      "when": {
+        "gpu_kind": "discrete",
+        "vram_gb_min": 5.5
+      }
+    },
+    {
+      "tier": "dgpu_entry",
+      "when": {
+        "gpu_kind": "discrete",
+        "vram_gb_min": 1.75
+      }
+    },
+    {
+      "tier": "dgpu_entry",
+      "when": {
+        "gpu_kind": "discrete",
+        "vram_gb_max": 0
+      }
+    },
+    {
+      "tier": "igpu",
+      "when": {
+        "gpu_kind": "integrated",
+        "gpu_vendor": "apple",
+        "ram_gb_min": 7.5
+      }
+    },
+    {
+      "tier": "igpu",
+      "when": {
+        "gpu_kind": "integrated",
+        "gpu_name_match": "(?i)(radeon.*(780m|880m|890m|80[4-6]0s)|arc.*(130v|140v|140t))"
+      }
+    },
+    {
+      "tier": "cpu_high",
+      "when": {
+        "threads_min": 12,
+        "ram_gb_min": 24
+      }
+    },
+    {
+      "tier": "cpu_mid",
+      "when": {
+        "threads_min": 4,
+        "ram_gb_min": 12
+      }
+    },
+    {
+      "tier": "cpu_low",
+      "when": {}
+    }
+  ],
+  "tiers": {
+    "cpu_low": {
+      "label": "Light CPU",
+      "backend": "cpu",
+      "default_preset": "balanced",
+      "threads": {
+        "max": 4,
+        "reserve": 0
+      },
+      "ram_cap_gb": 5,
+      "step_down": null,
+      "fallback_tier": "igpu",
+      "bench": {
+        "up_above": 60,
+        "up_to": "cpu_mid",
+        "up_when": {
+          "threads_min": 4,
+          "ram_gb_min": 10
+        }
+      },
+      "presets": {
+        "quick": {
+          "steps": 0,
+          "resolution": 400,
+          "splat_budget": 400000,
+          "sh_degree": 0,
+          "crop": 160,
+          "max_growth": 1
+        },
+        "balanced": {
+          "steps": 150,
+          "resolution": 400,
+          "splat_budget": 300000,
+          "sh_degree": 0,
+          "crop": 160,
+          "max_growth": 1.2
+        },
+        "quality": {
+          "steps": 500,
+          "resolution": 480,
+          "splat_budget": 400000,
+          "sh_degree": 1,
+          "crop": 200,
+          "max_growth": 1.4
+        }
+      }
+    },
+    "cpu_mid": {
+      "label": "Mid-range CPU (i5-7500 class)",
+      "backend": "cpu",
+      "default_preset": "balanced",
+      "threads": {
+        "max": 8,
+        "reserve": 0
+      },
+      "ram_cap_gb": 10,
+      "step_down": "cpu_low",
+      "fallback_tier": "igpu",
+      "bench": {
+        "down_below": 5,
+        "down_to": "cpu_low"
+      },
+      "presets": {
+        "quick": {
+          "steps": 0,
+          "resolution": 480,
+          "splat_budget": 900000,
+          "sh_degree": 0,
+          "crop": 200,
+          "max_growth": 1
+        },
+        "balanced": {
+          "steps": 300,
+          "resolution": 480,
+          "splat_budget": 700000,
+          "sh_degree": 1,
+          "crop": 200,
+          "max_growth": 1.4
+        },
+        "quality": {
+          "steps": 800,
+          "resolution": 640,
+          "splat_budget": 1000000,
+          "sh_degree": 1,
+          "crop": 256,
+          "max_growth": 1.6
+        }
+      }
+    },
+    "cpu_high": {
+      "label": "Fast CPU",
+      "backend": "cpu",
+      "default_preset": "balanced",
+      "threads": {
+        "max": 16,
+        "reserve": 1
+      },
+      "ram_cap_gb": 20,
+      "step_down": "cpu_mid",
+      "fallback_tier": "igpu",
+      "bench": {
+        "down_below": 8,
+        "down_to": "cpu_mid"
+      },
+      "presets": {
+        "quick": {
+          "steps": 0,
+          "resolution": 480,
+          "splat_budget": 1200000,
+          "sh_degree": 0,
+          "crop": 200,
+          "max_growth": 1
+        },
+        "balanced": {
+          "steps": 400,
+          "resolution": 480,
+          "splat_budget": 1000000,
+          "sh_degree": 1,
+          "crop": 240,
+          "max_growth": 1.4
+        },
+        "quality": {
+          "steps": 1200,
+          "resolution": 640,
+          "splat_budget": 1500000,
+          "sh_degree": 1,
+          "crop": 280,
+          "max_growth": 1.6
+        }
+      }
+    },
+    "igpu": {
+      "label": "Integrated graphics",
+      "backend": "brush-gpu",
+      "default_preset": "balanced",
+      "threads": {
+        "max": 8,
+        "reserve": 1
+      },
+      "ram_cap_gb": 10,
+      "step_down": null,
+      "fallback_tier": "auto-cpu",
+      "presets": {
+        "quick": {
+          "steps": 1500,
+          "resolution": 960,
+          "splat_budget": 250000,
+          "sh_degree": 1
+        },
+        "balanced": {
+          "steps": 6000,
+          "resolution": 1280,
+          "splat_budget": 400000,
+          "sh_degree": 1
+        },
+        "quality": {
+          "steps": 10000,
+          "resolution": 1280,
+          "splat_budget": 600000,
+          "sh_degree": 2
+        }
+      }
+    },
+    "dgpu_entry": {
+      "label": "Entry graphics card",
+      "backend": "brush-gpu",
+      "default_preset": "balanced",
+      "threads": {
+        "max": 8,
+        "reserve": 1
+      },
+      "ram_cap_gb": 12,
+      "step_down": "igpu",
+      "fallback_tier": "auto-cpu",
+      "presets": {
+        "quick": {
+          "steps": 1500,
+          "resolution": 960,
+          "splat_budget": 300000,
+          "sh_degree": 1
+        },
+        "balanced": {
+          "steps": 8000,
+          "resolution": 1280,
+          "splat_budget": 500000,
+          "sh_degree": 2
+        },
+        "quality": {
+          "steps": 12000,
+          "resolution": 1280,
+          "splat_budget": 600000,
+          "sh_degree": 2
+        }
+      }
+    },
+    "dgpu_mainstream": {
+      "label": "Mainstream graphics card",
+      "backend": "brush-gpu",
+      "default_preset": "balanced",
+      "threads": {
+        "max": 12,
+        "reserve": 1
+      },
+      "ram_cap_gb": 16,
+      "step_down": "dgpu_entry",
+      "fallback_tier": "auto-cpu",
+      "presets": {
+        "quick": {
+          "steps": 2000,
+          "resolution": 960,
+          "splat_budget": 800000,
+          "sh_degree": 2
+        },
+        "balanced": {
+          "steps": 12000,
+          "resolution": 1600,
+          "splat_budget": 1200000,
+          "sh_degree": 3
+        },
+        "quality": {
+          "steps": 20000,
+          "resolution": 1920,
+          "splat_budget": 1500000,
+          "sh_degree": 3
+        }
+      }
+    },
+    "dgpu_high": {
+      "label": "High-end graphics card",
+      "backend": "brush-gpu",
+      "default_preset": "balanced",
+      "threads": {
+        "max": 16,
+        "reserve": 1
+      },
+      "ram_cap_gb": 32,
+      "step_down": "dgpu_mainstream",
+      "fallback_tier": "auto-cpu",
+      "presets": {
+        "quick": {
+          "steps": 3000,
+          "resolution": 1280,
+          "splat_budget": 1500000,
+          "sh_degree": 2
+        },
+        "balanced": {
+          "steps": 20000,
+          "resolution": 1920,
+          "splat_budget": 2500000,
+          "sh_degree": 3
+        },
+        "quality": {
+          "steps": 30000,
+          "resolution": 2560,
+          "splat_budget": 3000000,
+          "sh_degree": 3
+        }
+      }
+    }
+  }
+}
