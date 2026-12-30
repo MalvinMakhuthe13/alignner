@@ -176,6 +176,8 @@ def test_brush_gets_tier_limits_and_seed(export, tmp_path, monkeypatch):
     S.seed_discs(str(export), str(seed), budget=800)
     hw = H.Hardware([H.adapter("Intel(R) HD Graphics 630", "Intel", 0.125)], 15.9, 10.0, 4, 100.0, "", "TEST-PC")
     plan = H.plan(hw)
+    monkeypatch.setattr(pc_guard, "splat_ceiling", lambda *a, **k: plan["max_splats"])
+    monkeypatch.setattr(brush_run.hw_tier, "free_ram_gb", lambda: 32.0)
     brush_run.train(str(export), str(tmp_path / "run"), exe=FAKE, steps=1000,
                     max_resolution=plan["max_resolution"], hold_out=False, grow=False,
                     plan=plan, start_ply=str(seed), poll=0.01)
