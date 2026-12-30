@@ -704,6 +704,11 @@ class IncrementalSfM:
             self._chooser = PairChooser(self._look_alikes(views), self._scale,
                                         [exif_meta(v.path) for v in views], [self._shot_of(v.path) for v in views])
             return self._chooser.first()
+        self._chooser = None
+        if views is not None and self._prior_pairs_wanted(n):
+            got = self._ordered_pairs(views)
+            if got is not None:
+                return got
         if n <= self.exhaustive_limit:
             return [(i, j) for i in range(n) for j in range(i + 1, n)]
         pairs = set()
@@ -716,6 +721,56 @@ class IncrementalSfM:
             for i, j in self.retrieval_pairs(views, k=self.retrieval_k):
                 pairs.add((min(i, j), max(i, j)))
         return sorted(pairs)
+
+    # Shot-order prior for mid-sized sets. A set shot in order (the photos' order — names, or
+    # EXIF time when nearly all have it — agrees with how alike they look, see
+    # pair_select.looks_ordered) is matched along the order (offsets 1-8), plus each photo's
+    # closest and farthest-in-order look-alikes (revisits, the end of the way round: loop
+    # closures), plus further rounds for any photo or group left weakly linked. Exhaustive
+    # matching tries all n(n-1)/2 pairs; this tries about 12n. A set whose order means
+    # nothing (shuffled, several sessions mixed) keeps the exhaustive / retrieval pairs.
+    # ALIGNNER_PRIOR_PAIRS=1 turns it on (any set from 3 photos), "auto" on the instance uses it
+    # from prior_pairs_from photos. OFF by default for now: on the 48-photo flyover grid it
+    # verified 398 of 402 candidates (overlap much denser than ~12 per photo) and camera centres
+    # came out less exact than with every pair (median 0.48% vs 0.39% of scene size). The
+    # adaptive budget (PairChooser.denser) brings that back to exactly main's 0.39%/0.61%. Still
+    # off: on orbit_gap the median camera-centre error is 0.014% vs 0.011% with every pair
+    # (max equal, 0.029%), and peak RAM on orbit48 is ~8% higher.
+    prior_pairs = False
+    prior_pairs_from = 30
+
+    def _prior_pairs_wanted(self, n: int) -> bool:
+        if self._scale is not None or self.detector_name == "orb" or self.diagnostics_dir:
+            return False
+        on = self.prior_pairs
+        env = os.environ.get("ALIGNNER_PRIOR_PAIRS", "").strip().lower()
+        if env in ("0", "off", "false", "no"):
+            on = False
+        elif env in ("1", "on", "true", "yes"):
+            on = True
+        if on is False:
+            return False
+        return n >= (3 if on is True else self.prior_pairs_from)
+
+    def _ordered_pairs(self, views: List[View]) -> Optional[List[Tuple[int, int]]]:
+        from .pair_select import PairChooser, exif_meta
+        from .scale_plan import ScalePlan
+        n = len(views)
+        plan = ScalePlan(n=n, cores=0, ram_total=0.0, ram_free=0.0)
+        if self.sequential_window != 12 and self.sequential_window > 0:
+            w = self.sequential_window
+            plan.near = tuple(sorted({max(1, round(d * w / 8)) for d in plan.near} | {1, 2}))
+        self._p(0.15, f"Checking whether the {n} photos were taken in order…")
+        chooser = PairChooser(self._look_alikes(views), plan,
+                              [exif_meta(v.path) for v in views], [self._shot_of(v.path) for v in views])
+        if not chooser.ordered:
+            self._note("photos not in shot order: every pair is a candidate")
+            return None
+        self._chooser = chooser
+        pairs = chooser.first()
+        self._note(f"photos taken in order: {len(pairs)} candidate pairs along the way round and to look-alikes "
+                   f"(instead of all {n * (n - 1) // 2})")
+        return pairs
 
     retrieval_k = 20
     # Matching indexes (one per photo, about 1.5x its features) are built up front while
@@ -1023,9 +1078,10 @@ class IncrementalSfM:
                         out.append(g)
                     if k % 8 == 0 or k == len(cand):
                         self._p(0.15 + 0.35 * k / len(cand), f"Matching {k}/{len(cand)} pairs")
-                if self._scale is not None and self._chooser is not None:
+                if self._chooser is not None:
                     cand = list(cand)
-                    for rnd in range(self._scale.extra_rounds):
+                    rounds = self._scale.extra_rounds if self._scale is not None else self._chooser.plan.extra_rounds
+                    for rnd in range(rounds):
                         extra = self._chooser.more({(g.i, g.j): g.inliers for g in out}, rnd)
                         if not extra:
                             break
@@ -1034,6 +1090,20 @@ class IncrementalSfM:
                         out += got
                         cand += extra
                         self._note(f"weakly linked photos: {len(got)} of {len(extra)} extra pairs verified")
+                    ch = self._chooser
+                    if self._scale is None and ch.ordered and len(out) >= ch.dense_rate * len(cand):
+                        # nearly every candidate verified: overlap is denser than the budget
+                        for rnd in range(ch.dense_rounds):
+                            extra = ch.denser(rnd)
+                            if not extra:
+                                break
+                            self._p(0.5, f"Photos overlap a lot: trying {len(extra)} more pairs")
+                            got = [g for g in ex.map(work, extra) if g is not None]
+                            out += got
+                            cand += extra
+                            self._note(f"dense overlap: {len(got)} of {len(extra)} more pairs verified")
+                            if len(got) < ch.keep_rate * len(extra):
+                                break
                     out.sort(key=lambda g: (g.i, g.j))
                     if self.guided and defer:
                         from .pair_select import needs_guidance

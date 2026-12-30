@@ -483,7 +483,7 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     will follow. sh_degree: 0 keeps one colour per splat, 1 or more lets polish learn view colour.
     threads: limit on worker threads. guard: see splat_polish.polish."""
     if threads:
-        from .hw_adapt import thread_limit
+        from .cpu_threads import thread_limit
         with thread_limit(threads):
             return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width,
                                        polish_crop, max_growth, structure, sharpness, progress, splat_budget,

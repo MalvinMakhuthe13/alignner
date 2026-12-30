@@ -21,6 +21,7 @@ import logging
 import os
 import subprocess
 import sys
+import contextlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -231,3 +232,37 @@ class WorkerPool(ThreadPoolExecutor):
             if self._limited:
                 self._limited = False
                 _leave()
+
+
+@contextlib.contextmanager
+def thread_limit(n):
+    """Hold OpenCV and the BLAS libraries to at most n threads for a while (n falsy: no change).
+
+    Used by splat_make for its threads= argument. It used to live in hw_adapt, which was
+    superseded by hw_tier and is no longer shipped; importing it there made every splat run
+    with a thread limit end with ModuleNotFoundError."""
+    if not n:
+        yield
+        return
+    n = max(1, int(n))
+    saved = []
+    try:
+        import cv2
+        saved.append((cv2.setNumThreads, cv2.getNumThreads()))
+        cv2.setNumThreads(n)
+    except Exception:  # noqa: BLE001
+        logger.debug("could not limit OpenCV threads", exc_info=True)
+    for get, put in _blas_libs():
+        try:
+            saved.append((put, get()))
+            put(n)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        yield
+    finally:
+        for put, old in reversed(saved):
+            try:
+                put(old)
+            except Exception:  # noqa: BLE001
+                pass
