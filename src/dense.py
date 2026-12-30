@@ -15,6 +15,11 @@ points3D so Brush starts training from a much richer, object-shaped cloud.
 """
 from __future__ import annotations
 
+import os
+import shutil
+import sys
+import threading
+
 import math
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
@@ -417,8 +422,123 @@ class _DepthMap:
     xyz: np.ndarray          # (h, w, 3) float32 world point behind each pixel
 
 
-def _project(X: np.ndarray, R: np.ndarray, t: np.ndarray, K: np.ndarray, D: np.ndarray):
-    Xc = X @ R.T + t
+_PROJ_FINISH = None          # compiled helper, False = unavailable, None = not tried yet
+_PROJ_LOCK = threading.Lock()
+_PROJ_MIN = 4096             # below this the ctypes call costs more than it saves
+
+
+def _proj_cache_dirs() -> List[str]:
+    """User-writable places for the compiled helper, best first."""
+    dirs = []
+    env = os.environ.get("ALIGNNER_CACHE_DIR", "").strip()
+    if env:
+        dirs.append(env)
+    home = os.path.expanduser("~")
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        dirs.append(os.path.join(base, "Alignner", "Cache"))
+    elif sys.platform == "darwin":
+        dirs.append(os.path.join(home, "Library", "Caches", "Alignner"))
+    else:
+        dirs.append(os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"), "alignner"))
+    try:
+        import tempfile
+        dirs.append(os.path.join(tempfile.gettempdir(), "alignner_native"))
+    except Exception:
+        pass
+    return dirs
+
+
+def _proj_compiler():
+    """A GCC-style C compiler (gcc, clang, MinGW), or None. MSVC's cl uses other
+    options and is not tried; without a usable compiler numpy does the work."""
+    cands = [os.environ.get("CC", "").strip()] if os.environ.get("CC", "").strip() else []
+    cands += ["cc", "gcc", "clang"]
+    for c in cands:
+        path = c if os.path.isabs(c) and os.path.exists(c) else shutil.which(c)
+        if path and os.path.splitext(os.path.basename(path))[0].lower() not in ("cl", "clang-cl"):
+            return path
+    return None
+
+
+def _proj_finish_lib():
+    """Load (compiling once into a user cache folder if needed) the small C helper
+    for the per-point part of _project. Returns None when it cannot be used;
+    every failure (no compiler, compile error, read-only folders, unloadable
+    library) silently falls back to the numpy projection."""
+    global _PROJ_FINISH
+    if _PROJ_FINISH is not None:
+        return _PROJ_FINISH or None
+    with _PROJ_LOCK:
+        if _PROJ_FINISH is not None:
+            return _PROJ_FINISH or None
+        lib = None
+        try:
+            if os.environ.get("ALIGNNER_NO_NATIVE_PROJ", "").strip() not in ("", "0"):
+                raise RuntimeError("disabled")
+            import ctypes
+            import hashlib
+            import platform
+            import subprocess
+            src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_proj_finish.c")
+            with open(src, "rb") as fh:
+                digest = hashlib.sha1(fh.read() + platform.machine().encode() + sys.version.encode()).hexdigest()[:12]
+            ext = ".dll" if sys.platform.startswith("win") else (".dylib" if sys.platform == "darwin" else ".so")
+            name = f"proj_finish_{digest}{ext}"
+            dirs = []
+            for d in _proj_cache_dirs():
+                try:
+                    os.makedirs(d, exist_ok=True)
+                    if os.access(d, os.W_OK):
+                        dirs.append(d)
+                except Exception:
+                    pass
+            cached = next((os.path.join(d, name) for d in dirs if os.path.exists(os.path.join(d, name))), None)
+            if cached is None and dirs:
+                cc = _proj_compiler()
+                if cc:
+                    out = os.path.join(dirs[0], name)
+                    tmp = out + f".{os.getpid()}.tmp"
+                    flags = ["-O2", "-shared", "-ffp-contract=off"]   # no fused multiply-add: keep numpy's rounding
+                    if not sys.platform.startswith("win"):
+                        flags.append("-fPIC")
+                    kw = {}
+                    if sys.platform.startswith("win"):
+                        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    try:
+                        r = subprocess.run([cc, *flags, "-o", tmp, src], timeout=120, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+                        if r.returncode == 0 and os.path.exists(tmp):
+                            os.replace(tmp, out)
+                            cached = out
+                    finally:
+                        if os.path.exists(tmp):
+                            try:
+                                os.remove(tmp)
+                            except Exception:
+                                pass
+            if cached is not None:
+                try:
+                    loaded = ctypes.CDLL(cached)
+                    P = ctypes.POINTER(ctypes.c_double)
+                    loaded.alignner_proj_finish.argtypes = [ctypes.c_longlong, P] + [ctypes.c_double] * 6 + [P, P]
+                    loaded.alignner_proj_finish.restype = None
+                    getattr(loaded, "alignner_proj_finish")
+                    lib = loaded
+                except Exception:
+                    try:
+                        os.remove(cached)          # broken cache entry: rebuild next time
+                    except Exception:
+                        pass
+        except Exception:
+            lib = None
+        _PROJ_FINISH = lib if lib is not None else False
+        return lib
+
+
+def _project_numpy(X, R, t, K, D, Xc=None):
+    if Xc is None:
+        Xc = X @ R.T + t
     z = Xc[:, 2]
     zs = np.where(z > 1e-9, z, 1e-9)
     x, y = Xc[:, 0] / zs, Xc[:, 1] / zs
@@ -427,6 +547,26 @@ def _project(X: np.ndarray, R: np.ndarray, t: np.ndarray, K: np.ndarray, D: np.n
     u = K[0, 0] * x * d + K[0, 2]
     v = K[1, 1] * y * d + K[1, 2]
     return u, v, z
+
+
+def _project(X: np.ndarray, R: np.ndarray, t: np.ndarray, K: np.ndarray, D: np.ndarray):
+    Xc = X @ R.T + t
+    n = len(Xc)
+    if n >= _PROJ_MIN and Xc.dtype == np.float64 and Xc.ndim == 2 and Xc.shape[1] == 3:
+        lib = _proj_finish_lib()
+        if lib is not None:
+            try:
+                import ctypes
+                Xc = np.ascontiguousarray(Xc)
+                u = np.empty(n); v = np.empty(n)
+                P = ctypes.POINTER(ctypes.c_double)
+                lib.alignner_proj_finish(n, Xc.ctypes.data_as(P), float(K[0, 0]), float(K[1, 1]),
+                                         float(K[0, 2]), float(K[1, 2]), float(D[0]), float(D[1]),
+                                         u.ctypes.data_as(P), v.ctypes.data_as(P))
+                return u, v, Xc[:, 2]
+            except Exception:
+                pass
+    return _project_numpy(X, R, t, K, D, Xc)
 
 
 def _depth_map(rec: Reconstruction, vid: int, P: np.ndarray, map_side: int) -> _DepthMap:

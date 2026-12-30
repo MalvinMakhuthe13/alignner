@@ -35,12 +35,17 @@ def _read_json(path: Path) -> Optional[dict]:
 
 
 def _lower_own_priority() -> None:
-    """Lower alignment-process priority without depending on an optional hardware module."""
-    if os.name != "nt":
+    """Run below normal priority so the UI and the rest of the PC stay responsive."""
+    from src import pc_guard
+    if os.name == "nt":
         try:
-            os.setpriority(os.PRIO_PROCESS, 0, 10)
-        except (OSError, AttributeError):
+            import ctypes
+            k = ctypes.windll.kernel32
+            k.SetPriorityClass(k.GetCurrentProcess(), pc_guard.BELOW_NORMAL)
+        except Exception:  # noqa: BLE001
             pass
+    else:
+        pc_guard.step_back(os.getpid())
 
 
 def child_main(job_dir: str) -> int:
