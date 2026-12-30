@@ -359,6 +359,7 @@ class IncrementalSfM:
         self.guided = guided                 # epipolar-guided matching after verification
         self.complete = complete             # track completion before the final refinement
         self.loop_check = loop_check         # leave out pairs whose rotation doesn't fit the way round
+        self.loop_confidence: dict = {}       # per checked pair: disagreement, cycle, limit, confidence
         self.affine = affine is True
         self._progress = progress
         self.log: List[str] = []
@@ -719,6 +720,11 @@ class IncrementalSfM:
             self._chooser = PairChooser(self._look_alikes(views), self._scale,
                                         [exif_meta(v.path) for v in views], [self._shot_of(v.path) for v in views])
             return self._chooser.first()
+        self._chooser = None
+        if views is not None and self._prior_pairs_wanted(n):
+            got = self._ordered_pairs(views)
+            if got is not None:
+                return got
         if n <= self.exhaustive_limit:
             return [(i, j) for i in range(n) for j in range(i + 1, n)]
         pairs = set()
@@ -731,6 +737,56 @@ class IncrementalSfM:
             for i, j in self.retrieval_pairs(views, k=self.retrieval_k):
                 pairs.add((min(i, j), max(i, j)))
         return sorted(pairs)
+
+    # Shot-order prior for mid-sized sets. A set shot in order (the photos' order — names, or
+    # EXIF time when nearly all have it — agrees with how alike they look, see
+    # pair_select.looks_ordered) is matched along the order (offsets 1-8), plus each photo's
+    # closest and farthest-in-order look-alikes (revisits, the end of the way round: loop
+    # closures), plus further rounds for any photo or group left weakly linked. Exhaustive
+    # matching tries all n(n-1)/2 pairs; this tries about 12n. A set whose order means
+    # nothing (shuffled, several sessions mixed) keeps the exhaustive / retrieval pairs.
+    # ALIGNNER_PRIOR_PAIRS=1 turns it on (any set from 3 photos), "auto" on the instance uses it
+    # from prior_pairs_from photos. OFF by default for now: on the 48-photo flyover grid it
+    # verified 398 of 402 candidates (overlap much denser than ~12 per photo) and camera centres
+    # came out less exact than with every pair (median 0.48% vs 0.39% of scene size). The
+    # adaptive budget (PairChooser.denser) brings that back to exactly main's 0.39%/0.61%. Still
+    # off: on orbit_gap the median camera-centre error is 0.014% vs 0.011% with every pair
+    # (max equal, 0.029%), and peak RAM on orbit48 is ~8% higher.
+    prior_pairs = False
+    prior_pairs_from = 30
+
+    def _prior_pairs_wanted(self, n: int) -> bool:
+        if self._scale is not None or self.detector_name == "orb" or self.diagnostics_dir:
+            return False
+        on = self.prior_pairs
+        env = os.environ.get("ALIGNNER_PRIOR_PAIRS", "").strip().lower()
+        if env in ("0", "off", "false", "no"):
+            on = False
+        elif env in ("1", "on", "true", "yes"):
+            on = True
+        if on is False:
+            return False
+        return n >= (3 if on is True else self.prior_pairs_from)
+
+    def _ordered_pairs(self, views: List[View]) -> Optional[List[Tuple[int, int]]]:
+        from .pair_select import PairChooser, exif_meta
+        from .scale_plan import ScalePlan
+        n = len(views)
+        plan = ScalePlan(n=n, cores=0, ram_total=0.0, ram_free=0.0)
+        if self.sequential_window != 12 and self.sequential_window > 0:
+            w = self.sequential_window
+            plan.near = tuple(sorted({max(1, round(d * w / 8)) for d in plan.near} | {1, 2}))
+        self._p(0.15, f"Checking whether the {n} photos were taken in order…")
+        chooser = PairChooser(self._look_alikes(views), plan,
+                              [exif_meta(v.path) for v in views], [self._shot_of(v.path) for v in views])
+        if not chooser.ordered:
+            self._note("photos not in shot order: every pair is a candidate")
+            return None
+        self._chooser = chooser
+        pairs = chooser.first()
+        self._note(f"photos taken in order: {len(pairs)} candidate pairs along the way round and to look-alikes "
+                   f"(instead of all {n * (n - 1) // 2})")
+        return pairs
 
     retrieval_k = 20
     # Matching indexes (one per photo, about 1.5x its features) are built up front while
@@ -1038,9 +1094,10 @@ class IncrementalSfM:
                         out.append(g)
                     if k % 8 == 0 or k == len(cand):
                         self._p(0.15 + 0.35 * k / len(cand), f"Matching {k}/{len(cand)} pairs")
-                if self._scale is not None and self._chooser is not None:
+                if self._chooser is not None:
                     cand = list(cand)
-                    for rnd in range(self._scale.extra_rounds):
+                    rounds = self._scale.extra_rounds if self._scale is not None else self._chooser.plan.extra_rounds
+                    for rnd in range(rounds):
                         extra = self._chooser.more({(g.i, g.j): g.inliers for g in out}, rnd)
                         if not extra:
                             break
@@ -1049,6 +1106,20 @@ class IncrementalSfM:
                         out += got
                         cand += extra
                         self._note(f"weakly linked photos: {len(got)} of {len(extra)} extra pairs verified")
+                    ch = self._chooser
+                    if self._scale is None and ch.ordered and len(out) >= ch.dense_rate * len(cand):
+                        # nearly every candidate verified: overlap is denser than the budget
+                        for rnd in range(ch.dense_rounds):
+                            extra = ch.denser(rnd)
+                            if not extra:
+                                break
+                            self._p(0.5, f"Photos overlap a lot: trying {len(extra)} more pairs")
+                            got = [g for g in ex.map(work, extra) if g is not None]
+                            out += got
+                            cand += extra
+                            self._note(f"dense overlap: {len(got)} of {len(extra)} more pairs verified")
+                            if len(got) < ch.keep_rate * len(extra):
+                                break
                     out.sort(key=lambda g: (g.i, g.j))
                     if self.guided and defer:
                         from .pair_select import needs_guidance
@@ -1097,21 +1168,48 @@ class IncrementalSfM:
         if len(rot) < 3:
             return pairs
         cands = {k: [g.R] + list(g.R_alt or []) for k, g in rot.items()}
-        bad, n_ok, n_all = self._loop_bad(rot, cands, max_deg)
+        # drift-scaled limit (src/loop_drift.py): ALIGNNER_LOOP_DRIFT=0 goes back to one fixed limit
+        drift_on = os.environ.get("ALIGNNER_LOOP_DRIFT", "1").strip().lower() not in ("0", "off", "no", "false")
+        info: dict = {}
+        bad, n_ok, n_all = self._loop_bad(rot, cands, max_deg, {} if drift_on else None, info)
         if views is not None and n_all >= 8 and n_ok < 0.9 * n_all:
-            best = (n_ok, bad)
+            # the noise is read once, from the first lens guess, so every guess faces the same limits
+            fixed = {"s": info["s"]} if drift_on and "s" in info else None if not drift_on else {}
+            best = (n_ok, bad, info)
             for scale in (0.5, 0.6, 0.7, 0.8, 0.9, 1.15, 1.3, 1.5, 1.8):
                 c2 = self._rotations_at(cams, views, rot, scale)
-                b2, ok2, _ = self._loop_bad(rot, c2, max_deg)
+                i2: dict = {"triangles": info.get("triangles", 0)}
+                b2, ok2, _ = self._loop_bad(rot, c2, max_deg, fixed, i2)
                 if ok2 > best[0]:
-                    best = (ok2, b2)
+                    best = (ok2, b2, i2)
             if best[0] >= n_ok + max(5, 0.2 * n_all):
-                bad = best[1]
+                bad, info = best[1], best[2]
         keep = [g for g in pairs if (g.i, g.j) not in bad]
+        self.loop_confidence = info.get("pairs", {})
+        if info.get("pairs"):
+            self._loop_drift_note(info, bad, max_deg)
         if bad:
             self._note(f"left out {len(bad)} pair(s) that disagree with the way round "
                        f"(look-alike parts such as wheels, bricks or windows)")
         return keep
+
+    def _loop_drift_note(self, info, bad, max_deg):
+        """One line for the log: the noise read from the set, the limits it gave, and how
+        the drift-scaled limit decided differently from the fixed one."""
+        rows = info["pairs"]
+        lims = [r["limit"] for r in rows.values()]
+        kept = [r for k, r in rows.items() if k not in bad]
+        longer = sum(1 for r in kept if r["deg"] > max_deg)
+        tighter = sum(1 for k, r in rows.items() if k in bad and r["deg"] <= max_deg)
+        low = min((r["conf"] for r in kept), default=1.0)
+        s = info.get("s", float("nan"))
+        from .loop_drift import SIGMA_TRUST
+        bent = f" (turns look bent, e.g. lens guess; held at {max_deg:g} deg max)" if s > SIGMA_TRUST else ""
+        how = (f"rotation noise per pair {s:.3f} deg from {info.get('triangles', 0)} triangles{bent}"
+               if s == s else f"too few triangles ({info.get('triangles', 0)}) to read the noise, fixed {max_deg:g} deg")
+        self._note(f"loop check: {how}; limits {min(lims):.1f}-{max(lims):.1f} deg over {len(rows)} pairs; "
+                   f"lowest kept confidence {low:.3g}; {longer} long-loop pair(s) kept past {max_deg:g} deg, "
+                   f"{tighter} short-path pair(s) left out under it")
 
     @staticmethod
     def _rotations_at(cams, views, rot, scale):
@@ -1143,8 +1241,13 @@ class IncrementalSfM:
             return {k: r for k, r in zip(keys, ex.map(one, keys)) if r is not None}
 
     @staticmethod
-    def _loop_bad(rot, cands, max_deg):
-        """Pairs that disagree with the spanning tree, how many agree, and how many were checked."""
+    def _loop_bad(rot, cands, max_deg, drift=None, info=None):
+        """Pairs that disagree with the spanning tree, how many agree, and how many were checked.
+
+        drift None: one fixed limit, max_deg. drift a dict: each pair's limit grows with the
+        tree path between its photos and the rotation noise per pair (drift["s"], read from the
+        triangles when missing); see src/loop_drift.py. info (a dict) gets the noise and, per
+        checked pair, its disagreement, cycle length, limit and confidence."""
         import heapq
 
         def deg(R):
@@ -1201,11 +1304,13 @@ class IncrementalSfM:
             adj.setdefault(j, []).append((w, j, i))
         world: Dict[int, np.ndarray] = {}
         comp: Dict[int, int] = {}
+        parent: Dict[int, int] = {}
+        depth: Dict[int, int] = {}
         tree = set()
         for root in sorted(adj, key=lambda k: -max(w for w, _, _ in adj[k])):
             if root in comp:
                 continue
-            comp[root], world[root] = root, np.eye(3)
+            comp[root], world[root], depth[root] = root, np.eye(3), 0
             heap = [(-w, a, b) for w, a, b in adj[root]]
             heapq.heapify(heap)
             while heap:
@@ -1216,6 +1321,7 @@ class IncrementalSfM:
                 R = cands[k][choice[k]]
                 world[b] = (R if k == (a, b) else R.T) @ world[a]
                 comp[b] = root
+                parent[b], depth[b] = a, depth[a] + 1
                 tree.add(k)
                 for w2, a2, b2 in adj[b]:
                     if b2 not in comp:
@@ -1232,11 +1338,30 @@ class IncrementalSfM:
             owner = np.repeat(np.arange(n_all), cnt)
             tr = np.einsum("nij,nij->n", Rs, want[owner])
             d = np.degrees(np.arccos(np.clip((tr - 1) / 2, -1, 1)))
-            over = d > max_deg
-            for x in np.flatnonzero(np.abs(d - max_deg) < 1e-6).tolist():
-                over[x] = deg(Rs[x] @ want[owner[x]].T) > max_deg
+            lim = np.full(n_all, float(max_deg))
+            if drift is not None:
+                from . import loop_drift as LD
+                s = drift.get("s")
+                if s is None:
+                    s, ntri = LD.pair_noise({k: cands[k][choice[k]] for k in cands})
+                    if info is not None:
+                        info["triangles"] = ntri
+                L = LD.tree_hops(parent, depth, keys) + 1
+                if s == s:                                          # not NaN: the noise was read
+                    lim = LD.limits(L, s, max_deg)
+                if info is not None:
+                    info["s"] = s
+            lo = lim[owner]
+            over = d > lo
+            for x in np.flatnonzero(np.abs(d - lo) < 1e-6).tolist():
+                over[x] = deg(Rs[x] @ want[owner[x]].T) > lo[x]
             # as min(): a NaN in front stays in front, and NaN > max_deg is False
             first = np.cumsum(cnt) - cnt
+            if drift is not None and info is not None:
+                dmin = np.fmin.reduceat(d, first)
+                conf = LD.confidence(dmin, L, s) if s == s else np.full(n_all, np.nan)
+                info["pairs"] = {keys[x]: {"deg": float(dmin[x]), "cycle": int(L[x]), "limit": float(lim[x]),
+                                           "conf": float(conf[x])} for x in range(n_all)}
             all_over = np.logical_and.reduceat(over, first) & ~np.isnan(d[first])
             bad = {keys[x] for x in np.flatnonzero(all_over).tolist()}
             n_ok = n_all - len(bad)

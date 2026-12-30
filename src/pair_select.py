@@ -234,6 +234,28 @@ class PairChooser:
             out += [(i, j) for j in self.gps.get(i, [])]
         return self._take(out)
 
+    # Adaptive budget. first() tries about 12 pairs per photo. When nearly all of them verify,
+    # overlap is denser than that (a flyover grid, a slow walk): every photo sees many more
+    # than 12 others, and leaving those pairs out makes the camera positions less exact. Then
+    # denser() adds each photo's next look-alikes, round after round, while a round still
+    # verifies at least keep_rate; it starts only when the first rounds verified dense_rate.
+    dense_rate = 0.85
+    keep_rate = 0.5
+    dense_k = 4
+    dense_rounds = 6
+
+    def denser(self, rnd: int = 0) -> List[Pair]:
+        """The next dense_k untried look-alikes of every photo (most alike first)."""
+        out: List[Pair] = []
+        for i in range(self.n):
+            got = 0
+            for j in self.look.of(i):
+                if got >= self.dense_k:
+                    break
+                if j != i and key(i, j) not in self.tried:
+                    out.append((i, j)); got += 1
+        return self._take(out)
+
     def more(self, links: Dict[Pair, int], rnd: int = 0) -> List[Pair]:
         """Extra candidates for weakly linked photos and for groups that don't touch."""
         p, n = self.plan, self.n

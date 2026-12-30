@@ -138,8 +138,8 @@ def test_thinning_survives_duplicates_and_strays():
 
 def test_export_pipeline_stays_in_budget(export):
     sp, info = M.splats_from_export(str(export), hold_out=False, clean=False, surroundings=False,
-                                    polish_steps=4, polish_width=96, polish_crop=0,
-                                    splat_budget=1500, sh_degree=0, threads=2)
+                                    polish_steps=4, polish_width=96, polish_crop=0, max_growth=1.6,
+                                    splat_budget=1500, sh_degree=0, threads=2, seed_share=0.8)
     assert info["points"] == 4000 and info["seed_points"] == 1200 and 0 < len(sp["xyz"]) <= 1500
     assert "f_rest" not in sp
     both = S.cap_with_background(sp, 800, 600)
@@ -176,15 +176,14 @@ def test_brush_gets_tier_limits_and_seed(export, tmp_path, monkeypatch):
     hw = H.Hardware([H.adapter("Intel(R) HD Graphics 630", "Intel", 0.125)], 15.9, 10.0, 4, 100.0, "", "TEST-PC")
     plan = H.plan(hw)
     monkeypatch.setattr(pc_guard, "splat_ceiling", lambda *a, **k: plan["max_splats"])
+    monkeypatch.setattr(brush_run.hw_tier, "free_ram_gb", lambda: 32.0)
     brush_run.train(str(export), str(tmp_path / "run"), exe=FAKE, steps=1000,
                     max_resolution=plan["max_resolution"], hold_out=False, grow=False,
                     plan=plan, start_ply=str(seed), poll=0.01)
     r = json.loads(rec.read_text())
     a = r["args"]
-    emitted_cap = int(a[a.index("--max-splats") + 1])
-    assert 0 < emitted_cap <= plan["max_splats"]
-    emitted_sh = int(a[a.index("--sh-degree") + 1])
-    assert 0 <= emitted_sh <= plan["sh_degree"]
+    assert a[a.index("--max-splats") + 1] == str(plan["max_splats"])
+    assert a[a.index("--sh-degree") + 1] == str(plan["sh_degree"])
     assert (tmp_path / "run" / "data" / "start.ply").exists()
 
 
