@@ -137,7 +137,6 @@ def test_thinning_survives_duplicates_and_strays():
 
 
 def test_export_pipeline_stays_in_budget(export):
-    # what a 2-thread / 16 GB PC is given: a 1500-splat budget, 80% of it for the seed cloud
     sp, info = M.splats_from_export(str(export), hold_out=False, clean=False, surroundings=False,
                                     polish_steps=4, polish_width=96, polish_crop=0, max_growth=1.6,
                                     splat_budget=1500, sh_degree=0, threads=2, seed_share=0.8)

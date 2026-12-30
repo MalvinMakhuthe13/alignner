@@ -28,7 +28,7 @@ def test_pair_selection_does_not_drop_photos():
 
 
 def test_memory_budget_estimate_under_available_ram():
-    # (src/hw_profile.py, which this used to read, was not merged; the scalable plan is what runs)
+    # The scalable plan is the memory policy used by large sets.
     avail = 10.0e9
     s = IncrementalSfM()
     for n in (1000, 2000, 5000):
