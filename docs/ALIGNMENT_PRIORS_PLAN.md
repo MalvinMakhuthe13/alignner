@@ -66,10 +66,20 @@ Proposal:
    compass heading). Output: a global rotation per photo with a covariance. Incremental growth
    then starts from these rotations, solving only for positions (a 3-unknown problem with 2-point
    minimal solvers), which is faster and far less prone to drift round long loops.
-3. **Uncertainty-aware loop check (Quick fix, then folded into 2).** Replace the fixed 25° with
-   `max(10°, k·σ_pair·√(path length))`. The audit's `loop_drift.py` shows the fixed limit
-   wrongly drops 0.2% of true pairs at 200 photos and 0.4% at 400 photos with 1.5° per-pair
-   noise; those dropped pairs are exactly the long-way-round closures a large orbit needs.
+3. **Uncertainty-aware loop check — shipped (`src/loop_drift.py`, on by default;
+   `ALIGNNER_LOOP_DRIFT=0` restores the fixed 25°).** Each pair's noise σ is read from the set
+   itself (median leftover turn round triangles of pairs, so a few look-alikes don't move it).
+   A non-tree pair closing a cycle of L pairs may disagree by
+   `min(45°, max(min(25°, 6°·√L), 5·σ·√L))`: tight between neighbours (8.5° for a triangle),
+   growing like a random walk round long loops, never below the old 25° for long cycles (a
+   wrong lens bends every turn the same way, which adds up linearly), and capped so mirror-image
+   or large wrong turns stay out. Fewer than 8 triangles: the fixed 25°. Every checked pair gets
+   a confidence (Maxwell tail of its disagreement), kept in `IncrementalSfM.loop_confidence`
+   and summarised in the run log. Simulated rings (5 seeds, 1.5°/pair noise): true pairs dropped
+   200 photos 6/3000 → 0, 400 photos 24/6000 → 6; look-alikes 12–22° off between near photos
+   0% → ~80% rejected; every 180° flip and random large error still rejected. Known trade-off:
+   at that high noise a far pair 30–40° off passes more often (the cap binds); folding the
+   check into rotation averaging (item 2) is the durable fix for both.
 4. Bundle adjustment gets gravity residuals (weighted by σ) so the reconstruction stays level
    — flat floors come out flat and the up direction of the splat scene is correct without a
    manual "level the scene" step.
@@ -115,7 +125,7 @@ left in the model.
 
 ## 5. Order of work
 
-1. Uncertainty-scaled loop limit (quick fix, small; protects big orbits now).
+1. ~~Uncertainty-scaled loop limit~~ — done (drift-scaled limit with per-pair confidence).
 2. `CapturePriors` store + capture-app sidecar (gravity, heading per shot).
 3. Gravity-constrained pair rejection + rotation averaging + position-only growth.
 4. ArUco before matching (matches, gauge/scale, joining).
