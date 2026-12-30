@@ -16,12 +16,12 @@ Overrides (environment variables):
 from __future__ import annotations
 
 import ctypes
+import contextlib
 import functools
 import logging
 import os
 import subprocess
 import sys
-import contextlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -236,11 +236,7 @@ class WorkerPool(ThreadPoolExecutor):
 
 @contextlib.contextmanager
 def thread_limit(n):
-    """Hold OpenCV and the BLAS libraries to at most n threads for a while (n falsy: no change).
-
-    Used by splat_make for its threads= argument. It used to live in hw_adapt, which was
-    superseded by hw_tier and is no longer shipped; importing it there made every splat run
-    with a thread limit end with ModuleNotFoundError."""
+    """Limit OpenCV and BLAS threads while an operation runs, then restore them."""
     if not n:
         yield
         return

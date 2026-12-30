@@ -12,14 +12,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src import dense as D, splat_seed as S, splat_make as M  # noqa: E402
 
-# hw_adapt (CPU/GPU preset tiers) was superseded by hw_tier and is no longer shipped. The tests
-# of its Brush auto-limits run only where it is still present; everything else here runs always.
-try:
-    from src import hw_adapt as A  # type: ignore[attr-defined]  # noqa: E402
-except ImportError:
-    A = None
-needs_hw_adapt = pytest.mark.skipif(A is None, reason="src/hw_adapt.py (superseded by hw_tier) is not shipped")
-
 FAKE = str(Path(__file__).with_name("fake_brush.py"))
 
 
@@ -145,7 +137,6 @@ def test_thinning_survives_duplicates_and_strays():
 
 
 def test_export_pipeline_stays_in_budget(export):
-    # what a 2-thread / 16 GB PC is given: a 1500-splat budget, 80% of it for the seed cloud
     sp, info = M.splats_from_export(str(export), hold_out=False, clean=False, surroundings=False,
                                     polish_steps=4, polish_width=96, polish_crop=0, max_growth=1.6,
                                     splat_budget=1500, sh_degree=0, threads=2, seed_share=0.8)
@@ -166,50 +157,34 @@ def test_guard_stops_polish_early(export):
 
 
 # ── Brush and video
-@needs_hw_adapt
+def test_seed_discs_from_dense_cloud(export, tmp_path):
+    out = tmp_path / "start.ply"
+    n = S.seed_discs(str(export), str(out), budget=800)
+    assert out.exists() and 0 < n <= 800
+
+
 @pytest.mark.skipif(os.name == "nt", reason="the stand-in Brush is a script with a #! line")
-def test_brush_gets_auto_limits_and_seed(export, tmp_path, monkeypatch):
-    from src import brush_job, brush_run, pc_guard
+def test_brush_gets_tier_limits_and_seed(export, tmp_path, monkeypatch):
+    from src import brush_run, hw_tier as H, pc_guard
     monkeypatch.setattr(brush_run, "BRUSH_DIR", tmp_path / "home")
+    monkeypatch.setattr(brush_run, "SETTINGS", tmp_path / "home" / "settings.json")
     monkeypatch.setattr(pc_guard, "read_card", lambda *a, **k: None)
-    monkeypatch.setattr(A.hw_detect, "available_ram_gb", lambda: 32.0)
-    monkeypatch.setenv("ALIGNNER_HW_PRESETS", str(A.TABLE))
     rec = tmp_path / "rec.json"
     monkeypatch.setenv("FAKE_BRUSH_RECORD", str(rec))
-    cfg = A.choose({"threads": 8, "ram_gb": 16, "ram_avail_gb": 12, "gpus": []}, A.load_table(A.TABLE),
-                   tier="dgpu_entry", override={"steps": 1000})
-    job = brush_job.BrushJob("seedtest", str(export), str(tmp_path / "run"),
-                             {"exe": FAKE, "steps": 1000, "max_resolution": cfg["resolution"], "hold_out": False,
-                              "grow": False, "auto": cfg, "seed": True})
-    job._run()
-    assert job.error is None, job.error
+    seed = tmp_path / "seed.ply"
+    S.seed_discs(str(export), str(seed), budget=800)
+    hw = H.Hardware([H.adapter("Intel(R) HD Graphics 630", "Intel", 0.125)], 15.9, 10.0, 4, 100.0, "", "TEST-PC")
+    plan = H.plan(hw)
+    monkeypatch.setattr(pc_guard, "splat_ceiling", lambda *a, **k: plan["max_splats"])
+    monkeypatch.setattr(brush_run.hw_tier, "free_ram_gb", lambda: 32.0)
+    brush_run.train(str(export), str(tmp_path / "run"), exe=FAKE, steps=1000,
+                    max_resolution=plan["max_resolution"], hold_out=False, grow=False,
+                    plan=plan, start_ply=str(seed), poll=0.01)
     r = json.loads(rec.read_text())
     a = r["args"]
-    assert a[a.index("--max-splats") + 1] == str(cfg["splat_budget"])
-    assert a[a.index("--sh-degree") + 1] == str(cfg["sh_degree"])
-    assert a[a.index("--max-resolution") + 1] == str(cfg["resolution"])
+    assert a[a.index("--max-splats") + 1] == str(plan["max_splats"])
+    assert a[a.index("--sh-degree") + 1] == str(plan["sh_degree"])
     assert (tmp_path / "run" / "data" / "start.ply").exists()
-    import shutil
-    shutil.rmtree(Path(A.ROOT) / "static" / "live" / "seedtest", ignore_errors=True)
-
-
-@needs_hw_adapt
-def test_brush_retries_lighter_after_oom(monkeypatch):
-    from src import brush_job, brush_run
-    monkeypatch.setattr(A.hw_detect, "available_ram_gb", lambda: 32.0)
-    monkeypatch.setenv("ALIGNNER_HW_PRESETS", str(A.TABLE))
-    cfg = A.choose({"threads": 8, "ram_gb": 32, "ram_avail_gb": 24}, A.load_table(A.TABLE), tier="dgpu_mainstream")
-    seen = []
-
-    def fake(e, r, **kw):
-        seen.append(kw)
-        if len(seen) == 1:
-            raise brush_run.BrushError("Brush stopped before finishing (exit code 1).\nOut of memory")
-        return "done"
-    monkeypatch.setattr(brush_run, "train", fake)
-    notes = []
-    assert brush_job.train_adapted("e", "r", {"steps": 5000}, cfg, notes) == "done"
-    assert seen[1]["max_splats"] < seen[0]["max_splats"] and seen[1]["steps"] == 5000 and notes
 
 
 def _video_job(tmp_path, monkeypatch, densify):

@@ -35,19 +35,7 @@ def _read_json(path: Path) -> Optional[dict]:
 
 
 def _lower_own_priority() -> None:
-    """Run below normal priority so the UI and the rest of the PC stay responsive.
-
-    src/hw_profile.py was left out when PR #99 was merged (superseded by src/hw_tier.py), and
-    importing it here made every alignment started from the app end at once with
-    "the alignment process ended unexpectedly (code 1)". It is used when present; otherwise
-    the process lowers its own priority (Windows already starts it below normal, see pc_guard)."""
-    try:
-        from src import hw_profile  # type: ignore[attr-defined]
-        if hw_profile.get_settings().lower_priority:
-            hw_profile.lower_process_priority()
-            return
-    except Exception:  # noqa: BLE001 - optional module; never stop an alignment over priority
-        pass
+    """Lower alignment-process priority without depending on an optional hardware module."""
     if os.name != "nt":
         try:
             os.setpriority(os.PRIO_PROCESS, 0, 10)
@@ -171,9 +159,7 @@ def start(job_dir: str, spec: dict) -> AlignJob:
     proc = subprocess.Popen([sys.executable, "-m", "src.align_job", str(job)], cwd=str(ROOT), env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
     try:
-        from src import hw_profile
-        if hw_profile.get_settings().lower_priority:
-            pc_guard.step_back(proc.pid)
+        pc_guard.step_back(proc.pid)
     except Exception:  # noqa: BLE001
         pass
     return AlignJob(str(job), proc)
