@@ -64,3 +64,15 @@ def test_tidy_indices_drops_cache_when_over_budget(monkeypatch):
 
     assert all(level[2] is None for wide in stage.wide.values()
                for level in wide.levels)
+
+
+
+def test_large_photo_extraction_workers_respect_available_ram():
+    from src.sfm import IncrementalSfM
+
+    workers = IncrementalSfM._feature_extraction_workers
+    assert workers(4.7, 8) == 1
+    assert workers(8.5, 8) == 2
+    assert workers(12.0, 8) == 3
+    assert workers(12.0, 2) == 2
+    assert workers(0.5, 0) == 1
