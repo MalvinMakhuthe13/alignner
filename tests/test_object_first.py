@@ -104,3 +104,18 @@ def test_3d_masking_failures_are_reported_when_2d_following_falls_back(tmp_path,
                for note in result.diagnostics)
     assert any("session1: 3D masking not run" in note for note in result.diagnostics)
     assert "diagnostics:" in result.summary()
+
+
+def test_single_setup_wide_orbit_finds_object_without_a_manual_box(tmp_path):
+    # A single walk-round has no cross-session motion to seed the object. The
+    # per-setup 3D pass must recover conservative masks from camera geometry.
+    from tests.synthetic_scene import make_scene
+
+    paths, _, _ = make_scene(str(tmp_path / "single_setup"), n=16, w=800, h=600, f=680.0)
+    result = object_first(paths, str(tmp_path / "single_setup_cutouts"))
+
+    assert not result.missing, result.summary()
+    assert len(result.paths) == len(paths)
+    assert len(result.masks) == len(paths)
+    shares = np.array([mask.mean() for mask in result.masks.values()])
+    assert np.all(shares > 0.003) and np.all(shares < 0.8), shares
