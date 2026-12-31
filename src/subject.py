@@ -61,14 +61,15 @@ def _thin(paths: List[str], keep_max: int) -> List[str]:
 
 def subject_frames(video_path: str, out_dir: str, *, first: int = 120, dense: int = 320, keep_max: int = 140,
                    first_look: Optional[VideoFrames] = None, removals=None,
-                   progress: Optional[Callable[[float, str], None]] = None) -> dict:
+                   progress: Optional[Callable[[float, str], None]] = None, should_stop=None) -> dict:
     """Edited video → frames of its main subject only, many of them. first_look: a
     smart_frames result already made for this video (saves reading it again)."""
     pr = progress or (lambda f, m: None)
     out = Path(out_dir)
     look = out / "_look"
     r1 = first_look or smart_frames(video_path, str(look), target=first, mode="footage", removals=removals,
-                                    progress=lambda f, m: pr(0.25 * f, "Quick look: " + m))
+                                    progress=lambda f, m: pr(0.25 * f, "Quick look: " + m),
+                                    should_stop=should_stop)
     if r1.info.get("mode") != "footage" or r1.info.get("shots", 1) < 2:
         return {"paths": r1.paths, "info": r1.info, "subject_shots": None}
     groups = match_groups(r1.paths, progress=lambda f, m: pr(0.25 + 0.2 * min(1.0, f / 0.5), "Finding the subject: " + m))
@@ -77,7 +78,8 @@ def subject_frames(video_path: str, out_dir: str, *, first: int = 120, dense: in
     if len(shots) < 2:
         return {"paths": r1.paths, "info": r1.info, "subject_shots": None}
     r2 = smart_frames(video_path, str(out / "_more"), target=dense, mode="footage", removals=removals,
-                      progress=lambda f, m: pr(0.45 + 0.25 * f, "More frames of the subject: " + m))
+                      progress=lambda f, m: pr(0.45 + 0.25 * f, "More frames of the subject: " + m),
+                      should_stop=should_stop)
     cand = [p for p in r2.paths if _shot(p) in shots]
     groups2 = match_groups(cand, progress=lambda f, m: pr(0.7 + 0.28 * min(1.0, f / 0.5), "Checking: " + m))
     keep = groups2[0] if groups2 else cand
@@ -86,6 +88,8 @@ def subject_frames(video_path: str, out_dir: str, *, first: int = 120, dense: in
     final.mkdir(parents=True, exist_ok=True)
     paths = []
     for p in sorted(keep):
+        if should_stop and should_stop():
+            raise InterruptedError("Video processing stopped.")
         dst = final / Path(p).name
         shutil.copy2(p, dst); paths.append(str(dst))
         if not ignore.copy_mask(p, str(dst)):
