@@ -353,12 +353,18 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     from .dense import estimate_normals
     pr = progress or (lambda f, m: None)
     P = np.asarray(scene.xyz)
+    if P.ndim != 2 or P.shape[1] != 3:
+        raise ValueError("The exported point cloud must be an N×3 XYZ array.")
     if len(P) < 100:
         raise ValueError("Too few points — export with the dense cloud (Everything / Brush-ready).")
     if not isinstance(k, (int, np.integer)) or isinstance(k, (bool, np.bool_)) or k < 2:
         raise ValueError("Neighbour count k must be an integer of at least 2.")
+    if k >= len(P):
+        raise ValueError(f"Neighbour count k={k} must be smaller than the point count ({len(P)}).")
     if not np.isfinite(P).all():
         raise ValueError("The point cloud contains non-finite coordinates; rebuild or validate the dense export.")
+    if max_side < 1 or map_side < 1:
+        raise ValueError("Splat image and visibility-map sizes must be positive integers.")
     if train is None or len(train) == 0:
         raise ValueError("No training views are available for splat creation. Include at least one registered photo.")
     train_ids = []
@@ -372,6 +378,22 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
             train_ids.append(index)
     if not train_ids:
         raise ValueError("No usable training views are available for splat creation.")
+    view_count = len(scene.names)
+    for field in ("paths", "size", "R", "t", "K"):
+        values = getattr(scene, field, None)
+        if values is None or len(values) != view_count:
+            raise ValueError(f"Exported camera field {field!r} does not match the image count.")
+    for index in train_ids:
+        R_i, t_i, K_i = np.asarray(scene.R[index]), np.asarray(scene.t[index]), np.asarray(scene.K[index])
+        size_i = np.asarray(scene.size[index])
+        if R_i.shape != (3, 3) or t_i.shape != (3,) or K_i.shape != (3, 3):
+            raise ValueError(f"Training view {index} has an invalid camera pose or calibration shape.")
+        if not (np.isfinite(R_i).all() and np.isfinite(t_i).all() and np.isfinite(K_i).all()):
+            raise ValueError(f"Training view {index} has non-finite camera parameters.")
+        if K_i[0, 0] <= 0 or K_i[1, 1] <= 0:
+            raise ValueError(f"Training view {index} has invalid focal lengths.")
+        if size_i.shape != (2,) or not np.isfinite(size_i).all() or np.any(size_i <= 0):
+            raise ValueError(f"Training view {index} has invalid image dimensions.")
     train = train_ids
     pr(0.02, "Surface normals")
     workers = int(threads) if threads else -1
@@ -380,6 +402,10 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     spacing = np.median(dist[:, 1:], axis=1)
     del dist
     typical = float(np.median(spacing))
+    if not np.isfinite(typical) or typical <= 1e-9:
+        raise ValueError("The point cloud has no reliable positive neighbour spacing; remove duplicates or rebuild the dense cloud.")
+    if not np.isfinite(spacing).all():
+        raise ValueError("The point cloud contains invalid neighbour spacing.")
     if snap:
         # pull each point onto the local surface of its neighbours (depth noise → a thin, crisp surface)
         P = snap_to_surface(P, N, spacing, workers=workers)
@@ -390,6 +416,8 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     acc = np.zeros((len(P), 3)); wsum = np.zeros(len(P))
     samples: List[tuple] = []
     cams = np.array([scene.centre(i) for i in train])
+    if cams.shape != (len(train), 3) or not np.isfinite(cams).all():
+        raise ValueError("Training camera centres are missing or non-finite.")
     for n, i in enumerate(train):
         w0, h0 = scene.size[i]
         s = min(1.0, max_side / max(w0, h0))
@@ -439,6 +467,8 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
         acc[idx] += col * wgt[:, None]; wsum[idx] += wgt
         pr(0.05 + 0.75 * (n + 1) / len(train), f"Colours from photo {n + 1}/{len(train)}")
     seen = wsum > 0
+    if not samples or not np.any(seen):
+        raise ValueError("No usable pixels from the training views reached the point cloud. Check image files, camera poses, calibration and object masks.")
     mean = np.where(seen[:, None], acc / np.where(seen, wsum, 1.0)[:, None], 0)   # no floor: high sharpness gives tiny weights
     # second pass: drop samples far from the first estimate (highlights, occluders)
     acc[:] = 0; wsum2 = np.zeros(len(P))
