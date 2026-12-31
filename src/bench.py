@@ -63,6 +63,28 @@ def _images(folder: Path) -> List[str]:
     return sorted(str(p) for p in Path(folder).iterdir() if p.suffix.lower() in IMG_EXT)
 
 
+def _scale_uncertainty(spec: dict, root: Path) -> Optional[float]:
+    """Read measured relative scale uncertainty from an explicit scale-record sidecar."""
+    record = spec.get("scale_record")
+    folder = spec.get("scale_folder")
+    if record:
+        path = root / record
+    elif folder:
+        path = root / folder / "alignner_scale.json"
+    else:
+        return None
+    if not path.is_file():
+        return None
+    from .splat_measure import ScaleRecord
+    scale = ScaleRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    if not scale.scaled:
+        return None
+    uncertainty = float(scale.uncertainty_rel)
+    if not np.isfinite(uncertainty) or uncertainty < 0:
+        raise ValueError(f"{path.name}: scale uncertainty must be a finite non-negative value")
+    return round(uncertainty, 6)
+
+
 # ─────────────────────────────────────────────── comparing two sets of cameras
 
 
@@ -512,6 +534,16 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
                     res["splats_error"] = f"held-out scoring failed: {type(exc).__name__}: {exc}"
         finally:
             ply.unlink(missing_ok=True)
+
+    scale_uncertainty = _scale_uncertainty(spec, root)
+    advanced = {"session_count": res["setups"]}
+    if scale_uncertainty is not None:
+        advanced["scale_uncertainty"] = scale_uncertainty
+    if "splats" in res:
+        advanced["held_out_views"] = int(res["splats"]["held_out"])
+    if isinstance(spec.get("advanced"), dict) and "underside_coverage" in spec["advanced"]:
+        advanced["underside_coverage"] = float(spec["advanced"]["underside_coverage"])
+    res["advanced"] = advanced
 
     res["seconds"] = round(time.time() - t0, 1)
     _camera_picture(out, work / "pictures" / "cameras_from_above.jpg")
