@@ -2643,8 +2643,9 @@ class IncrementalSfM:
     def _run_sets(self, paths: List[str]) -> Reconstruction:
         """Align the photos. With affine="auto", small sets (≤ 10 photos, usually
         far apart) use wide-angle (affine-simulated) features from the start.
-        Other small captures retry below 95 % registration; larger sets retain
-        the rescue-aware 50 % threshold to avoid an expensive second full pass."""
+        Other small captures retry below 95 % registration. Large captures retry
+        only when the unresolved photo frontier and its feature-expansion neighbours
+        remain within explicit bounds; unaffected photo features are reused."""
         if self.affine_mode != "auto" or self.detector_name == "orb":
             return self._run(paths)
         if len(paths) <= 10:
