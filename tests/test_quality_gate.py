@@ -1,4 +1,4 @@
-"""Seven-pillar creation QA gate: conservative, evidence-only, and non-destructive."""
+"""Six-workstream creation QA gate plus cross-cutting export checks."""
 from src.quality_gate import evaluate_evidence
 
 
@@ -10,7 +10,7 @@ def test_empty_evidence_is_incomplete_not_a_false_pass():
     assert report["scope"] == "reconstruction_and_3d_creation_only"
 
 
-def test_complete_healthy_evidence_passes_all_seven_pillars():
+def test_complete_healthy_evidence_passes_all_workstreams_and_export_checks():
     evidence = {
         "reconstruction": {"photos": 100, "registered": 99, "reprojection_px": 0.7,
                            "mean_track_length": 3.2, "components": 1},
@@ -283,3 +283,23 @@ def test_reconstruction_gate_rejects_inconsistent_source_photo_quality_counts():
     assert check["status"] == "fail"
     assert "poor image count exceeds" in check["summary"]
     assert "poor image fraction must be between 0 and 1" in check["summary"]
+
+
+def test_object_first_failed_cutouts_are_counted_against_source_photos():
+    report = evaluate_evidence({"object_centric": {
+        "photos": 10, "setups": 2, "cutouts": 2, "failed_cutouts": 8,
+        "registration_rate": 1.0, "mask_iou": 0.9,
+    }})
+    check = report["checks"][2]
+    assert check["status"] == "warn"
+    assert "some photos did not produce object cut-outs" in check["summary"]
+
+
+def test_object_first_cutout_accounting_cannot_exceed_source_photos():
+    report = evaluate_evidence({"object_centric": {
+        "photos": 10, "setups": 2, "cutouts": 8, "failed_cutouts": 5,
+        "registration_rate": 1.0, "mask_iou": 0.9,
+    }})
+    check = report["checks"][2]
+    assert check["status"] == "fail"
+    assert "generated and failed cut-outs exceed" in check["summary"]
