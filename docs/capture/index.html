@@ -312,10 +312,13 @@ async function finish(){if(finishing)return;finishing=true;auto=false;
  try{(v.srcObject&&v.srcObject.getTracks()||[]).forEach(t=>t.stop())}catch(e){}
  document.getElementById('fin').style.display='block';
  const deadline=Date.now()+60000;
- while(Date.now()<deadline){const a=await all(),waiting=a.filter(p=>!p.sent);
+ while(Date.now()<deadline){let a;try{a=await all()}catch(e){
+  document.getElementById('finTxt').textContent='Could not read the saved photo queue. Do not clear browser data; reopen this capture page and try again.';
+  finishing=false;return}
+  const waiting=a.filter(p=>!p.sent);
   document.getElementById('finTxt').textContent=waiting.length?`Sending the last ${waiting.length} photo(s)…`:'All photos are on the computer.';
   if(!waiting.length&&!sending)break;
-  if(waiting.some(p=>p.failed))break;
+  if(waiting.some(p=>p.failed)||!SERVER||!sessionOk)break;
   if(!sending)pump();
   await new Promise(r=>setTimeout(r,500))}
  try{const a=await all(),waiting=a.filter(p=>!p.sent);
