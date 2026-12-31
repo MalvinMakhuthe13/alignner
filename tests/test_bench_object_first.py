@@ -1,7 +1,10 @@
 """End-to-end benchmark for object-first multi-session reconstruction."""
+import json
 from pathlib import Path
 
 import numpy as np
+
+from src.splat_measure import ScaleRecord
 
 from src import bench
 
@@ -99,9 +102,13 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
     monkeypatch.setattr("src.bench._camera_picture", lambda *args, **kwargs: None)
     work = tmp_path / "run"
     work.mkdir()
+    (tmp_path / "scale.json").write_text(json.dumps(
+        ScaleRecord(scaled=True, source="sheet", uncertainty_rel=0.018).as_dict()
+    ))
 
     result = bench.run_object_first(
-        {"images": "photos", "use_3d": True, "splats": {"polish": 0, "width": 240}},
+        {"images": "photos", "use_3d": True, "splats": {"polish": 0, "width": 240},
+         "scale_record": "scale.json", "advanced": {"underside_coverage": 0.85}},
         tmp_path, work, None, lambda *_: None
     )
     assert calls["object_first"][1]["use_3d"] is True
@@ -120,5 +127,9 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
     assert result["exports"]["gaussian_ply"] is True
     assert result["exports"]["verified_round_trip"] is True
     assert result["splats"]["held_out"] == 2
+    assert result["advanced"] == {
+        "session_count": 2, "scale_uncertainty": 0.018,
+        "held_out_views": 2, "underside_coverage": 0.85,
+    }
     assert calls["splats"] is True
     assert result["advisor"]["diagnosis"] == "well_supported"
