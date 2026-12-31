@@ -162,11 +162,13 @@ class CaptureServer:
     def _save_seen(self, pid: str, feedback: dict) -> None:
         """Append one durable idempotency receipt; never rewrite an O(n) map per photo."""
         self.seen_path.parent.mkdir(parents=True, exist_ok=True)
+        new_file = not self.seen_path.exists()
         with self.seen_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"id": pid, "result": feedback}, separators=(",", ":")) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        _fsync_directory(self.seen_path.parent)
+        if new_file:
+            _fsync_directory(self.seen_path.parent)
 
     def _recover_seen(self, pid: str) -> Optional[dict]:
         """Recover a photo whose durable image rename preceded a crash before receipt append."""
