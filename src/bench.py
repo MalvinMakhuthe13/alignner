@@ -529,6 +529,7 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
                 polish_backend=str(sp_opts.get("polish_backend", "cpu")),
                 polish_width=int(sp_opts.get("width", 480)),
                 structure=float(sp_opts.get("structure", 0.2)),
+                exposure_balance=sp_opts.get("exposure_balance"),
                 view_colour=sp_opts.get("view_colour"),
                 progress=lambda f, m: pr(0.9 + 0.1 * f, m))
             res["splat_build_info"] = info

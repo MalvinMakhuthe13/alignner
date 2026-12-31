@@ -369,3 +369,24 @@ def test_score_counts_only_held_out_views_with_valid_masks(monkeypatch):
     assert result["skipped_views"] == 1
     assert result["per_view"][0]["skipped"] is True
     assert result["per_view"][1]["skipped"] is False
+
+
+def test_exposure_balance_corrects_robust_per_channel_gain_and_ignores_tiny_overlap():
+    from src.splat_make import _balance_exposure
+
+    dark = np.full((100, 3), 100.0, np.float32)
+    bright_reference = np.full((100, 3), 150.0, np.float32)
+    corrected = _balance_exposure(dark, bright_reference)
+    np.testing.assert_allclose(corrected, bright_reference, atol=1e-4)
+
+    tiny = _balance_exposure(dark[:10], bright_reference[:10])
+    np.testing.assert_allclose(tiny, dark[:10], atol=1e-4)
+
+
+def test_exposure_balance_does_not_amplify_clipped_channels():
+    from src.splat_make import _balance_exposure
+
+    sample = np.full((100, 3), 250.0, np.float32)
+    reference = np.full((100, 3), 150.0, np.float32)
+    corrected = _balance_exposure(sample, reference)
+    np.testing.assert_allclose(corrected, sample, atol=1e-4)

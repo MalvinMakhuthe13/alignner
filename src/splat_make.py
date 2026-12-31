@@ -404,6 +404,22 @@ def _iter_visible_colour_samples(scene: Scene, P: np.ndarray, N: np.ndarray, spa
         yield idx, col, weight, centre, cosv
 
 
+def _balance_exposure(colour: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Robust per-channel exposure/white-balance correction from shared visible points."""
+    col = np.asarray(colour, dtype=np.float32)
+    ref = np.asarray(reference, dtype=np.float32)
+    if col.shape != ref.shape or col.ndim != 2 or col.shape[1] != 3:
+        raise ValueError("Exposure samples and reference must be matching N×3 arrays.")
+    valid = ((col > 16) & (col < 245) & (ref > 16) & (ref < 245))
+    gain = np.ones(3, dtype=np.float32)
+    for channel in range(3):
+        mask = valid[:, channel]
+        if int(mask.sum()) >= 64:
+            ratios = ref[mask, channel] / np.maximum(col[mask, channel], 1.0)
+            gain[channel] = np.clip(np.median(ratios), 0.5, 2.0)
+    return np.clip(col * gain[None, :], 0, 255)
+
+
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.2,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
                 sharpness: float = 2.0, view_colour: bool = False, normals: Optional[np.ndarray] = None,
@@ -513,7 +529,10 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     for n, (idx, col, weight, centre, cosv) in enumerate(
             _iter_visible_colour_samples(scene, P, N, spacing, train, max_side=max_side,
                                          map_side=map_side, sharpness=sharpness)):
-        keep_colour = np.abs(col - mean[idx]).sum(axis=1) < 60
+        reference = mean[idx]
+        if exposure_balance:
+            col = _balance_exposure(col, reference)
+        keep_colour = np.abs(col - reference).sum(axis=1) < 60
         good_idx = idx[keep_colour]
         if len(good_idx):
             good_colour = col[keep_colour]
@@ -531,7 +550,10 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
             for idx, col, weight, centre, cosv in _iter_visible_colour_samples(
                     scene, P, N, spacing, train, max_side=max_side,
                     map_side=map_side, sharpness=sharpness):
-                keep_colour = np.abs(col - mean[idx]).sum(axis=1) < 60
+                reference = mean[idx]
+                if exposure_balance:
+                    col = _balance_exposure(col, reference)
+                keep_colour = np.abs(col - reference).sum(axis=1) < 60
                 if keep_colour.any():
                     yield (idx[keep_colour], col[keep_colour], weight[keep_colour],
                            centre, cosv[keep_colour])
@@ -618,7 +640,8 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
                        progress: Optional[Callable[[float, str], None]] = None,
                        splat_budget: Optional[int] = None, sh_degree: Optional[int] = None,
                        threads: Optional[int] = None, seed_share: float = 0.8, use_normals: bool = True,
-                       view_colour: Optional[bool] = None, guard: Optional[Callable[..., Optional[str]]] = None,
+                       view_colour: Optional[bool] = None, exposure_balance: Optional[bool] = None,
+                        guard: Optional[Callable[..., Optional[str]]] = None,
                        polish_backend: str = "cpu") -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
@@ -698,11 +721,13 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
             scene.xyz, scene.rgb, scene.normals = thin_cloud(scene.xyz, scene.rgb, scene.normals, seed)
         info["seed_points"], info["splat_budget"] = len(scene.xyz), splat_budget
     use_view_colour = bool(info.get("shot_angles")) if view_colour is None else bool(view_colour)
-    sp = make_splats(scene, train, sharpness=sharpness, view_colour=use_view_colour,
-                     progress=lambda f, m: pr(0.25 * f, m), **more)
+    use_exposure_balance = (not use_view_colour) if exposure_balance is None else bool(exposure_balance)
+    sp = make_splats(scene, train, sharpness=sharpness, exposure_balance=use_exposure_balance,
+                     view_colour=use_view_colour, progress=lambda f, m: pr(0.25 * f, m), **more)
     surface_count = len(sp["xyz"])
     info["surface_splats"] = surface_count
     info["view_colour"] = use_view_colour
+    info["exposure_balance"] = use_exposure_balance
     if splat_budget and not surroundings and len(sp["xyz"]) > splat_budget:
         sp = thin_splats(sp, splat_budget)
         surface_count = len(sp["xyz"])
