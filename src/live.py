@@ -45,16 +45,34 @@ class CachedSfM(IncrementalSfM):
         # extraction. Reusing by path alone silently disabled wide-angle retries.
         self._feat: Dict[Tuple[str, bool], object] = {}
         self._pairs: Dict[Tuple[str, str], Optional[TwoViewGeometry]] = {}
+        self._active_feature_mode: Dict[str, bool] = {}
         self._lock = threading.Lock()
 
     def _features_one(self, path, wide=None):
-        affine = self.affine if wide is None else bool(wide)
-        key = (str(path), bool(affine))
-        if key in self._feat:
-            return self._feat[key]
-        r = super()._features_one(path, affine)
-        self._feat[key] = r
-        return r
+        path = str(path)
+        affine = bool(self.affine if wide is None else wide)
+        key = (path, affine)
+        with self._lock:
+            cached = self._feat.get(key)
+        if cached is not None:
+            return cached
+
+        # Feature extraction is expensive; do it outside the lock so separate photos
+        # can still be processed in parallel.
+        result = super()._features_one(path, affine)
+        with self._lock:
+            previous_mode = self._active_feature_mode.get(path)
+            if previous_mode is not None and previous_mode != affine:
+                # Pair matches contain keypoint indices. Once either endpoint changes
+                # feature mode, every cached pair touching that photo is stale.
+                for pair in [pair for pair in self._pairs if path in pair]:
+                    del self._pairs[pair]
+            self._active_feature_mode[path] = affine
+            existing = self._feat.get(key)
+            if existing is not None:
+                return existing
+            self._feat[key] = result
+        return result
 
     def extract(self, paths):
         """Keep live-session descriptors disk-backed across incremental batches."""

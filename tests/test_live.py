@@ -316,3 +316,23 @@ def test_live_feature_cache_keeps_normal_and_wide_features_separate(monkeypatch)
     assert sfm._features_one("same-photo.jpg") is wide
     assert calls == [("same-photo.jpg", False), ("same-photo.jpg", True)]
 
+def test_live_feature_mode_change_invalidates_only_affected_pair_matches(monkeypatch):
+    def fake_features(self, path, affine=None):
+        return {"path": str(path), "affine": bool(affine)}
+
+    monkeypatch.setattr(IncrementalSfM, "_features_one", fake_features)
+    sfm = CachedSfM(affine=False)
+    sfm._features_one("a.jpg")
+    sfm._features_one("b.jpg")
+    sfm._features_one("c.jpg")
+    sfm._pairs = {
+        ("a.jpg", "b.jpg"): object(),
+        ("b.jpg", "c.jpg"): object(),
+        ("a.jpg", "c.jpg"): object(),
+    }
+
+    sfm._features_one("a.jpg", True)
+
+    assert set(sfm._pairs) == {("b.jpg", "c.jpg")}
+    assert sfm._features_one("a.jpg", True)["affine"] is True
+
