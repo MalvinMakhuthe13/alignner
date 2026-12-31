@@ -54,6 +54,12 @@ def test_make_and_score_splats_from_colmap():
         train, test = split_views(len(scene.names))
         assert len(test) == 2 and len(train) == 14
         sp = make_splats(scene, train)
+        assert "f_rest" not in sp
+        # The streamed second pass must also retain per-view observations when
+        # directional colour is explicitly requested for shot-angle captures.
+        directional = make_splats(scene, train, view_colour=True)
+        assert directional["f_rest"].shape == (len(directional["xyz"]), 24)
+        assert np.isfinite(directional["f_rest"]).all()
         write_splat_ply(td + "/ours.ply", sp)
         loaded = load_splats(td + "/ours.ply")
         assert len(loaded["xyz"]) > 0.8 * len(cloud)
