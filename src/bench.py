@@ -605,85 +605,90 @@ def run_live_capture(spec: dict, root: Path, work: Path, base: Optional[Path], p
         feature_max_side=int(opts.get("feature_max_side", 1600)),
         min_new=int(opts.get("min_new", 1)),
     )
-    modes = dict(spec.get("modes", {}))
-    submitted, flagged = 0, []
-    started = time.time()
-    for i, path in enumerate(imgs):
-        try:
-            feedback = session.add(Path(path).read_bytes(), mode=modes.get(Path(path).name, "outside"),
-                                   name=Path(path).name)
-            submitted += 1
-            if feedback.get("issues"):
-                flagged.append({"photo": Path(path).name, "issues": list(feedback["issues"])})
-        except (OSError, ValueError) as exc:
-            flagged.append({"photo": Path(path).name, "issues": [str(exc)]})
-        pr(0.45 * (i + 1) / len(imgs), f"capture replay: {i + 1}/{len(imgs)} photos")
-    if submitted < 3:
-        raise ValueError(f"live capture replay submitted only {submitted} usable image files; at least 3 are needed")
-    session.solve()
-    elapsed = time.time() - started
-    status = session.status()
-    total = int(status.get("photos", submitted))
-    placed = int(status.get("placed", 0))
-    shots = status.get("shots") or []
-    accepted = sum(1 for shot in shots if shot.get("ok") is True)
-    parts = status.get("parts") or {}
-    stats = session.rec.stats() if session.rec is not None else {}
-    solve_ok = session.rec is not None and not status.get("error")
-    advisor = None
-    advisor_error = None
-    if session.rec is not None:
-        try:
-            from .reconstruction_advisor import diagnose
-            advisor = diagnose(session.rec)
-        except Exception as exc:  # noqa: BLE001 — retain live-capture metrics if advisor inspection fails
-            advisor_error = f"{type(exc).__name__}: {exc}"
-    reconstruction_photos = len(getattr(session.rec, "views", [])) if session.rec is not None else total
-    if not reconstruction_photos:
-        reconstruction_photos = total
-    result = {
-        "photos": total,
-        "submitted": submitted,
-        "accepted": accepted,
-        "flagged_count": len(flagged),
-        "placed": placed,
-        "registration_rate": round(placed / total, 4) if total else 0.0,
-        "capture_quality_rate": round(accepted / total, 4) if total else 0.0,
-        "solve_ok": solve_ok,
-        "capture_score": int(status.get("score", 0)),
-        "coverage": round(float((parts.get("coverage") or {}).get("value", 0.0)), 4),
-        "dome": status.get("dome", []),
-        "next_instruction": status.get("next"),
-        "solve_seconds": round(float(status.get("solve_seconds", elapsed)), 2),
-        "total_seconds": round(elapsed, 2),
-        "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
-            if stats.get("mean_reprojection_error_px") is not None else None,
-        "advisor": ({k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
-                                               "angular_coverage", "pose_outliers", "components",
-                                               "next_photo_direction", "recommendations", "image_quality")}
-                    if advisor is not None else None),
-        "advisor_error": advisor_error,
-        "reconstruction": {
-            "photos": reconstruction_photos, "registered": placed,
+    try:
+        modes = dict(spec.get("modes", {}))
+        submitted, flagged = 0, []
+        started = time.time()
+        for i, path in enumerate(imgs):
+            try:
+                feedback = session.add(Path(path).read_bytes(), mode=modes.get(Path(path).name, "outside"),
+                                       name=Path(path).name)
+                submitted += 1
+                if feedback.get("issues"):
+                    flagged.append({"photo": Path(path).name, "issues": list(feedback["issues"])})
+            except (OSError, ValueError) as exc:
+                flagged.append({"photo": Path(path).name, "issues": [str(exc)]})
+            pr(0.45 * (i + 1) / len(imgs), f"capture replay: {i + 1}/{len(imgs)} photos")
+        if submitted < 3:
+            raise ValueError(f"live capture replay submitted only {submitted} usable image files; at least 3 are needed")
+        session.solve()
+        elapsed = time.time() - started
+        status = session.status()
+        total = int(status.get("photos", submitted))
+        placed = int(status.get("placed", 0))
+        shots = status.get("shots") or []
+        accepted = sum(1 for shot in shots if shot.get("ok") is True)
+        parts = status.get("parts") or {}
+        stats = session.rec.stats() if session.rec is not None else {}
+        solve_ok = session.rec is not None and not status.get("error")
+        advisor = None
+        advisor_error = None
+        if session.rec is not None:
+            try:
+                from .reconstruction_advisor import diagnose
+                advisor = diagnose(session.rec)
+            except Exception as exc:  # noqa: BLE001 — retain live-capture metrics if advisor inspection fails
+                advisor_error = f"{type(exc).__name__}: {exc}"
+        reconstruction_photos = len(getattr(session.rec, "views", [])) if session.rec is not None else total
+        if not reconstruction_photos:
+            reconstruction_photos = total
+        result = {
+            "photos": total,
+            "submitted": submitted,
+            "accepted": accepted,
+            "flagged_count": len(flagged),
+            "placed": placed,
+            "registration_rate": round(placed / total, 4) if total else 0.0,
+            "capture_quality_rate": round(accepted / total, 4) if total else 0.0,
+            "solve_ok": solve_ok,
+            "capture_score": int(status.get("score", 0)),
+            "coverage": round(float((parts.get("coverage") or {}).get("value", 0.0)), 4),
+            "dome": status.get("dome", []),
+            "next_instruction": status.get("next"),
+            "solve_seconds": round(float(status.get("solve_seconds", elapsed)), 2),
+            "total_seconds": round(elapsed, 2),
             "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
                 if stats.get("mean_reprojection_error_px") is not None else None,
-            "mean_track_length": (round(float(stats["mean_track_length"]), 2)
-                                  if stats.get("mean_track_length") is not None else None),
-            "angular_coverage": advisor["angular_coverage"] if advisor is not None else None,
-            "confidence": advisor["confidence"] if advisor is not None else None,
-            "pose_outliers": advisor["pose_outliers"] if advisor is not None else None,
-            "components": advisor["components"] if advisor is not None else None,
-            "poor_images": advisor["image_quality"]["poor"] if advisor is not None else None,
-            "input_images_inspected": advisor["image_quality"]["inspected"] if advisor is not None else None,
-            "poor_image_fraction": advisor["image_quality"]["poor_fraction"] if advisor is not None else None,
-        },
-        "rejected_or_flagged": flagged,
-        "solve_error": status.get("error"),
-    }
-    pr(1.0, f"capture replay complete: {placed}/{total} registered, "
-             f"{accepted}/{total} capture-quality photos, score {result['capture_score']}/100")
-    return result
+            "advisor": ({k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
+                                                   "angular_coverage", "pose_outliers", "components",
+                                                   "next_photo_direction", "recommendations", "image_quality")}
+                        if advisor is not None else None),
+            "advisor_error": advisor_error,
+            "reconstruction": {
+                "photos": reconstruction_photos, "registered": placed,
+                "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
+                    if stats.get("mean_reprojection_error_px") is not None else None,
+                "mean_track_length": (round(float(stats["mean_track_length"]), 2)
+                                      if stats.get("mean_track_length") is not None else None),
+                "angular_coverage": advisor["angular_coverage"] if advisor is not None else None,
+                "confidence": advisor["confidence"] if advisor is not None else None,
+                "pose_outliers": advisor["pose_outliers"] if advisor is not None else None,
+                "components": advisor["components"] if advisor is not None else None,
+                "poor_images": advisor["image_quality"]["poor"] if advisor is not None else None,
+                "input_images_inspected": advisor["image_quality"]["inspected"] if advisor is not None else None,
+                "poor_image_fraction": advisor["image_quality"]["poor_fraction"] if advisor is not None else None,
+            },
+            "rejected_or_flagged": flagged,
+            "solve_error": status.get("error"),
+        }
+        pr(1.0, f"capture replay complete: {placed}/{total} registered, "
+                 f"{accepted}/{total} capture-quality photos, score {result['capture_score']}/100")
+        return result
 
+    finally:
+        stop = getattr(session, "stop", None)
+        if callable(stop):
+            stop()
 
 KINDS: Dict[str, Callable] = {"photos": run_photos, "shot_angles": run_shot_angles, "cutouts": run_cutouts, "object_first": run_object_first, "live_capture": run_live_capture}
 
