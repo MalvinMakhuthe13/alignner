@@ -231,7 +231,7 @@ def evaluate_evidence(evidence: dict) -> dict:
         ow.append("some photos did not produce object cut-outs; inspect the missing-photo list")
     checks.append(_check("object_centric_alignment", om, of, ow,
         "Object-centric evidence is within the default checks.",
-        ("setups", "cutouts", "failed_cutouts", "registration_rate", "mask_iou")))
+        ("photos", "setups", "cutouts", "failed_cutouts", "registration_rate", "mask_iou")))
 
     # 4. Live capture quality and successful solve.
     l = _section(e, "live_capture")
