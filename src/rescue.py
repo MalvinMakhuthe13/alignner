@@ -312,7 +312,17 @@ class Rescue(PooledStages):
                 levels.append((at, at + len(d), None, max(1.0, max(r["w"], r["h"]) / side)))
                 at += len(d)
                 P.append(r["pts"]); D.append(d); C.append(r["colors"])
-            return i, (_Wide(np.vstack(P), np.vstack(D), np.vstack(C), levels) if P else None)
+            if not P:
+                return i, None
+            points = np.vstack(P).astype(np.float32, copy=False)
+            descriptors = np.vstack(D)
+            # The wide rescue descriptors are the largest retained per-photo arrays.
+            # On scalable runs, put them in the same disk-backed store as the first-pass
+            # features so the OS can page them in only while matching a pair.
+            store = getattr(s, "_store", None)
+            if store is not None:
+                descriptors = store.put(descriptors)
+            return i, _Wide(points, descriptors, np.vstack(C), levels)
         workers = self._feature_workers(free_gb(), os.cpu_count())
         with ThreadPoolExecutor(max_workers=workers) as ex:
             for i, w in ex.map(one, todo):
