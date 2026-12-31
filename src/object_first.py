@@ -383,7 +383,7 @@ def _look_at(Cs: np.ndarray, Ds: np.ndarray) -> Tuple[Optional[np.ndarray], floa
 
 
 def masks_3d(paths: List[str], seeds: Optional[Dict[str, np.ndarray]], feats: Dict[str, _Feat], *,
-             progress: Progress = None) -> Dict[str, np.ndarray]:
+             progress: Progress = None, diagnostics: Optional[List[str]] = None) -> Dict[str, np.ndarray]:
     """Within one setup the object and its surroundings don't move, so photos can't tell
     them apart, but 3D can. The setup is lined up on its own (quickly); the object is
     started from what your box (or the photos matched across setups) shows, or, with
@@ -397,6 +397,11 @@ def masks_3d(paths: List[str], seeds: Optional[Dict[str, np.ndarray]], feats: Di
     tracks = rec.points
     vs = views_of(rec)
     if len(tracks) < 200 or len(vs.paths) < 3:
+        if diagnostics is not None:
+            diagnostics.append(
+                f"3D masking skipped: this setup has {len(tracks)} triangulated tracks and "
+                f"{len(vs.paths)} registered views; it needs at least 200 tracks and 3 views."
+            )
         return {}
     P = np.array([t.xyz for t in tracks], float)
     seed_idx: List[int] = []
@@ -413,6 +418,12 @@ def masks_3d(paths: List[str], seeds: Optional[Dict[str, np.ndarray]], feats: Di
         Cs = np.array([-R.T @ t for R, t in zip(vs.R, vs.t)]); Ds = np.array([R[2] for R in vs.R])
         c, spread = _look_at(Cs, Ds)
         if c is None or spread < 0.08:
+            if diagnostics is not None:
+                diagnostics.append(
+                    "3D masking could not infer a stable object centre from the camera paths "
+                    "(tracking-shot or weak-parallax geometry); provide an object box or improve "
+                    "the views around the object."
+                )
             return {}                     # tracking shot / no clear centre: can't tell without a seed
         d = np.linalg.norm(P - c, axis=1)
         seed_idx = list(np.argsort(d)[: max(30, len(P) // 25)])
@@ -428,6 +439,11 @@ def masks_3d(paths: List[str], seeds: Optional[Dict[str, np.ndarray]], feats: Di
         if 0.003 < m.mean() < 0.8:
             out[p] = m
         pr(0.7 + 0.3 * (i + 1) / len(vs.paths), f"Object outline {i + 1}/{len(vs.paths)}")
+    if diagnostics is not None:
+        if out:
+            diagnostics.append(f"3D masking produced conservative silhouettes for {len(out)}/{len(vs.paths)} registered views.")
+        else:
+            diagnostics.append("3D masking produced no conservative silhouettes; no missing geometry was invented.")
     return out
 
 
@@ -443,6 +459,7 @@ class ObjectFirstResult:
     missing: List[str]                   # photos where the object wasn't found (left out)
     how: str
     masks: Dict[str, np.ndarray] = field(default_factory=dict)   # work-size masks as written
+    diagnostics: List[str] = field(default_factory=list)  # why optional 3D/follow stages were skipped
 
     def summary(self) -> str:
         n_setups = len(set(self.setups.values()))
@@ -450,6 +467,10 @@ class ObjectFirstResult:
              f"from {n_setups} setup{'s' if n_setups != 1 else ''} ({self.how})")
         if self.missing:
             s += f"; left out {len(self.missing)} where it wasn't found"
+        if self.diagnostics:
+            s += "; diagnostics: " + " | ".join(self.diagnostics[:2])
+            if len(self.diagnostics) > 2:
+                s += f" | and {len(self.diagnostics) - 2} more"
         return s
 
 
@@ -469,13 +490,15 @@ def object_first(paths: Sequence[str], out_dir: str, *,
     if len(paths) < 2:
         raise ValueError("Need at least two photos.")
     st = setups or setups_of(paths)
+    if set(st) != set(paths):
+        raise ValueError("Every input photo must have exactly one setup assignment.")
     fixed = {p: (np.asarray(m) > 0).astype(np.uint8) for p, m in (fixed or {}).items() if p in set(paths) and np.any(m)}
     if fixed and all(p in fixed for p in paths):
         cut = write_cutouts(fixed, out_dir)
         pr(1.0, "Cut-outs ready")
         return ObjectFirstResult(paths=[cut[p] for p in paths if p in cut], cutout_of=cut, setups=st,
                                  seeds=sorted(fixed), missing=[p for p in paths if p not in cut],
-                                 how="your finished cut-outs", masks=fixed)
+                                 how="your finished cut-outs", masks=fixed, diagnostics=[])
     feats = {}
     for k, p in enumerate(paths):
         feats[p] = _features(p)
@@ -491,16 +514,19 @@ def object_first(paths: Sequence[str], out_dir: str, *,
         how = "found automatically"
     # 3D, setup by setup: the whole object, also the sides only one setup sees
     found3d: Dict[str, np.ndarray] = {}
+    diagnostics: List[str] = []
     todo = [(s_, ps) for s_, ps in by_setup.items() if use_3d and len(ps) >= 4]
     for k, (s_, ps) in enumerate(todo):
         own = {p: seeds[p] for p in ps if p in seeds}
         if boxes and not own and len(seeds):
+            diagnostics.append(f"{s_}: 3D masking not run because the manual seed belongs to another setup; this setup will be followed from that seed.")
             continue                      # boxes elsewhere: this setup is followed from them below
         try:
             found3d.update(masks_3d(ps, own or None, feats,
-                                    progress=lambda f, m, k=k, s_=s_: pr(0.25 + 0.5 * (k + f) / len(todo), f"{s_}: {m}")))
-        except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error):
-            pass
+                                    progress=lambda f, m, k=k, s_=s_: pr(0.25 + 0.5 * (k + f) / len(todo), f"{s_}: {m}"),
+                                    diagnostics=diagnostics))
+        except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error) as exc:
+            diagnostics.append(f"{s_}: 3D masking failed ({type(exc).__name__}: {exc}); falling back to feature-following without inventing geometry.")
     refs = {**seeds, **found3d}
     for p, m in fixed.items():                   # yours are certain: follow the object from them too
         wh = feats[p].img.shape[1::-1]
@@ -522,7 +548,8 @@ def object_first(paths: Sequence[str], out_dir: str, *,
     pr(1.0, "Cut-outs ready")
     kept = [cut[p] for p in paths if p in cut]
     return ObjectFirstResult(paths=kept, cutout_of=cut, setups=st, seeds=list(seeds) or sorted(found3d),
-                             missing=[p for p in paths if p not in cut], how=how, masks=full)
+                             missing=[p for p in paths if p not in cut], how=how, masks=full,
+                             diagnostics=diagnostics)
 
 
 def contact_sheet(res: ObjectFirstResult, path: str, side: int = 220, cols: int = 6) -> str:
