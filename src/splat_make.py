@@ -661,15 +661,15 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
         with thread_limit(threads):
             return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width,
                                        polish_crop, max_growth, structure, sharpness, progress, splat_budget,
-                                       sh_degree, threads, seed_share, use_normals, view_colour, guard)
+                                       sh_degree, threads, seed_share, use_normals, view_colour, guard, exposure_balance)
     return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
                                max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
-                               seed_share, use_normals, view_colour, guard)
+                               seed_share, use_normals, view_colour, guard, exposure_balance)
 
 
 def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
                         max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
-                        seed_share, use_normals, view_colour, guard):
+                        seed_share, use_normals, view_colour, guard, exposure_balance):
     pr = progress or (lambda f, m: None)
     scene = load_colmap(folder)
     info: dict = {"source": "points3D"}
