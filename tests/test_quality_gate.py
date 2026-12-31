@@ -245,7 +245,6 @@ def test_quality_gate_consumes_raw_benchmark_result_shapes():
                            "mean_track_length": 3.5, "components": 1,
                            "angular_coverage": 0.9, "confidence": 90, "pose_outliers": 0,
                            "poor_images": 0, "input_images_inspected": 100, "poor_image_fraction": 0.0},
-                           "poor_images": 0, "input_images_inspected": 100, "poor_image_fraction": 0.0,
         "splats": {"psnr": 24, "psnr_min": 20, "ssim": 0.8, "ssim_min": 0.7,
                    "coverage": 0.95, "held_out": 8, "count": 10000},
         "exports": {"colmap": True, "gaussian_ply": True, "report": True, "verified_round_trip": True},
