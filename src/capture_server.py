@@ -113,20 +113,26 @@ class CaptureServer:
                 self.https = True
         self._thread: Optional[threading.Thread] = None
         self.tunnel = None
-        self.seen_path = self.session.folder / "capture_upload_ids.json"
+        self.seen_path = self.session.folder / "capture_upload_ids.jsonl"
+        self.seen: dict = {}
         try:
-            saved_ids = json.loads(self.seen_path.read_text(encoding="utf-8"))
-            self.seen: dict = {str(k): v for k, v in saved_ids.items()} if isinstance(saved_ids, dict) else {}
-        except (OSError, ValueError, TypeError):
-            self.seen = {}
+            for line in self.seen_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    item = json.loads(line)
+                    if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("result"), dict):
+                        self.seen[item["id"]] = item["result"]
+                except (ValueError, TypeError):
+                    continue  # ignore a torn final journal line after an interrupted write
+        except OSError:
+            pass
         self.lock = threading.Lock()
 
-    def _save_seen(self) -> None:
-        """Persist upload idempotency receipts so a lost response survives server restart."""
+    def _save_seen(self, pid: str, feedback: dict) -> None:
+        """Append one durable idempotency receipt; never rewrite an O(n) map per photo."""
         self.seen_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.seen_path.with_suffix(self.seen_path.suffix + ".tmp")
-        temporary.write_text(json.dumps(self.seen, separators=(",", ":")), encoding="utf-8")
-        temporary.replace(self.seen_path)
+        with self.seen_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"id": pid, "result": feedback}, separators=(",", ":")) + "\\n")
+            stream.flush()
 
     @property
     def local_url(self) -> str:
@@ -291,7 +297,7 @@ def _make_handler(server: CaptureServer):
                 if pid:
                     server.seen[pid] = fb
                     try:
-                        server._save_seen()
+                        server._save_seen(pid, fb)
                     except OSError:
                         # The photo itself is already durable; keep this process idempotent
                         # even if the receipt file cannot be updated on this disk.
