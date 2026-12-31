@@ -2662,7 +2662,17 @@ class IncrementalSfM:
             # 70 % solution (e.g. 14/20 cameras) is not a satisfactory final alignment.
             # Large sets keep the lower rescue threshold because a second full pass is costly.
             retry_fraction = 0.95 if (not self.rescue or len(paths) <= 60) else 0.5
-            if len(first.registered_views) >= retry_fraction * len(first.views) or len(paths) > retry_max:
+            if len(paths) > retry_max:
+                # A second full wide-angle pass is too expensive for a large capture.
+                # Permit it only when the unresolved frontier is small enough that
+                # _retry_plan can reuse nearly all ordinary features and widen only
+                # the missing photos plus their immediate neighbours.
+                if not self._large_retry_allowed(paths, first):
+                    first.log.append("wide-angle retry skipped: large capture exceeds the bounded rescue frontier")
+                    if report and first_end:
+                        report(*first_end[-1])
+                    return first
+            elif len(first.registered_views) >= retry_fraction * len(first.views):
                 if report and first_end:
                     report(*first_end[-1])
                 return first
@@ -2670,7 +2680,7 @@ class IncrementalSfM:
             err = e
         finally:
             self._progress = report
-        if len(paths) > retry_max:
+        if len(paths) > retry_max and first is None:
             raise err
         self.affine = True
         note = (f"only {len(first.registered_views)}/{len(first.views)} photos placed" if first else "no start pair")
@@ -2707,6 +2717,20 @@ class IncrementalSfM:
         if report:
             report(1.0, self._done_message(first) + " · kept the first try")
         return first
+
+    def _large_retry_allowed(self, paths: List[str], first: Optional["Reconstruction"]) -> bool:
+        """Bound the extra wide-angle pass on large sets to a genuinely small frontier.
+
+        The retry still matches the complete set, but _retry_plan reuses ordinary
+        features for every photo outside the frontier. Keep both the unresolved
+        photos and the expanded (missing + neighbour) feature set bounded.
+        """
+        wide, _, placed = self._retry_plan(paths, first)
+        if not wide or not placed:
+            return False
+        missing = len(paths) - len(placed)
+        return (missing <= max(24, int(len(paths) * 0.15))
+                and len(wide) <= max(36, int(len(paths) * 0.30)))
 
     def _retry_plan(self, paths: List[str], first: Optional["Reconstruction"], reach: int = 1):
         """What the wide-angle retry redoes: (photos that get wide-angle features, features
