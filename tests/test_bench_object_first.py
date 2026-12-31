@@ -39,10 +39,10 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
 
     class FakeRec:
         views = []
-        registered_views = [object(), object()]
+        registered_views = [object() for _ in range(16)]
 
         def stats(self):
-            return {"registered": 2, "mean_reprojection_error_px": 0.8,
+            return {"registered": 16, "mean_reprojection_error_px": 0.8,
                     "mean_track_length": 3.2, "points": 1234}
 
     class FakeSfM:
@@ -61,15 +61,15 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
         return {"components": 1}
 
     class FakeScene:
-        names = ["a.png", "b.png"]
-        R = [np.eye(3), np.eye(3)]
-        t = [np.zeros(3), np.zeros(3)]
+        names = [f"cutout_{i:02d}.png" for i in range(16)]
+        R = [np.eye(3) for _ in range(16)]
+        t = [np.zeros(3) for _ in range(16)]
         xyz = np.zeros((1, 3))
         rgb = np.zeros((1, 3))
 
     def fake_splats(*args, **kwargs):
         calls["splats"] = True
-        return {"xyz": np.zeros((3, 3))}, {"source": "fixture", "train": 6, "test": 2}
+        return {"xyz": np.zeros((3, 3))}, {"source": "fixture", "train": 14, "test": 2}
 
     def fake_write_splat(path, splats):
         Path(path).write_bytes(b"fixture")
@@ -114,15 +114,15 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
     )
     assert calls["object_first"][1]["use_3d"] is True
     assert calls["sfm_paths"] == FakeResult.paths
-    assert result["photos"] == 3
-    assert result["reconstruction"]["photos"] == 2
+    assert result["photos"] == 16
+    assert result["reconstruction"]["photos"] == 16
     assert result["setups"] == 2
-    assert result["cutouts"] == 2
+    assert result["cutouts"] == 16
     assert result["failed_cutouts"] == 1
     assert result["registration_rate"] == 1.0
     assert result["reprojection_px"] == 0.8
     assert result["mask_iou"] is None
-    assert result["reconstruction"]["registered"] == 2
+    assert result["reconstruction"]["registered"] == 16
     assert result["reconstruction"]["poor_images"] == 0
     assert result["exports"]["colmap"] is True
     assert result["exports"]["gaussian_ply"] is True
