@@ -3382,6 +3382,7 @@ with t_splat:
                 sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
                                                surroundings=surround, polish_width=polish_width,
                                                polish_crop=polish_crop, max_growth=max_growth,
+                                               polish_backend=polish_backend,
                                                progress=lambda f, m: bar.progress(min(1.0, f), m))
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)

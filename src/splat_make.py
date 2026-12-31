@@ -690,6 +690,8 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
     use_view_colour = bool(info.get("shot_angles")) if view_colour is None else bool(view_colour)
     sp = make_splats(scene, train, sharpness=sharpness, view_colour=use_view_colour,
                      progress=lambda f, m: pr(0.25 * f, m), **more)
+    surface_count = len(sp["xyz"])
+    info["surface_splats"] = surface_count
     info["view_colour"] = use_view_colour
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
@@ -699,10 +701,9 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
             sp = cap_with_background(sp, len(sp["xyz"]) - binfo["added"], splat_budget)
     if polish_steps:
         if polish_backend == "gpu":
-            geometry_count = len(sp["xyz"])
             from .splat_polish_gpu import polish_gpu
             sp = polish_gpu(scene, sp, train, steps=polish_steps, width=polish_width,
-                            structure=structure, geometry_count=geometry_count,
+                            structure=structure, geometry_count=surface_count,
                             progress=lambda f, m: pr(0.3 + 0.65 * f, m))
             info["polish_backend"] = "GPU · gsplat 2DGS (experimental)"
         elif polish_backend == "cpu":
