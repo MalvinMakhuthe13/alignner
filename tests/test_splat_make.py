@@ -230,3 +230,21 @@ def test_view_colour_keeps_each_photos_look():
         d = P - C; d /= np.linalg.norm(d, axis=1, keepdims=True)
         got = (colour / 255.0 - 0.5) + np.einsum("nk,nkc->nc", _sh2_basis(d), sh)
         assert np.abs((got + 0.5) * 255 - want).max() < 15
+
+
+def test_make_splats_rejects_missing_training_views_and_invalid_inputs():
+    from types import SimpleNamespace
+    rng = np.random.default_rng(7)
+    scene = SimpleNamespace(xyz=rng.normal(size=(120, 3)), names=["photo.jpg"])
+
+    import pytest
+    with pytest.raises(ValueError, match="No training views"):
+        make_splats(scene, [])
+    with pytest.raises(ValueError, match="outside the exported image range"):
+        make_splats(scene, [1])
+    with pytest.raises(ValueError, match="Neighbour count"):
+        make_splats(scene, [0], k=1)
+
+    scene.xyz[0, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite coordinates"):
+        make_splats(scene, [0])
