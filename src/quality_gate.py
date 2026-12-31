@@ -330,6 +330,10 @@ def evaluate_evidence(evidence: dict) -> dict:
     held_out = _integer(a, "held_out_views")
     if uncertainty is not None and uncertainty < 0:
         af.append("scale uncertainty cannot be negative")
+    elif uncertainty is not None and uncertainty > 1.0:
+        af.append("scale uncertainty cannot exceed 100%")
+    elif uncertainty == 0:
+        aw.append("scale uncertainty is zero; provide a measured uncertainty instead of assuming perfect scale")
     elif uncertainty is not None and uncertainty > 0.05:
         aw.append("multi-session scale uncertainty exceeds 5%; review scale consistency before accepting fusion")
     if sessions is not None and sessions < 2:
