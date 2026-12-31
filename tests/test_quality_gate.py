@@ -246,7 +246,7 @@ def test_quality_gate_consumes_raw_benchmark_result_shapes():
     assert photos["checks"][4]["status"] == "pass"
 
     object_first = evaluate_evidence({
-        "setups": 2, "cutouts": 12, "failed_cutouts": 0,
+        "photos": 12, "setups": 2, "cutouts": 12, "failed_cutouts": 0,
         "registration_rate": 1.0, "mask_iou": 0.92,
         "elapsed_seconds": 30, "peak_ram_gb": 2.5, "ram_budget_gb": 4.0,
     })
