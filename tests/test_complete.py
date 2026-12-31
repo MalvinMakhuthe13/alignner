@@ -3,6 +3,7 @@ half-filmed symmetric object, the whole step writes a Brush-ready folder, and a 
 object is left alone."""
 import sys
 import tempfile
+import shutil
 import pytest
 import src.complete as complete_module
 from pathlib import Path
