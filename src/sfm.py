@@ -1947,7 +1947,7 @@ class IncrementalSfM:
                 record_candidate(candidate_order, vid, items, reason="pnp_exception",
                                  candidate_evaluated=True, pnp_attempted=True,
                                  solver_success=False, started=candidate_started)
-                continue
+                raise
             inlier_count = len(inliers)
             if not np.all(np.isfinite(rvec)) or not np.all(np.isfinite(tvec)):
                 record_candidate(candidate_order, vid, items, reason="nonfinite_pose",
