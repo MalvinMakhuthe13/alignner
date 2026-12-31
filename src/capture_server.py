@@ -96,7 +96,22 @@ class _Server(ThreadingHTTPServer):
 class CaptureServer:
     def __init__(self, session: LiveCapture, port: int = 0, host: str = "0.0.0.0", https: bool = True):
         self.session = session
-        self.token = secrets.token_urlsafe(12)
+        self.token_path = self.session.folder / "capture_token"
+        try:
+            saved_token = self.token_path.read_text(encoding="utf-8").strip()
+            if len(saved_token) < 24:
+                raise ValueError("saved capture token is too short")
+            self.token = saved_token
+        except (OSError, ValueError):
+            self.token = secrets.token_urlsafe(24)
+            self.token_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary_token = self.token_path.with_suffix(".tmp")
+            temporary_token.write_text(self.token, encoding="utf-8")
+            temporary_token.replace(self.token_path)
+            try:
+                self.token_path.chmod(0o600)
+            except OSError:
+                pass
         handler = _make_handler(self)
         self.httpd = _Server((host, port), handler)
         self.httpd.daemon_threads = True
