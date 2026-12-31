@@ -538,3 +538,17 @@ def test_phone_app_keeps_previous_session_queue_separate_from_new_session():
             srv.stop()
             web.shutdown()
             cs.APP_ORIGIN, cs.APP_URL = old
+
+
+
+def test_capture_server_enforces_commercial_license_at_service_boundary(monkeypatch, tmp_path):
+    from src.live import LiveCapture
+    from src.capture_server import CaptureServer
+
+    monkeypatch.setenv("ALIGNNER_REQUIRE_LICENSE", "1")
+    monkeypatch.delenv("ALIGNNER_LICENSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("ALIGNNER_LICENSE_PUBLIC_KEY_FILE", raising=False)
+    monkeypatch.setenv("ALIGNNER_LICENSE_FILE", str(tmp_path / "missing-license.json"))
+
+    with pytest.raises(PermissionError, match="not licensed"):
+        CaptureServer(LiveCapture(str(tmp_path / "live")), host="127.0.0.1", https=False)
