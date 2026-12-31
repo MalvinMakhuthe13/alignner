@@ -39,6 +39,35 @@ def _largest_azimuth_gap(occupied, counts):
     return float((middle + 0.5) * 30.0 % 360.0)
 
 
+def _inspect_input_image(path: str):
+    """Measure basic capture quality on a reduced image; missing synthetic paths are ignored."""
+    if not Path(path).is_file():
+        return None
+    image = cv2.imread(str(path), cv2.IMREAD_REDUCED_COLOR_4)
+    if image is None:
+        return {"available": False, "sharpness": None, "brightness": None,
+                "dark_fraction": None, "bright_fraction": None, "issues": ["unreadable"]}
+    h, w = image.shape[:2]
+    scale = min(1.0, 800.0 / max(h, w))
+    if scale < 1.0:
+        image = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
+                           interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    brightness = float(gray.mean())
+    dark = float((gray < 12).mean())
+    bright = float((gray > 245).mean())
+    issues = []
+    if sharpness < 40.0:
+        issues.append("blurry or low-detail")
+    if brightness < 45.0 or dark > 0.35:
+        issues.append("too dark")
+    if bright > 0.20:
+        issues.append("overexposed or glare")
+    return {"available": True, "sharpness": round(sharpness, 2), "brightness": round(brightness, 2),
+            "dark_fraction": round(dark, 4), "bright_fraction": round(bright, 4), "issues": issues}
+
+
 def _component_count(rec, registered):
     """Count disconnected registered-view groups using shared feature tracks."""
     ids = {v.id for v in registered}
@@ -72,6 +101,10 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     n_registered = len(registered)
     components = _component_count(rec, registered)
     unregistered = [Path(v.path).name for v in views if not v.registered]
+    input_quality = {v.id: _inspect_input_image(v.path) for v in views}
+    inspected_quality = [q for q in input_quality.values() if q is not None]
+    poor_quality = [v for v in views if input_quality.get(v.id) and input_quality[v.id]["issues"]]
+    poor_ratio = len(poor_quality) / max(1, len(inspected_quality))
     if points:
         stride = max(1, point_count // 20000)
         xyz_sample = np.asarray([t.xyz for t in points[::stride]], dtype=np.float64)
@@ -183,6 +216,7 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
             "median_error_px": None if median_error is None else round(median_error, 3),
             "p90_error_px": None if p90_error is None else round(p90_error, 3),
             "pose_suspect": suspect,
+            "input_quality": input_quality.get(v.id),
         })
 
     median_reprojection = float(np.median(all_errors)) if all_errors else None
@@ -200,6 +234,9 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     elif pose_suspects:
         diagnosis = "camera_pose_or_track_risk"
         evidence_gap = "camera_pose_or_track_risk"
+    elif len(inspected_quality) >= 4 and len(poor_quality) >= max(2, math.ceil(0.20 * len(inspected_quality))):
+        diagnosis = "poor_input_images"
+        evidence_gap = "poor_input_images"
     elif mean_track_length < 2.5 or points_per_view < 40:
         diagnosis = "geometry_underconstrained"
         evidence_gap = "geometry_underconstrained"
@@ -214,8 +251,9 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
         density_term = min(1.0, points_per_view / 100.0)
         sample_term = min(1.0, n_registered / 8.0)
         component_term = 1.0 if components <= 1 else max(0.35, 1.0 / components)
-        confidence = 100.0 * (0.35 * coverage_term + 0.25 * track_term
-                              + 0.20 * density_term + 0.20 * sample_term) * component_term
+        confidence = (100.0 * (0.35 * coverage_term + 0.25 * track_term
+                                   + 0.20 * density_term + 0.20 * sample_term) * component_term
+                      * (1.0 - 0.5 * poor_ratio if inspected_quality else 1.0))
 
     recommendations = []
     if components > 1:
@@ -232,6 +270,15 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
         recommendations.append(f"Review {len(unregistered)} unregistered photo(s); do not force them into the model.")
     if pose_suspects:
         recommendations.append("Inspect the flagged camera poses and their supporting tracks before exporting.")
+    if poor_quality:
+        examples = []
+        for v in poor_quality[:6]:
+            issues = ", ".join(input_quality[v.id]["issues"])
+            examples.append(f"{Path(v.path).name} ({issues})")
+        recommendations.append(
+            f"Retake or exclude {len(poor_quality)} low-quality source photo(s): " + "; ".join(examples)
+            + ". Check focus, lighting and glare before relying on their geometry."
+        )
     if mean_track_length and mean_track_length < 3.0:
         recommendations.append("Increase overlap between views so surface points are supported by more cameras.")
     if diagnosis == "geometry_underconstrained":
@@ -255,6 +302,9 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
         "coverage_score": round(coverage_score, 4),
         "pose_outliers": len(pose_suspects), "pose_suspects": pose_suspects,
         "mean_frame_coverage": round(float(np.mean(frame_coverages)) if frame_coverages else 0.0, 4),
+        "image_quality": {"inspected": len(inspected_quality), "poor": len(poor_quality),
+                          "poor_fraction": round(poor_ratio, 4),
+                          "poor_images": [Path(v.path).name for v in poor_quality]},
         "next_photo_direction": next_direction, "recommendations": recommendations,
         "per_view": per_view,
     }
