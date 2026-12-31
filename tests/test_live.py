@@ -605,3 +605,22 @@ def test_live_session_ignores_malformed_manifest_values(tmp_path):
     assert saved["has_under"] is False
     assert saved["finished"] is False
     assert saved["span"] == 360.0
+
+
+def test_live_photo_write_is_fsynced_and_failed_write_leaves_no_partial_file(monkeypatch, tmp_path):
+    import pytest
+    from src import live as live_module
+
+    paths, _, _ = make_scene(str(tmp_path / "source"), n=1)
+    session = LiveCapture(str(tmp_path / "live"))
+
+    def fail_fsync(_fd):
+        raise OSError("simulated storage failure")
+
+    monkeypatch.setattr(live_module.os, "fsync", fail_fsync)
+    with pytest.raises(OSError, match="simulated storage failure"):
+        session.add(Path(paths[0]).read_bytes())
+
+    assert session.shots == []
+    assert session._next_index == 0
+    assert not list(session.folder.glob("live_*"))

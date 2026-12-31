@@ -12,6 +12,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -31,6 +32,22 @@ def _upload_id_tag(upload_id: Optional[str]) -> Optional[str]:
     if not isinstance(upload_id, str) or not upload_id:
         return None
     return hashlib.sha256(upload_id.encode("utf-8")).hexdigest()[:24]
+
+def _fsync_directory(path: Path) -> None:
+    """Best-effort directory sync after atomic rename (supported on POSIX filesystems)."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
 
 # dome: elevation bands (degrees above the object's horizon) and how many sectors each has
 BANDS = [(-10.0, 25.0, 12), (25.0, 55.0, 12), (55.0, 90.1, 6)]
@@ -361,8 +378,12 @@ class LiveCapture:
                 "license_id": self.license_status.get("license_id")}
         temp = self._manifest.with_suffix(".json.tmp")
         try:
-            temp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
-            temp.replace(self._manifest)
+            with temp.open("w", encoding="utf-8") as stream:
+                stream.write(json.dumps(data, sort_keys=True))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, self._manifest)
+            _fsync_directory(self.folder)
         except OSError:
             # The photos remain recoverable even if settings cannot be persisted.
             try:
@@ -387,8 +408,20 @@ class LiveCapture:
             suffix = f"_{tag}" if tag else ""
             p = self.folder / f"live_{n:04d}_{mode}{suffix}{ext}"
             temp = p.with_name(p.name + ".tmp")
-            temp.write_bytes(data)
-            temp.replace(p)
+            try:
+                with temp.open("wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp, p)
+                _fsync_directory(self.folder)
+            except OSError:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._next_index = n
+                raise
             chk = photo_check(img)
             # quick link test against the latest photos (before any solve)
             chk["links_recent"] = self._quick_links(img, n)
