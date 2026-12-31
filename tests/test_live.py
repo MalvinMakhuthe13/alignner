@@ -336,3 +336,28 @@ def test_live_feature_mode_change_invalidates_only_affected_pair_matches(monkeyp
     assert set(sfm._pairs) == {("b.jpg", "c.jpg")}
     assert sfm._features_one("a.jpg", True)["affine"] is True
 
+def test_live_cached_feature_mode_switch_back_invalidates_pair_matches(monkeypatch):
+    calls = []
+
+    def fake_features(self, path, affine=None):
+        calls.append((str(path), bool(affine)))
+        return {"path": str(path), "affine": bool(affine)}
+
+    monkeypatch.setattr(IncrementalSfM, "_features_one", fake_features)
+    sfm = CachedSfM(affine=False)
+
+    normal = sfm._features_one("a.jpg")
+    sfm._features_one("b.jpg")
+    sfm._pairs[("a.jpg", "b.jpg")] = object()
+
+    wide = sfm._features_one("a.jpg", True)
+    assert wide["affine"] is True
+    sfm._pairs[("a.jpg", "b.jpg")] = object()
+
+    # The normal features are cached, but returning them must still invalidate
+    # matches made against the wide keypoint indices.
+    assert sfm._features_one("a.jpg", False) is normal
+    assert ("a.jpg", "b.jpg") not in sfm._pairs
+    assert sfm._active_feature_mode["a.jpg"] is False
+    assert calls == [("a.jpg", False), ("b.jpg", False), ("a.jpg", True)]
+
