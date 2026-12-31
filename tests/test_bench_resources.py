@@ -16,7 +16,10 @@ def test_bench_run_attaches_peak_ram_elapsed_and_declared_budget(tmp_path, monke
             return 1.25
 
     monkeypatch.setattr(bench, "_PeakMemory", FakeMeter)
-    monkeypatch.setitem(bench.KINDS, "fake_memory", lambda *args: {"seconds": 12.5})
+    monkeypatch.setitem(bench.KINDS, "fake_memory", lambda *args: {
+        "seconds": 12.5,
+        "exports": {"colmap": True, "gaussian_ply": True, "verified_round_trip": True},
+    })
     spec = {"sets": [{
         "name": "small", "kind": "fake_memory", "performance": {"ram_budget_gb": 2.0}
     }]}
@@ -27,6 +30,9 @@ def test_bench_run_attaches_peak_ram_elapsed_and_declared_budget(tmp_path, monke
     assert row["peak_ram_gb"] == 1.25
     assert row["elapsed_seconds"] == 12.5
     assert row["ram_budget_gb"] == 2.0
+    assert row["exports"]["report"] is True
+    assert (tmp_path / "out" / "results.json").is_file()
+    assert (tmp_path / "out" / "results.md").is_file()
 
 
 def test_peak_memory_sampler_returns_a_positive_measurement():
