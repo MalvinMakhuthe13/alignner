@@ -60,10 +60,8 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     # Object-relative azimuth/elevation coverage. Use camera image-up to avoid
     # assuming that a scan is aligned to a particular world axis.
     ups = []
-    rotations = {}
     for v in registered:
         R, _ = cv2.Rodrigues(np.asarray(v.rvec, dtype=np.float64))
-        rotations[v.id] = R
         ups.append(-R[1])
     up = _unit(np.mean(ups, axis=0)) if ups else np.array([0.0, 1.0, 0.0])
     if np.linalg.norm(up) < 1e-8:

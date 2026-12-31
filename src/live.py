@@ -53,6 +53,16 @@ class CachedSfM(IncrementalSfM):
         self._feat[key] = r
         return r
 
+    def extract(self, paths):
+        """Keep live-session descriptors disk-backed across incremental batches."""
+        if getattr(self, "_store", None) is None:
+            try:
+                from .disk_store import DiskStore
+                self._store = DiskStore()
+            except OSError:
+                self._store = None
+        return super().extract(paths)
+
     def match(self, cameras, views):
         all_cand = IncrementalSfM.candidate_pairs(self, len(views), views)
         names = [v.path for v in views]
@@ -105,6 +115,10 @@ class CachedSfM(IncrementalSfM):
         cams, views = self.extract(paths)
         by_path = {v.path: v for v in views}
         if not old_paths.issubset(by_path):
+            return self.run(paths)
+        current_old_order = [v.path for v in views if v.path in old_paths]
+        previous_order = [v.path for v in previous.views]
+        if current_old_order != previous_order:
             return self.run(paths)
 
         # Camera IDs may have been split to one lens per image by the previous

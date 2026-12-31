@@ -610,7 +610,7 @@ class IncrementalSfM:
             if path in reuse:
                 return reuse[path]
             r = self._features_one(path) if wide_only is None else self._features_one(path, path in wide_only)
-            if store is not None and not isinstance(r, str):
+            if store is not None and not isinstance(r, str) and r["desc"].flags.writeable:
                 r["desc"] = store.put(r["desc"])
             return r
         with ThreadPoolExecutor(max_workers=workers) as ex:

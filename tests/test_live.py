@@ -34,6 +34,9 @@ def test_live_session_places_photos_and_score_grows():
         for p in paths[:6]:
             assert lc.add(Path(p).read_bytes())["ok"]
         lc.solve(); s1 = lc.status()
+        assert lc._sfm._store is not None
+        assert all(not r["desc"].flags.writeable for r in lc._sfm._feat.values()
+                   if isinstance(r, dict))
         # The second batch must extend the existing reconstruction, not call run()
         # and rebuild the complete scene from scratch.
         def unexpected_full_rebuild(_paths):
