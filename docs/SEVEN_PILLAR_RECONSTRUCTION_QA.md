@@ -75,7 +75,15 @@ The optional truth directory contains one alpha-mask PNG per original photo stem
 present, the benchmark reports mean mask IoU. It also reports how many cut-outs were
 produced, which photos were left out, the number of setups, registered cameras, reprojection
 error and elapsed time. The actual SfM solve runs on the generated object cut-outs, not on
-the original backgrounds.
+the original backgrounds. Add an optional `splats` block to build a Gaussian PLY and score it on
+held-out views after export round-trip validation. The benchmark also reports the advisor's
+source-photo health against the original photos, not the transparent cut-outs.
+
+For advanced multi-session evidence, provide the generated `alignner_scale.json` as
+`scale_record`; the setup count is measured from the setup mapping and held-out view count
+comes from the optional splat evaluation. If underside coverage was measured in a separate
+capture, pass that measured value as `advanced.underside_coverage`; do not estimate it from
+the number of photos alone.
 
 ## Experimental splat appearance benchmark
 
