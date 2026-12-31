@@ -2801,6 +2801,10 @@ with t_align:
             if ss.get("object_first"):
                 ofi = ss["object_first"]
                 st.caption(ofi["summary"] + (f". Not found in: {', '.join(ofi['missing'][:10])}" if ofi["missing"] else ""))
+                if ofi.get("diagnostics"):
+                    with st.expander("Object-first diagnostic details"):
+                        for note in ofi["diagnostics"]:
+                            st.write(f"- {note}")
                 if Path(ofi["sheet"]).exists():
                     with st.expander("The object as cut out of each photo"):
                         st.image(ofi["sheet"], **FULL)
