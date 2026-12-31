@@ -119,7 +119,7 @@ const tx=(m)=>db.transaction('photos',m).objectStore('photos');
 const put=o=>new Promise(r=>{tx('readwrite').put(o).onsuccess=r});
 const all=()=>new Promise(r=>{const q=tx('readonly').getAll();q.onsuccess=()=>r(q.result)});
 const del=id=>new Promise(r=>{tx('readwrite').delete(id).onsuccess=r});
-async function counts(){const a=await all();const w=a.filter(p=>!p.sent).length;
+async function counts(){const a=await all();taken=a.length;const w=a.filter(p=>!p.sent).length;
  $('count').innerHTML=`${taken}<small>taken · ${w} waiting</small>`;return a}
 // ───────────── motion sensors: rough coverage when the computer can't be reached
 let heading=null,tilt=null,head0=null;
@@ -140,11 +140,11 @@ function localDome(a){const bands=[[-10,25,12],[25,55,12],[55,90.1,6]].map(([lo,
 // ───────────── sending: oldest first, retries forever, the computer ignores duplicates
 let sending=false;
 async function pump(){if(sending||!SERVER||!sessionOk)return;sending=true;
- try{const a=(await all()).filter(p=>!p.sent).sort((x,y)=>x.ts-y.ts);
+ try{const a=(await all()).filter(p=>!p.sent&&!p.failed).sort((x,y)=>x.ts-y.ts);
   for(const p of a){const r=await fetch(`${SERVER}/upload?t=${TOKEN}&mode=${p.mode}&id=${p.id}`,{method:'POST',body:p.blob});
    if(r.status===403){sessionOk=false;msg('That session has ended — scan a new QR code to send the waiting photos','bad');break}
-   const j=await r.json();if(!r.ok){msg(j.error||'Upload failed','bad');p.sent=true;p.error=j.error;await put(p);continue}
-   p.sent=true;p.blob=null;await put(p);online=true;if(j.index!=null)idxHead[j.index]=p.heading;
+   const j=await r.json();if(!r.ok){msg(j.error||'Upload failed — photo kept on this phone','bad');p.failed=true;p.error=j.error||'Upload failed';await put(p);break}
+   p.sent=true;p.failed=false;p.blob=null;await put(p);online=true;if(j.index!=null)idxHead[j.index]=p.heading;
    msg(j.issues&&j.issues.length?('Photo '+(j.index+1)+': '+j.issues[0]):('Photo '+(j.index+1)+' ✓ on the computer'),j.issues&&j.issues.length?'bad':'good');
    counts()}
  }catch(e){online=false}
@@ -263,7 +263,7 @@ $('mSession').onclick=async()=>{const a=await all();const w=a.filter(p=>!p.sent)
  $('sInfo').textContent=(SERVER?`Connected to ${SERVER.replace(/^https?:\/\//,'')}${sessionOk?'':' (session ended)'}.`:'Not connected to a computer.')+` ${w} photo(s) waiting on this phone, ${a.length-w} sent.`;
  $('sheet').style.display='block'};
 $('sClose').onclick=()=>$('sheet').style.display='none';
-$('sRetry').onclick=()=>{sessionOk=!!SERVER;pump()};
+$('sRetry').onclick=async()=>{sessionOk=!!SERVER;for(const p of await all())if(!p.sent){p.failed=false;p.error=null;await put(p)}pump()};
 $('sClear').onclick=async()=>{for(const p of await all())if(p.sent)await del(p.id);counts();$('mSession').onclick()};
 $('sShare').onclick=async()=>{const a=(await all()).filter(p=>!p.sent&&p.blob);
  const files=a.map((p,i)=>new File([p.blob],`alignner_${String(i).padStart(4,'0')}_${p.mode}.jpg`,{type:'image/jpeg'}));
@@ -305,12 +305,22 @@ async function finish(){if(finishing)return;finishing=true;auto=false;
  const tog=document.getElementById('auto');if(tog)tog.classList.remove('on');
  try{(v.srcObject&&v.srcObject.getTracks()||[]).forEach(t=>t.stop())}catch(e){}
  document.getElementById('fin').style.display='block';
- for(let k=0;k<240;k++){const w=await all().then(a=>a.filter(p=>!p.sent).length);
-  document.getElementById('finTxt').textContent=w?`Sending the last ${w} photo(s)…`:'All photos are on the computer.';
-  if(!w)break;await new Promise(r=>setTimeout(r,1000))}
- try{if(!SERVER||!sessionOk)throw new Error('no session');await pump();await fetch(`${SERVER}/finish?t=${TOKEN}`,{method:'POST'});
+ const deadline=Date.now()+60000;
+ while(Date.now()<deadline){const a=await all(),waiting=a.filter(p=>!p.sent);
+  document.getElementById('finTxt').textContent=waiting.length?`Sending the last ${waiting.length} photo(s)…`:'All photos are on the computer.';
+  if(!waiting.length&&!sending)break;
+  if(waiting.some(p=>p.failed))break;
+  if(!sending)pump();
+  await new Promise(r=>setTimeout(r,500))}
+ try{const a=await all(),waiting=a.filter(p=>!p.sent);
+  if(!SERVER||!sessionOk)throw new Error('no active computer session');
+  if(waiting.length||sending){const failed=waiting.filter(p=>p.failed).length;
+   document.getElementById('finTxt').textContent=failed?`${failed} photo(s) could not be uploaded. They are still saved on this phone. Open Session to retry or save/share them.`:`${waiting.length} photo(s) are still waiting for the computer. Keep this app open and try Done again when connected.`;
+   finishing=false;return}
+  const response=await fetch(`${SERVER}/finish?t=${TOKEN}`,{method:'POST'});
+  if(!response.ok)throw new Error('computer did not accept the finish request');
   document.getElementById('finTxt').textContent='All photos are on the computer. It is aligning them now.'}
- catch(e){document.getElementById('finTxt').textContent='Could not reach the computer: the photos stay on this phone; tap Done again when connected.';finishing=false}}
+ catch(e){document.getElementById('finTxt').textContent='Could not finish: the photos remain saved on this phone. Check the connection and try Done again.';finishing=false}}
 document.getElementById('done').onclick=finish;
 document.getElementById('more').onclick=()=>{document.getElementById('fin').style.display='none';finishing=false;start()};
 // coverage complete (or plenty of photos): stop auto shoot and say so
