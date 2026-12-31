@@ -397,6 +397,11 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
     shutil.rmtree(out, ignore_errors=True)
     export_info = export_colmap(rec, str(out)) or {}
     stats = rec.stats()
+    # The SfM solve uses transparent cut-outs, but source-photo health must be
+    # measured on the original captures, not on their intentionally dark alpha areas.
+    cut_to_original = {cut: original for original, cut in result.cutout_of.items()}
+    for view in getattr(rec, "views", []):
+        view.path = cut_to_original.get(view.path, view.path)
     advisor = diagnose(rec)
     colmap_ok = False
     try:
