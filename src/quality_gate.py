@@ -135,7 +135,7 @@ def evaluate_evidence(evidence: dict) -> dict:
         ("registration_rate", "reprojection_px")))
 
     # 2. Gaussian-splat render quality on held-out views.
-    s = _section(e, "splat")
+    s = _section(e, "splat") or _section(e, "splats")
     psnr, ssim, cov = (_number(s, k) for k in ("psnr", "ssim", "coverage"))
     psnr_min, ssim_min = (_number(s, k) for k in ("psnr_min", "ssim_min"))
     psnr_covered = _number(s, "psnr_covered")
@@ -184,6 +184,8 @@ def evaluate_evidence(evidence: dict) -> dict:
 
     # 3. Multi-setup object extraction and registration.
     o = _section(e, "object_centric")
+    if not o and "setups" in e and "cutouts" in e:
+        o = e
     setups, cutouts, failed = (_number(o, k) for k in ("setups", "cutouts", "failed_cutouts"))
     rate_o, mask_iou = (_number(o, k) for k in ("registration_rate", "mask_iou"))
     om = {k: v for k, v in {
@@ -216,6 +218,8 @@ def evaluate_evidence(evidence: dict) -> dict:
 
     # 4. Live capture quality and successful solve.
     l = _section(e, "live_capture")
+    if not l and any(key in e for key in ("capture_score", "solve_ok", "capture_quality_rate")):
+        l = e
     score = _number(l, "capture_score")
     if score is None:
         score = _number(l, "score")
@@ -259,6 +263,8 @@ def evaluate_evidence(evidence: dict) -> dict:
 
     # 5. Runtime and process memory budget.
     p = _section(e, "performance")
+    if not p and any(key in e for key in ("elapsed_seconds", "peak_ram_gb", "ram_budget_gb")):
+        p = e
     elapsed, peak, budget = (_number(p, k) for k in ("elapsed_seconds", "peak_ram_gb", "ram_budget_gb"))
     pm = {k: v for k, v in {
         "elapsed_seconds": elapsed, "peak_ram_gb": peak, "ram_budget_gb": budget,
