@@ -22,6 +22,7 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
         missing = [originals[2]]
         how = "test masks"
         masks = {}
+        diagnostics = []
 
         def summary(self):
             return "Object cut out of 2/3 photos from 2 setups"
