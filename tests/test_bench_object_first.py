@@ -86,6 +86,9 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
         "next_photo_direction": None, "recommendations": [],
         "image_quality": {"inspected": 3, "poor": 0, "poor_fraction": 0.0, "poor_images": []},
     })
+    monkeypatch.setattr("src.reconstruction_advisor.inspect_input_images", lambda paths: {
+        "inspected": len(paths), "poor": 0, "poor_fraction": 0.0, "poor_images": [],
+    })
     monkeypatch.setattr("src.sfm.IncrementalSfM", FakeSfM)
     monkeypatch.setattr("src.sfm.export_colmap", fake_export)
     monkeypatch.setattr("src.splat_make.load_colmap", lambda path: FakeScene())
