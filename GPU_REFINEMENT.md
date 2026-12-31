@@ -30,7 +30,9 @@ Restart Alignner after installing the optional packages. In **⑥ Make splats**,
 
 - One training camera is rendered per iteration.
 - Packed rasterization is used.
-- The backend reduces the working image width when reported free VRAM is low.
+- At most eight resized training photos are cached in host RAM; source images are not all retained at once.
+- Transparent object cut-outs and export exclusion masks are excluded from the photometric loss.
+- The backend reduces the working image width when reported free VRAM is low and records peak allocated VRAM against free VRAM at startup.
 - If CUDA runs out of memory, reduce the GPU training image width and close other GPU applications.
 - CPU mode remains the fallback; GPU packages are not added to the base requirements.
 
