@@ -336,6 +336,69 @@ def _surface_frames(P: np.ndarray, N: np.ndarray, neighbours: np.ndarray, spacin
     return T1, T2, scales
 
 
+def _iter_visible_colour_samples(scene: Scene, P: np.ndarray, N: np.ndarray, spacing: np.ndarray,
+                                  train: List[int], *, max_side: int, map_side: int, sharpness: float):
+    """Yield one training view's visible point colours without retaining all views."""
+    for i in train:
+        w0, h0 = scene.size[i]
+        scale = min(1.0, max_side / max(w0, h0))
+        img = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
+        if img is None:
+            continue
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        if scale < 1.0:
+            img = cv2.resize(img, (round(w0 * scale), round(h0 * scale)), interpolation=cv2.INTER_AREA)
+        cut = None
+        if img.shape[2] == 4:
+            cut = cv2.erode((img[:, :, 3] > 127).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            img = img[:, :, :3]
+        h, w = img.shape[:2]
+        K = scene.K[i].copy()
+        K[:2] *= scale
+        zscale = min(1.0, map_side / max(w0, h0)) * 0.5
+        Km = scene.K[i].copy()
+        Km[:2] *= zscale
+        wm, hm = max(1, round(w0 * zscale)), max(1, round(h0 * zscale))
+        um, vm, z, ok, depth = _zbuffer(P, Km, scene.R[i], scene.t[i], wm, hm)
+        idx = np.nonzero(ok)[0]
+        if not len(idx):
+            continue
+        zi = depth[np.clip(np.round(vm[idx]).astype(int), 0, hm - 1),
+                   np.clip(np.round(um[idx]).astype(int), 0, wm - 1)]
+        idx = idx[z[idx] <= zi * 1.01 + 3 * spacing[idx]]
+        if not len(idx):
+            continue
+        Xc = P[idx] @ scene.R[i].T + scene.t[i]
+        u = K[0, 0] * Xc[:, 0] / Xc[:, 2] + K[0, 2]
+        v = K[1, 1] * Xc[:, 1] / Xc[:, 2] + K[1, 2]
+        keep = export_keep(scene.paths[i], (w, h))
+        if keep is not None:
+            ok_k = keep[np.clip(np.round(v).astype(int), 0, h - 1),
+                        np.clip(np.round(u).astype(int), 0, w - 1)]
+            idx, u, v = idx[ok_k], u[ok_k], v[ok_k]
+            if not len(idx):
+                continue
+        if cut is not None:
+            ok_c = cut[np.clip(np.round(v).astype(int), 0, h - 1),
+                       np.clip(np.round(u).astype(int), 0, w - 1)]
+            idx, u, v = idx[ok_c], u[ok_c], v[ok_c]
+            if not len(idx):
+                continue
+        col = _bilinear(img.astype(np.float32), u, v)[:, ::-1]
+        centre = scene.centre(i)
+        ray = centre[None, :] - P[idx]
+        length = np.linalg.norm(ray, axis=1)
+        valid = length > 1e-12
+        if not valid.any():
+            continue
+        idx, col, ray, length = idx[valid], col[valid], ray[valid], length[valid]
+        ray /= length[:, None]
+        cosv = np.abs(np.einsum("ni,ni->n", ray, N[idx]))
+        weight = np.maximum(cosv, 0.05) ** sharpness
+        yield idx, col, weight, centre, cosv
+
+
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.2,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
                 sharpness: float = 2.0, view_colour: bool = False, normals: Optional[np.ndarray] = None,
@@ -398,9 +461,16 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     pr(0.02, "Surface normals")
     workers = int(threads) if threads else -1
     N = _given_normals(P, normals if normals is not None else getattr(scene, "normals", None), workers)
-    dist, neighbours = cKDTree(P).query(P, k=k + 1, workers=workers)
-    spacing = np.median(dist[:, 1:], axis=1)
-    del dist
+    neighbour_tree = cKDTree(P)
+    spacing = np.empty(len(P), dtype=np.float64)
+    neighbours = np.empty((len(P), k + 1), dtype=np.int64)
+    # Bound the temporary distance matrix independently of point-cloud size.
+    for start in range(0, len(P), 200_000):
+        stop = min(len(P), start + 200_000)
+        dist, ids = neighbour_tree.query(P[start:stop], k=k + 1, workers=workers)
+        spacing[start:stop] = np.median(dist[:, 1:], axis=1)
+        neighbours[start:stop] = ids
+        del dist, ids
     typical = float(np.median(spacing))
     if not np.isfinite(typical) or typical <= 1e-9:
         raise ValueError("The point cloud has no reliable positive neighbour spacing; remove duplicates or rebuild the dense cloud.")
@@ -412,76 +482,50 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     lonely = spacing > 3.0 * typical                               # strays in the air: no splat at all
     spacing = np.minimum(spacing, 1.5 * typical)                   # sparse areas don't get huge discs
 
-    # colours from the training photos
-    acc = np.zeros((len(P), 3)); wsum = np.zeros(len(P))
-    samples: List[tuple] = []
+    # Stream colour observations twice: one consensus pass and one robust pass.
+    # Only view-colour mode retains per-view samples for its spherical-harmonic fit.
+    acc = np.zeros((len(P), 3), dtype=np.float32)
+    wsum = np.zeros(len(P), dtype=np.float32)
     cams = np.array([scene.centre(i) for i in train])
     if cams.shape != (len(train), 3) or not np.isfinite(cams).all():
         raise ValueError("Training camera centres are missing or non-finite.")
-    for n, i in enumerate(train):
-        w0, h0 = scene.size[i]
-        s = min(1.0, max_side / max(w0, h0))
-        img = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
-        if img is None:
-            continue
-        if img.ndim == 2:
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        if s < 1:
-            img = cv2.resize(img, (round(w0 * s), round(h0 * s)), interpolation=cv2.INTER_AREA)
-        cut = None
-        if img.shape[2] == 4:                       # a cut-out: only its kept pixels give colour
-            cut = cv2.erode((img[:, :, 3] > 127).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-            img = img[:, :, :3]
-        h, w = img.shape[:2]
-        K = scene.K[i].copy(); K[:2] *= s
-        # visibility at a coarser z-buffer (holes between points would leak)
-        sm = min(1.0, map_side / max(w0, h0)) * 0.5
-        Km = scene.K[i].copy(); Km[:2] *= sm
-        wm, hm = round(w0 * sm), round(h0 * sm)
-        um, vm, z, ok, depth = _zbuffer(P, Km, scene.R[i], scene.t[i], wm, hm)
-        idx = np.nonzero(ok)[0]
-        zi = depth[np.round(vm[idx]).astype(int), np.round(um[idx]).astype(int)]
-        idx = idx[z[idx] <= zi * 1.01 + 3 * spacing[idx]]
-        if not len(idx):
-            continue
-        Xc = P[idx] @ scene.R[i].T + scene.t[i]
-        u = K[0, 0] * Xc[:, 0] / Xc[:, 2] + K[0, 2]
-        v = K[1, 1] * Xc[:, 1] / Xc[:, 2] + K[1, 2]
-        keep = export_keep(scene.paths[i], (w, h))
-        if keep is not None:                                            # left out (a person walking past)
-            ok_k = keep[np.clip(np.round(v).astype(int), 0, h - 1), np.clip(np.round(u).astype(int), 0, w - 1)]
-            idx, u, v = idx[ok_k], u[ok_k], v[ok_k]
-            if not len(idx):
-                continue
-        if cut is not None:
-            ok_c = cut[np.clip(np.round(v).astype(int), 0, h - 1), np.clip(np.round(u).astype(int), 0, w - 1)]
-            idx, u, v = idx[ok_c], u[ok_c], v[ok_c]
-            if not len(idx):
-                continue
-        col = _bilinear(img.astype(np.float32), u, v)[:, ::-1]          # → RGB
-        ray = scene.centre(i)[None, :] - P[idx]
-        ray /= np.linalg.norm(ray, axis=1, keepdims=True)
-        cosv = np.abs(np.einsum("ni,ni->n", ray, N[idx]))
-        wgt = np.maximum(cosv, 0.05) ** sharpness       # higher: the most face-on photo wins (crisper, fewer ghosts)
-        samples.append((idx, col, wgt, scene.centre(i), cosv))
-        acc[idx] += col * wgt[:, None]; wsum[idx] += wgt
-        pr(0.05 + 0.75 * (n + 1) / len(train), f"Colours from photo {n + 1}/{len(train)}")
+    usable = 0
+    for n, (idx, col, weight, centre, cosv) in enumerate(
+            _iter_visible_colour_samples(scene, P, N, spacing, train, max_side=max_side,
+                                         map_side=map_side, sharpness=sharpness)):
+        acc[idx] += col * weight[:, None]
+        wsum[idx] += weight
+        usable += len(idx)
+        pr(0.05 + 0.35 * (n + 1) / max(1, len(train)), f"Initial colours · photo {n + 1}/{len(train)}")
     seen = wsum > 0
-    if not samples or not np.any(seen):
+    if not usable or not np.any(seen):
         raise ValueError("No usable pixels from the training views reached the point cloud. Check image files, camera poses, calibration and object masks.")
-    mean = np.where(seen[:, None], acc / np.where(seen, wsum, 1.0)[:, None], 0)   # no floor: high sharpness gives tiny weights
-    # second pass: drop samples far from the first estimate (highlights, occluders)
-    acc[:] = 0; wsum2 = np.zeros(len(P))
-    for idx, col, wgt, *_ in samples:
-        d = np.abs(col - mean[idx]).sum(1)
-        keep = d < 60
-        acc[idx[keep]] += col[keep] * wgt[keep, None]; wsum2[idx[keep]] += wgt[keep]
+    mean = np.zeros((len(P), 3), dtype=np.float32)
+    np.divide(acc, np.maximum(wsum, 1e-9)[:, None], out=mean, where=seen[:, None])
+
+    acc.fill(0)
+    wsum2 = np.zeros(len(P), dtype=np.float32)
+    view_samples = [] if view_colour else None
+    for n, (idx, col, weight, centre, cosv) in enumerate(
+            _iter_visible_colour_samples(scene, P, N, spacing, train, max_side=max_side,
+                                         map_side=map_side, sharpness=sharpness)):
+        keep_colour = np.abs(col - mean[idx]).sum(axis=1) < 60
+        good_idx = idx[keep_colour]
+        if len(good_idx):
+            good_colour = col[keep_colour]
+            good_weight = weight[keep_colour]
+            acc[good_idx] += good_colour * good_weight[:, None]
+            wsum2[good_idx] += good_weight
+            if view_samples is not None:
+                view_samples.append((good_idx, good_colour, good_weight, centre, cosv[keep_colour]))
+        pr(0.40 + 0.40 * (n + 1) / max(1, len(train)), f"Robust colour pass · photo {n + 1}/{len(train)}")
     good = wsum2 > 0
-    colour = np.where(good[:, None], acc / np.where(good, wsum2, 1.0)[:, None], mean)
+    colour = mean.copy()
+    np.divide(acc, np.maximum(wsum2, 1e-9)[:, None], out=colour, where=good[:, None])
     rest = None
     if view_colour:
         pr(0.85, "How each point looks from each photo")
-        colour, rest = _fit_view_colour(P, samples, colour)
+        colour, rest = _fit_view_colour(P, view_samples, colour)
 
     # orient normals towards the cameras that see them, build disc frames
     near = cams[cKDTree(cams).query(P)[1]]
