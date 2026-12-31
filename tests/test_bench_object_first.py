@@ -69,7 +69,7 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
 
     def fake_splats(*args, **kwargs):
         calls["splats"] = True
-        return {"xyz": np.zeros((3, 3))}, {"source": "fixture"}
+        return {"xyz": np.zeros((3, 3))}, {"source": "fixture", "train": 6, "test": 2}
 
     def fake_write_splat(path, splats):
         Path(path).write_bytes(b"fixture")
