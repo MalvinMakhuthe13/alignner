@@ -164,7 +164,7 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
         colmap_ok = False
     st = rec.stats()
     err = st.get("mean_reprojection_error_px")
-    from .reconstruction_advisor import diagnose
+    from .reconstruction_advisor import diagnose, inspect_input_images
     advisor = diagnose(rec)
     res = {"photos": len(imgs), "placed": st["registered"], "seconds": round(secs, 1), "points": st["points"],
            "reprojection_px": round(float(err), 3) if err is not None else None,
@@ -403,6 +403,7 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
     for view in getattr(rec, "views", []):
         view.path = cut_to_original.get(view.path, view.path)
     advisor = diagnose(rec)
+    advisor["image_quality"] = inspect_input_images(imgs)
     colmap_ok = False
     try:
         from .splat_make import load_colmap
