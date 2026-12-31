@@ -472,7 +472,7 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
                        progress: Optional[Callable[[float, str], None]] = None,
                        splat_budget: Optional[int] = None, sh_degree: Optional[int] = None,
                        threads: Optional[int] = None, seed_share: float = 0.8, use_normals: bool = True,
-                       guard: Optional[Callable[..., Optional[str]]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
+                       view_colour: Optional[bool] = None, guard: Optional[Callable[..., Optional[str]]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
     (splats, info); info["warning"] says when there are too few points to
@@ -481,21 +481,23 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     splat_budget: thin the seed cloud evenly and keep the result (surroundings and growth included)
     within this many splats. seed_share: the part of it given to the seed when surroundings or growth
     will follow. sh_degree: 0 keeps one colour per splat, 1 or more lets polish learn view colour.
+    view_colour: optionally fit degree-2 view-dependent colour from the training photos; None
+    preserves the existing shot-angle-only default. Validate this experiment on held-out views.
     threads: limit on worker threads. guard: see splat_polish.polish."""
     if threads:
         from .cpu_threads import thread_limit
         with thread_limit(threads):
             return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width,
                                        polish_crop, max_growth, structure, sharpness, progress, splat_budget,
-                                       sh_degree, threads, seed_share, use_normals, guard)
+                                       sh_degree, threads, seed_share, use_normals, view_colour, guard)
     return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
                                max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
-                               seed_share, use_normals, guard)
+                               seed_share, use_normals, view_colour, guard)
 
 
 def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
                         max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
-                        seed_share, use_normals, guard):
+                        seed_share, use_normals, view_colour, guard):
     pr = progress or (lambda f, m: None)
     scene = load_colmap(folder)
     info: dict = {"source": "points3D"}
@@ -548,8 +550,10 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
             pr(0.01, f"Thinning {len(scene.xyz):,} points to {seed:,}")
             scene.xyz, scene.rgb, scene.normals = thin_cloud(scene.xyz, scene.rgb, scene.normals, seed)
         info["seed_points"], info["splat_budget"] = len(scene.xyz), splat_budget
-    sp = make_splats(scene, train, sharpness=sharpness, view_colour=bool(info.get("shot_angles")),
+    use_view_colour = bool(info.get("shot_angles")) if view_colour is None else bool(view_colour)
+    sp = make_splats(scene, train, sharpness=sharpness, view_colour=use_view_colour,
                      progress=lambda f, m: pr(0.25 * f, m), **more)
+    info["view_colour"] = use_view_colour
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
         info["surroundings"] = binfo["added"]

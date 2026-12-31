@@ -2,7 +2,7 @@
 The test bench: the same sets, the same settings, every time, so a change is judged by
 numbers and pictures and not by eye on one lucky set.
 
-A bench file (JSON) lists the sets. Three kinds:
+A bench file (JSON) lists the sets. Five kinds:
 
   photos       a folder of photos → full alignment (align.py's pipeline), then optionally
                Alignner's own splats scored on held-out photos (every 8th).
@@ -22,6 +22,12 @@ A bench file (JSON) lists the sets. Three kinds:
                (with masks/ saying which part is the object) instead of cut-outs.
   cutouts      photos or frames + true masks → automatic cut-outs (see src/auto_cut.py).
                Measures: overlap with the truth (IoU) per photo, time.
+  object_first multiple setups of one object → automatic object masks, then a real SfM solve.
+               Measures: setup count, mask overlap where truth is supplied, failed masks,
+               registered photos, reprojection error and time.
+  live_capture photos replayed through LiveCapture.add() and its final incremental solve.
+               Measures: acceptance, registered cameras, capture score, angular coverage,
+               reprojection error, solve time and next capture guidance.
 
     {"sets": [
       {"name": "polo", "kind": "photos", "images": "sets/polo/images", "splats": {"polish": 0}},
@@ -39,7 +45,9 @@ CPU only, no AI.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -156,13 +164,20 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
         sp_opts = dict(spec["splats"])
         t1 = time.time()
         sp, info = splats_from_export(str(out), polish_steps=int(sp_opts.get("polish", 0)),
+                                      view_colour=sp_opts.get("view_colour"),
                                       progress=lambda f, m: pr(0.6 + 0.3 * f, m))
         ply = work / "splats.ply"
         write_splat_ply(str(ply), sp)
         sc = score(load_colmap(str(out)), {"alignner": str(ply)}, width=int(sp_opts.get("width", 480)),
                    save_dir=str(work / "pictures"))["alignner"]
-        res["splats"] = {"psnr": round(sc["psnr"], 2), "ssim": round(sc["ssim"], 3), "count": sc["splats"],
-                         "held_out": sc["views"], "seconds": round(time.time() - t1, 1)}
+        res["splats"] = {
+            "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
+            "psnr_covered": round(sc["psnr_covered"], 2),
+            "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
+            "coverage": round(sc["coverage"], 4), "count": sc["splats"],
+            "held_out": sc["views"], "seconds": round(time.time() - t1, 1),
+        }
+        res["splats_per_view"] = sc.get("per_view", [])
         ply.unlink(missing_ok=True)                 # big, and the score is what's kept
     _camera_picture(out, work / "pictures" / "cameras_from_above.jpg")
     return res
@@ -307,7 +322,139 @@ def run_cutouts(spec: dict, root: Path, work: Path, base: Optional[Path], pr) ->
             "iou_min": round(float(np.min(got)), 3) if got else None}
 
 
-KINDS: Dict[str, Callable] = {"photos": run_photos, "shot_angles": run_shot_angles, "cutouts": run_cutouts}
+
+
+def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
+    """Benchmark object-first multi-setup masking followed by a real SfM solve."""
+    from .object_first import object_first
+    from .sfm import IncrementalSfM, export_colmap
+
+    imgs = _images(root / spec["images"])
+    if len(imgs) < 2:
+        raise ValueError("object_first benchmark needs at least two photos")
+    setups = None
+    if spec.get("setups"):
+        raw = spec["setups"]
+        setups = json.loads((root / raw).read_text()) if isinstance(raw, str) else dict(raw)
+    boxes = None
+    if spec.get("boxes"):
+        boxes = json.loads((root / spec["boxes"]).read_text())
+    t0 = time.time()
+    result = object_first(
+        imgs, str(work / "cutouts"), setups=setups, boxes=boxes,
+        use_3d=bool(spec.get("use_3d", True)),
+        progress=lambda f, m: pr(0.45 * f, m),
+    )
+    if len(result.paths) < 2:
+        raise ValueError(f"object-first found only {len(result.paths)} usable cut-outs")
+    sfm = IncrementalSfM(progress=lambda f, m: pr(0.45 + 0.45 * f, m), **spec.get("align", {}))
+    rec = sfm.run(result.paths)
+    out = work / "colmap"
+    shutil.rmtree(out, ignore_errors=True)
+    export_colmap(rec, str(out))
+    stats = rec.stats()
+    truth_dir = root / spec["truth"] if spec.get("truth") else None
+    mask_scores = []
+    if truth_dir is not None:
+        for original in imgs:
+            truth = _alpha(str(truth_dir / (Path(original).stem + ".png")))
+            mask = result.masks.get(original)
+            if truth is None or mask is None:
+                continue
+            if mask.shape != truth.shape:
+                mask = cv2.resize(mask.astype(np.uint8), (truth.shape[1], truth.shape[0]),
+                                  interpolation=cv2.INTER_NEAREST) > 0
+            mask_scores.append(iou(mask, truth))
+    elapsed = time.time() - t0
+    placed = int(stats.get("registered", 0))
+    return {
+        "photos": len(imgs),
+        "setups": len(set(result.setups.values())),
+        "cutouts": len(result.paths),
+        "failed_cutouts": len(result.missing),
+        "missing_photos": [Path(p).name for p in result.missing],
+        "method": result.how,
+        "seeds": [Path(p).name for p in result.seeds],
+        "placed": placed,
+        "registration_rate": round(placed / len(result.paths), 4) if result.paths else 0.0,
+        "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
+            if stats.get("mean_reprojection_error_px") is not None else None,
+        "mask_iou": round(float(np.mean(mask_scores)), 4) if mask_scores else None,
+        "mask_iou_per_photo": [round(float(v), 4) for v in mask_scores],
+        "points": int(stats.get("points", 0)),
+        "seconds": round(elapsed, 1),
+        "summary": result.summary(),
+    }
+
+
+def run_live_capture(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
+    """Replay original photos through the phone's LiveCapture path and measure the solve."""
+    from .live import LiveCapture
+
+    imgs = _images(root / spec["images"])
+    if not imgs:
+        raise ValueError("live_capture benchmark has no input photos")
+    opts = dict(spec.get("capture", {}))
+    session = LiveCapture(
+        str(work / "session"),
+        has_inside=bool(opts.get("has_inside", False)),
+        has_under=bool(opts.get("has_under", False)),
+        span=float(opts.get("span", 360)),
+        max_features=int(opts.get("max_features", 6000)),
+        feature_max_side=int(opts.get("feature_max_side", 1600)),
+        min_new=int(opts.get("min_new", 1)),
+    )
+    modes = dict(spec.get("modes", {}))
+    submitted, flagged = 0, []
+    started = time.time()
+    for i, path in enumerate(imgs):
+        try:
+            feedback = session.add(Path(path).read_bytes(), mode=modes.get(Path(path).name, "outside"),
+                                   name=Path(path).name)
+            submitted += 1
+            if feedback.get("issues"):
+                flagged.append({"photo": Path(path).name, "issues": list(feedback["issues"])})
+        except (OSError, ValueError) as exc:
+            flagged.append({"photo": Path(path).name, "issues": [str(exc)]})
+        pr(0.45 * (i + 1) / len(imgs), f"capture replay: {i + 1}/{len(imgs)} photos")
+    if submitted < 3:
+        raise ValueError(f"live capture replay submitted only {submitted} usable image files; at least 3 are needed")
+    session.solve()
+    elapsed = time.time() - started
+    status = session.status()
+    total = int(status.get("photos", submitted))
+    placed = int(status.get("placed", 0))
+    shots = status.get("shots") or []
+    accepted = sum(1 for shot in shots if shot.get("ok") is True)
+    parts = status.get("parts") or {}
+    stats = session.rec.stats() if session.rec is not None else {}
+    solve_ok = session.rec is not None and not status.get("error")
+    result = {
+        "photos": total,
+        "submitted": submitted,
+        "accepted": accepted,
+        "flagged_count": len(flagged),
+        "placed": placed,
+        "registration_rate": round(placed / total, 4) if total else 0.0,
+        "capture_quality_rate": round(accepted / total, 4) if total else 0.0,
+        "solve_ok": solve_ok,
+        "capture_score": int(status.get("score", 0)),
+        "coverage": round(float((parts.get("coverage") or {}).get("value", 0.0)), 4),
+        "dome": status.get("dome", []),
+        "next_instruction": status.get("next"),
+        "solve_seconds": round(float(status.get("solve_seconds", elapsed)), 2),
+        "total_seconds": round(elapsed, 2),
+        "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
+            if stats.get("mean_reprojection_error_px") is not None else None,
+        "rejected_or_flagged": flagged,
+        "solve_error": status.get("error"),
+    }
+    pr(1.0, f"capture replay complete: {placed}/{total} registered, "
+             f"{accepted}/{total} capture-quality photos, score {result['capture_score']}/100")
+    return result
+
+
+KINDS: Dict[str, Callable] = {"photos": run_photos, "shot_angles": run_shot_angles, "cutouts": run_cutouts, "object_first": run_object_first, "live_capture": run_live_capture}
 
 
 # ─────────────────────────────────────────────── pictures
@@ -369,6 +516,81 @@ def _camera_picture(colmap_dir: Path, path: Path, side: int = 520) -> None:
     cv2.imwrite(str(path), img)
 
 
+
+class _PeakMemory:
+    """Sample this process's resident memory while one benchmark set runs."""
+
+    def __init__(self, interval: float = 0.25):
+        self.interval = interval
+        self.peak = 0
+        self._stop = threading.Event()
+        self._thread = None
+
+    @staticmethod
+    def _rss_bytes() -> int:
+        try:
+            import psutil
+            return int(psutil.Process(os.getpid()).memory_info().rss)
+        except Exception:  # noqa: BLE001 — psutil is optional
+            pass
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                class Counters(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+
+                counters = Counters()
+                counters.cb = ctypes.sizeof(counters)
+                psapi = ctypes.WinDLL("psapi")
+                kernel32 = ctypes.WinDLL("kernel32")
+                kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+                psapi.GetProcessMemoryInfo.argtypes = [
+                    ctypes.c_void_p, ctypes.POINTER(Counters), ctypes.c_ulong
+                ]
+                psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+                if psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                    return int(counters.WorkingSetSize)
+            except Exception:  # noqa: BLE001 — optional Windows API
+                pass
+        try:
+            with open("/proc/self/status", encoding="ascii") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            import resource
+            value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            return value if os.uname().sysname == "Darwin" else value * 1024
+        except Exception:  # noqa: BLE001 — no portable resource API
+            return 0
+
+    def _sample(self):
+        while not self._stop.is_set():
+            self.peak = max(self.peak, self._rss_bytes())
+            self._stop.wait(self.interval)
+
+    def start(self):
+        self.peak = self._rss_bytes()
+        self._thread = threading.Thread(target=self._sample, name="alignner-bench-memory", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> Optional[float]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(1.0, self.interval * 4))
+        self.peak = max(self.peak, self._rss_bytes())
+        return round(self.peak / 1e9, 3) if self.peak > 0 else None
+
+
 # ─────────────────────────────────────────────── comparing with a baseline
 
 # metric → (higher is better?, tolerance before it counts as worse)
@@ -376,10 +598,16 @@ CHECKS = {
     "placed": (True, 0), "reprojection_px": (False, 0.05), "seconds": (False, None),
     "vs_baseline.position_median": (False, 0.02), "vs_baseline.position_max": (False, 0.05),
     "vs_baseline.rotation_median": (False, 0.5), "vs_baseline.rotation_max": (False, 2.0),
-    "splats.psnr": (True, 0.2), "splats.ssim": (True, 0.005),
+    "splats.psnr": (True, 0.2), "splats.psnr_min": (True, 0.2),
+    "splats.psnr_covered": (True, 0.2), "splats.ssim": (True, 0.005),
+    "splats.ssim_min": (True, 0.005), "splats.coverage": (True, 0.005),
     "outline_match_mean": (True, 0.005), "outline_match_min": (True, 0.01),
     "vs_clean_cutouts.angle_off_mean": (False, 1.0),
     "iou_mean": (True, 0.005), "iou_min": (True, 0.01),
+    "registration_rate": (True, 0.0), "capture_score": (True, 1),
+    "coverage": (True, 0.005), "mask_iou": (True, 0.005),
+    "failed_cutouts": (False, 0), "total_seconds": (False, None),
+    "peak_ram_gb": (False, 0.25), "elapsed_seconds": (False, None),
 }
 
 
@@ -396,7 +624,7 @@ def compare(new: dict, old: dict) -> List[dict]:
     rows = []
     for name, r in new.items():
         o = old.get(name)
-        if not isinstance(r, dict) or o is None or "error" in r:
+        if not isinstance(r, dict) or o is None or "error" in r or r.get("solve_ok") is False:
             continue
         for key, (higher, tol) in CHECKS.items():
             a, b = _get(r, key), _get(o, key)
@@ -419,7 +647,7 @@ def _md(results: dict, rows: List[dict]) -> str:
             lines += [f"Failed: {r['error']}", ""]
             continue
         for k, v in r.items():
-            if k.endswith("per_photo"):
+            if k.endswith("per_photo") or k.endswith("_per_view"):
                 continue
             lines.append(f"- {k}: {v}")
         lines.append("")
@@ -455,10 +683,24 @@ def run(bench_file: str, out_dir: str, *, baseline: Optional[str] = None, only: 
         work = out / s["name"]
         work.mkdir(parents=True, exist_ok=True)
         step = lambda f, m, k=k, s=s: pr((k + min(1.0, max(0.0, f))) / len(sets), f"{s['name']}: {m}")
+        meter = _PeakMemory()
+        meter.start()
         try:
-            results[s["name"]] = KINDS[s["kind"]](s, root, work, base, step)
+            result = KINDS[s["kind"]](s, root, work, base, step)
         except Exception as e:  # noqa: BLE001 — one broken set mustn't hide the others
-            results[s["name"]] = {"error": f"{type(e).__name__}: {e}"}
+            result = {"error": f"{type(e).__name__}: {e}"}
+        finally:
+            peak_ram = meter.stop()
+        if "error" not in result:
+            if peak_ram is not None:
+                result["peak_ram_gb"] = peak_ram
+            elapsed = result.get("total_seconds", result.get("seconds", result.get("solve_seconds")))
+            if elapsed is not None:
+                result["elapsed_seconds"] = elapsed
+            budget = (s.get("performance") or {}).get("ram_budget_gb")
+            if budget is not None:
+                result["ram_budget_gb"] = float(budget)
+        results[s["name"]] = result
     old = {}
     if base is not None and (base / "results.json").exists():
         old = json.loads((base / "results.json").read_text())

@@ -1,0 +1,160 @@
+"""Seven-pillar creation QA gate: conservative, evidence-only, and non-destructive."""
+from src.quality_gate import evaluate_evidence
+
+
+def test_empty_evidence_is_incomplete_not_a_false_pass():
+    report = evaluate_evidence({})
+    assert report["overall"] == "incomplete"
+    assert len(report["checks"]) == 7
+    assert all(c["status"] == "unknown" for c in report["checks"])
+    assert report["scope"] == "reconstruction_and_3d_creation_only"
+
+
+def test_complete_healthy_evidence_passes_all_seven_pillars():
+    evidence = {
+        "reconstruction": {"photos": 100, "registered": 99, "reprojection_px": 0.7,
+                           "mean_track_length": 3.2, "components": 1},
+        "splat": {"psnr": 24.1, "psnr_min": 21.0, "psnr_covered": 25.4,
+                 "ssim": 0.81, "ssim_min": 0.74, "coverage": 0.98,
+                 "held_out_views": 12, "count": 250000},
+        "object_centric": {"setups": 3, "cutouts": 100, "failed_cutouts": 0,
+                           "registration_rate": 0.98, "mask_iou": 0.91},
+        "live_capture": {"score": 91, "photos": 80, "placed": 79, "coverage": 0.94,
+                        "capture_quality_rate": 0.98, "solve_ok": True},
+        "performance": {"elapsed_seconds": 420, "peak_ram_gb": 7.2, "ram_budget_gb": 8.0},
+        "exports": {"colmap": True, "gaussian_ply": True, "report": True, "verified_round_trip": True},
+        "advanced": {"scale_uncertainty": 0.01, "multi_session": True,
+                     "underside_coverage": 0.9, "held_out_validation": True},
+    }
+    report = evaluate_evidence(evidence)
+    assert report["overall"] == "pass"
+    assert all(c["status"] == "pass" for c in report["checks"])
+
+
+def test_failed_geometry_and_splat_coverage_are_not_hidden():
+    report = evaluate_evidence({
+        "reconstruction": {"photos": 20, "registered": 11, "reprojection_px": 3.5},
+        "splat": {"psnr": 19, "psnr_min": 16, "ssim": 0.7, "ssim_min": 0.55,
+                 "coverage": 0.2, "held_out_views": 3},
+    })
+    assert report["overall"] == "fail"
+    assert report["checks"][0]["status"] == "fail"
+    assert report["checks"][1]["status"] == "warn"
+
+
+def test_missing_optional_metrics_remain_unknown_and_do_not_fake_scores():
+    report = evaluate_evidence({"reconstruction": {"photos": 10, "registered": 10}})
+    assert report["checks"][0]["status"] == "unknown"
+    assert "reprojection_px" in report["checks"][0]["summary"]
+    assert report["checks"][1]["status"] == "unknown"
+    assert report["checks"][2]["status"] == "unknown"
+
+
+def test_invalid_numbers_and_resource_budget_violation():
+    report = evaluate_evidence({
+        "performance": {"elapsed_seconds": "not-a-number", "peak_ram_gb": 9, "ram_budget_gb": 8},
+        "advanced": {"scale_uncertainty": -0.1, "underside_coverage": 1.4},
+    })
+    assert report["checks"][4]["status"] == "fail"
+    assert report["checks"][6]["status"] == "fail"
+
+def test_quality_gate_cli_writes_json_report(tmp_path):
+    import json
+    from src.quality_gate import main
+
+    evidence = tmp_path / "evidence.json"
+    output = tmp_path / "quality.json"
+    evidence.write_text(json.dumps({"reconstruction": {
+        "photos": 10, "registered": 10, "reprojection_px": 0.5
+    }}))
+    assert main([str(evidence), "--out", str(output)]) == 2
+    report = json.loads(output.read_text())
+    assert report["overall"] == "incomplete"
+    assert len(report["checks"]) == 7
+
+
+def test_quality_gate_rejects_out_of_range_image_metrics():
+    report = evaluate_evidence({
+        "splat": {"psnr": 20, "ssim": 1.2, "coverage": 1.1, "held_out_views": 4},
+        "object_centric": {"setups": 2, "cutouts": 5, "failed_cutouts": 0,
+                           "registration_rate": 1.4, "mask_iou": 1.1},
+    })
+    assert report["checks"][1]["status"] == "fail"
+    assert report["checks"][2]["status"] == "fail"
+
+
+def test_unknown_pillar_cannot_be_hidden_by_a_warning_elsewhere():
+    report = evaluate_evidence({
+        "reconstruction": {"photos": 100, "registered": 95, "reprojection_px": 1.5},
+    })
+    assert report["checks"][0]["status"] == "warn"
+    assert report["overall"] == "incomplete"
+
+
+def test_quality_gate_rejects_string_booleans_and_impossible_counts():
+    report = evaluate_evidence({
+        "reconstruction": {"photos": 0, "registered": 4, "reprojection_px": -0.2},
+        "exports": {"colmap": "false", "gaussian_ply": True, "report": True,
+                    "verified_round_trip": True},
+        "advanced": {"multi_session": "yes", "held_out_validation": True},
+    })
+    assert report["checks"][0]["status"] == "fail"
+    assert report["checks"][5]["status"] == "fail"
+    assert report["checks"][6]["status"] == "fail"
+
+
+def test_live_capture_requires_a_successful_solve_measurement():
+    report = evaluate_evidence({
+        "live_capture": {"score": 90, "photos": 10, "placed": 10, "coverage": 0.95},
+    })
+    assert report["checks"][3]["status"] == "unknown"
+
+
+def test_live_capture_failed_solve_is_a_failure():
+    report = evaluate_evidence({
+        "live_capture": {"score": 5, "photos": 10, "placed": 0, "coverage": 0,
+                         "solve_ok": False},
+    })
+    assert report["checks"][3]["status"] == "fail"
+
+
+def test_quality_gate_rejects_non_object_sections_without_crashing():
+    report = evaluate_evidence({
+        "reconstruction": ["not", "an", "object"],
+        "splat": "not an object",
+    })
+    assert report["checks"][0]["status"] == "fail"
+    assert report["checks"][1]["status"] == "fail"
+
+
+def test_live_capture_low_quality_photo_rate_is_reported():
+    report = evaluate_evidence({
+        "live_capture": {"score": 85, "photos": 10, "placed": 10, "coverage": 0.95,
+                         "capture_quality_rate": 0.5, "solve_ok": True},
+    })
+    assert report["checks"][3]["status"] == "warn"
+
+
+def test_worst_view_quality_is_not_hidden_by_a_strong_average():
+    report = evaluate_evidence({
+        "splat": {"psnr": 24.0, "psnr_min": 11.0, "ssim": 0.82, "ssim_min": 0.32,
+                  "coverage": 0.98, "held_out_views": 12},
+    })
+    assert report["checks"][1]["status"] == "warn"
+    assert "worst held-out view" in report["checks"][1]["summary"]
+
+
+def test_live_capture_counts_and_score_must_be_integers():
+    report = evaluate_evidence({
+        "live_capture": {"score": 90.5, "photos": 10.5, "placed": 10,
+                         "coverage": 0.95, "capture_quality_rate": 1.0, "solve_ok": True},
+    })
+    assert report["checks"][3]["status"] == "fail"
+
+
+def test_low_pixel_occupancy_is_a_warning_not_a_universal_splat_failure():
+    report = evaluate_evidence({
+        "splat": {"psnr": 24, "psnr_min": 20, "ssim": 0.8, "ssim_min": 0.7,
+                  "coverage": 0.2, "held_out_views": 5},
+    })
+    assert report["checks"][1]["status"] == "warn"

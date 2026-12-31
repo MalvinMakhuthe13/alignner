@@ -1,0 +1,63 @@
+"""Splat benchmarks retain full held-out quality, coverage and per-view diagnostics."""
+from pathlib import Path
+
+from src import bench, sfm, splat_make, splat_eval
+
+
+def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_path, monkeypatch):
+    images = tmp_path / "photos"
+    images.mkdir()
+    for i in range(8):
+        (images / f"view_{i:02d}.jpg").write_bytes(b"not decoded by the fake pipeline")
+
+    class FakeRec:
+        def stats(self):
+            return {"registered": 8, "points": 5000, "mean_reprojection_error_px": 0.7,
+                    "mean_track_length": 3.0}
+
+    class FakeSfM:
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, paths):
+            assert len(paths) == 8
+            return FakeRec()
+
+    def fake_export(rec, folder):
+        Path(folder).mkdir(parents=True, exist_ok=True)
+
+    def fake_splats(folder, **kwargs):
+        return {"xyz": [[0, 0, 0]]}, {}
+
+    def fake_write(path, splats):
+        Path(path).write_bytes(b"ply")
+
+    def fake_load(folder):
+        return object()
+
+    def fake_score(scene, paths, **kwargs):
+        return {"alignner": {
+            "psnr": 23.4, "psnr_min": 17.8, "psnr_covered": 26.1,
+            "ssim": 0.79, "ssim_min": 0.61, "coverage": 0.93,
+            "splats": 12345, "views": 1,
+            "per_view": [{"image": "view_00.jpg", "psnr": 17.8, "coverage": 0.93}],
+        }}
+
+    monkeypatch.setattr(sfm, "IncrementalSfM", FakeSfM)
+    monkeypatch.setattr(sfm, "export_colmap", fake_export)
+    monkeypatch.setattr(splat_make, "splats_from_export", fake_splats)
+    monkeypatch.setattr(splat_make, "write_splat_ply", fake_write)
+    monkeypatch.setattr(splat_make, "load_colmap", fake_load)
+    monkeypatch.setattr(splat_eval, "score", fake_score)
+    monkeypatch.setattr(bench, "_camera_picture", lambda *args, **kwargs: None)
+
+    work = tmp_path / "run"
+    work.mkdir()
+    result = bench.run_photos(
+        {"name": "sample", "images": "photos", "splats": {"polish": 0}},
+        tmp_path, work, None, lambda *_: None,
+    )
+    assert result["splats"]["coverage"] == 0.93
+    assert result["splats"]["psnr_min"] == 17.8
+    assert result["splats"]["ssim_min"] == 0.61
+    assert result["splats_per_view"][0]["image"] == "view_00.jpg"

@@ -1,0 +1,50 @@
+"""Benchmark harness records peak process RAM and normalizes runtime evidence."""
+import json
+
+from src import bench
+
+
+def test_bench_run_attaches_peak_ram_elapsed_and_declared_budget(tmp_path, monkeypatch):
+    class FakeMeter:
+        def __init__(self):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            return 1.25
+
+    monkeypatch.setattr(bench, "_PeakMemory", FakeMeter)
+    monkeypatch.setitem(bench.KINDS, "fake_memory", lambda *args: {"seconds": 12.5})
+    spec = {"sets": [{
+        "name": "small", "kind": "fake_memory", "performance": {"ram_budget_gb": 2.0}
+    }]}
+    path = tmp_path / "bench.json"
+    path.write_text(json.dumps(spec))
+    result = bench.run(str(path), str(tmp_path / "out"))
+    row = result.results["small"]
+    assert row["peak_ram_gb"] == 1.25
+    assert row["elapsed_seconds"] == 12.5
+    assert row["ram_budget_gb"] == 2.0
+
+
+def test_peak_memory_sampler_returns_a_positive_measurement():
+    meter = bench._PeakMemory(interval=0.01)
+    meter.start()
+    allocation = bytearray(2_000_000)
+    measured = meter.stop()
+    assert measured is not None and measured > 0
+    assert len(allocation) == 2_000_000
+
+
+def test_compare_includes_elapsed_time_and_skips_failed_live_solves():
+    rows = bench.compare(
+        {"ok": {"elapsed_seconds": 7.5, "peak_ram_gb": 2.0},
+         "failed": {"solve_ok": False, "elapsed_seconds": 1.0, "peak_ram_gb": 1.0}},
+        {"ok": {"elapsed_seconds": 10.0, "peak_ram_gb": 2.5},
+         "failed": {"elapsed_seconds": 2.0, "peak_ram_gb": 2.0}},
+    )
+    assert any(row["set"] == "ok" and row["metric"] == "elapsed_seconds"
+               and row["verdict"] == "faster" for row in rows)
+    assert not any(row["set"] == "failed" for row in rows)
