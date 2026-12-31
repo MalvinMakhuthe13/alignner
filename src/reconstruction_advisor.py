@@ -162,6 +162,12 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     elevation_coverage = len(el_bins) / 4.0
     coverage_score = 0.8 * angular_coverage + 0.2 * elevation_coverage
     next_az = _largest_azimuth_gap(az_bins, az_counts)
+    if next_az is None and n_registered:
+        # When every azimuth sector is occupied, a horizontal orbit can still
+        # leave the top or underside completely unseen. Point toward the least
+        # represented azimuth so the missing elevation band remains actionable.
+        least_covered = min(range(12), key=lambda idx: (az_counts[idx], idx))
+        next_az = float((least_covered + 0.5) * 30.0)
     elevation_counts = [0] * 4
     for v in registered:
         direction = camera_center(v) - centre
@@ -282,7 +288,7 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
             f"The registered views form {components} disconnected component(s). Capture bridging views "
             "that overlap both groups; do not force-merge components based on appearance alone."
         )
-    if next_direction is not None and coverage_score < 0.85:
+    if next_direction is not None and (coverage_score < 0.85 or elevation_coverage < 0.75):
         recommendations.append(
             f"Capture another overlapping view near azimuth {next_direction['azimuth_deg']:.0f}° "
             f"and elevation {next_direction['elevation_deg']:.0f}°."

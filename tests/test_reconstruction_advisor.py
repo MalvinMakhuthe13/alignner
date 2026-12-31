@@ -129,3 +129,15 @@ def test_advisor_separates_blurry_dark_and_glared_inputs_from_geometry_gaps(tmp_
     assert result["evidence_gap"] == "poor_input_images"
     assert any("Retake or exclude 3 low-quality source photo(s)" in x for x in result["recommendations"])
     assert all(result["per_view"][i]["input_quality"]["issues"] for i in range(3))
+
+
+
+def test_full_azimuth_horizontal_orbit_recommends_missing_elevation():
+    """A 360-degree orbit at one height must not hide missing top/underside views."""
+    result = diagnose(_reconstruction(list(range(0, 360, 30))))
+
+    assert result["angular_coverage"] == 1.0
+    assert result["elevation_coverage"] == 0.25
+    assert result["next_photo_direction"] is not None
+    assert result["next_photo_direction"]["elevation_deg"] < -10.0
+    assert any("Capture another overlapping view" in item for item in result["recommendations"])
