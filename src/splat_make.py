@@ -488,7 +488,7 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     spacing = np.minimum(spacing, 1.5 * typical)                   # sparse areas don't get huge discs
 
     # Stream colour observations twice: one consensus pass and one robust pass.
-    # Only view-colour mode retains per-view samples for its spherical-harmonic fit.
+    # Optional view-colour mode uses a third streamed pass for its spherical-harmonic fit.
     acc = np.zeros((len(P), 3), dtype=np.float32)
     wsum = np.zeros(len(P), dtype=np.float32)
     cams = np.array([scene.centre(i) for i in train])
