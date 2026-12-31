@@ -421,6 +421,7 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
             if stats.get("mean_reprojection_error_px") is not None else None,
         "mask_iou": round(float(np.mean(mask_scores)), 4) if mask_scores else None,
         "mask_iou_per_photo": [round(float(v), 4) for v in mask_scores],
+        "diagnostics": list(result.diagnostics),
         "points": int(stats.get("points", 0)),
         "seconds": round(elapsed, 1),
         "summary": result.summary(),
