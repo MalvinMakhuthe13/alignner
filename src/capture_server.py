@@ -251,10 +251,18 @@ def _make_handler(server: CaptureServer):
                                                            else {"msg": "Take more photos first"})})
             if urlparse(self.path).path != "/upload":
                 return self._send(404, b"Not found", "text/plain")
-            n = int(self.headers.get("Content-Length") or 0)
-            if n <= 0 or n > MAX_UPLOAD:
+            raw_length = self.headers.get("Content-Length")
+            try:
+                n = int(raw_length or 0)
+            except (TypeError, ValueError):
+                return self._json(400, {"error": "invalid Content-Length"})
+            if n <= 0:
+                return self._json(400, {"error": "empty photo upload"})
+            if n > MAX_UPLOAD:
                 return self._json(413, {"error": "photo too large (40 MB max)"})
             data = self.rfile.read(n)
+            if len(data) != n:
+                return self._json(400, {"error": "incomplete photo upload"})
             q = parse_qs(urlparse(self.path).query)
             mode = (q.get("mode") or ["outside"])[0]
             if mode not in MODES:
@@ -348,13 +356,14 @@ $('auto').onclick=()=>{auto=!auto;$('auto').classList.toggle('on',auto)};
 const autoTxt=t=>{const e=document.getElementById('autoTxt');if(e&&e.textContent!==t)e.textContent=t};
 const msg=(t,c)=>{$('msg').textContent=t;$('msg').className=c||''};
 function counts(){$('count').innerHTML=`${shots}<small>photos · ${queue.length+(sending?1:0)} sending</small>`}
-async function pump(){if(sending||!queue.length)return;sending=true;const it=queue.shift();counts();
- try{const r=await fetch('/upload?t='+T+'&mode='+it.mode,{method:'POST',body:it.blob});const j=await r.json();
-  if(!r.ok)msg(j.error||'Upload failed','bad');
+async function pump(){if(sending||!queue.length)return;sending=true;const it=queue.shift();counts();let blocked=false;
+ try{const r=await fetch('/upload?t='+T+'&mode='+it.mode+'&id='+it.id,{method:'POST',body:it.blob});const j=await r.json();
+  if(!r.ok){queue.unshift(it);blocked=true;msg(j.error||'Upload failed — photo kept in the queue','bad')}
   else msg(j.issues.length?('Photo '+(j.index+1)+': '+j.issues[0]):('Photo '+(j.index+1)+' ✓'),j.issues.length?'bad':'good');
  }catch(e){queue.unshift(it);msg('Laptop not reachable — retrying…','bad');await new Promise(r=>setTimeout(r,1500))}
- sending=false;counts();pump()}
-function enqueue(blob,m){queue.push({blob,mode:m||mode});shots++;counts();pump()}
+ sending=false;counts();if(!blocked)pump()}
+function enqueue(blob,m){const id=(crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random()).replace(/[^a-z0-9-]/gi,'');
+ queue.push({id,blob,mode:m||mode});shots++;counts();pump()}
 // ---------- camera
 const v=$('v');let full=document.createElement('canvas'),small=document.createElement('canvas');
 small.width=160;small.height=120;const sx=small.getContext('2d',{willReadFrequently:true});
@@ -419,12 +428,15 @@ async function finish(){if(finishing)return;finishing=true;auto=false;
  const tog=document.getElementById('auto');if(tog)tog.classList.remove('on');
  try{(v.srcObject&&v.srcObject.getTracks()||[]).forEach(t=>t.stop())}catch(e){}
  document.getElementById('fin').style.display='block';
- for(let k=0;k<240;k++){const w=await Promise.resolve(queue.length+(sending?1:0));
+ const deadline=Date.now()+60000;
+ while(Date.now()<deadline){const w=queue.length+(sending?1:0);
   document.getElementById('finTxt').textContent=w?`Sending the last ${w} photo(s)…`:'All photos are on the computer.';
-  if(!w)break;await new Promise(r=>setTimeout(r,1000))}
- try{await fetch('/finish?t='+T,{method:'POST'});
+  if(!w&&!sending)break;if(!sending)pump();await new Promise(r=>setTimeout(r,500))}
+ try{if(queue.length||sending){document.getElementById('finTxt').textContent=`${queue.length+(sending?1:0)} photo(s) remain in the upload queue. Keep this page open, reconnect, then try Done again.`;finishing=false;return}
+  const response=await fetch('/finish?t='+T,{method:'POST'});
+  if(!response.ok)throw new Error('computer did not accept the finish request');
   document.getElementById('finTxt').textContent='All photos are on the computer. It is aligning them now.'}
- catch(e){document.getElementById('finTxt').textContent='Could not reach the computer: the photos stay on this phone; tap Done again when connected.';finishing=false}}
+ catch(e){document.getElementById('finTxt').textContent='Could not finish: the photos remain in the upload queue. Check the connection and try Done again.';finishing=false}}
 document.getElementById('done').onclick=finish;
 document.getElementById('more').onclick=()=>{document.getElementById('fin').style.display='none';finishing=false;start()};
 // coverage complete (or plenty of photos): stop auto shoot and say so
