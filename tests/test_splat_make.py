@@ -293,3 +293,16 @@ def test_make_splats_rejects_training_views_that_produce_no_usable_pixels(tmp_pa
 
     with pytest.raises(ValueError, match="No usable pixels"):
         make_splats(Scene(), [0])
+
+
+def test_gpu_backend_helpers_are_safe_in_cpu_only_installations():
+    from src.splat_polish_gpu import _geometry_mask, _make_sh, gpu_status
+    mask = _geometry_mask(5, None)
+    np.testing.assert_array_equal(mask, np.ones(5, np.float32))
+    dc = np.ones((2, 3), np.float32)
+    rest = np.arange(48, dtype=np.float32).reshape(2, 24)
+    sh = _make_sh({"xyz": np.zeros((2, 3), np.float32), "f_dc": dc, "f_rest": rest})
+    assert sh.shape == (2, 4, 3)
+    assert np.isfinite(sh).all()
+    available, message = gpu_status()
+    assert isinstance(available, bool) and isinstance(message, str) and message

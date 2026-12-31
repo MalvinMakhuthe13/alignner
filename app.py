@@ -3306,19 +3306,39 @@ with t_splat:
             st.warning("This export has no dense cloud — splats will be thin. Build the dense cloud in ④ Scene and "
                        "prepare the export again.")
         c1, c2 = st.columns(2)
-        cpu_fit = brush_plan()[1]
-        quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"],
-                           index=0 if cpu_fit["cpu"] and cpu_fit["cpu_profile"] == "Quick preview" else 1,
-                           help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
-        profiles = {
-            "Quick preview": (0, 480, 200, 1.0),
-            "Balanced": (300, 480, 200, 1.4),
-            "High quality": (1000, 480, 240, 1.6),
-            # best measured on held-out photos of a real capture (~1.5 h on a laptop)
-            "Photo finish": (800, 640, 256, 1.6),
-            "Maximum": (1800, 560, 280, 1.8),
-        }
-        steps, polish_width, polish_crop, max_growth = profiles[quality]
+        backend_label = c1.radio("Refinement engine", ["CPU · portable", "GPU · 2DGS (experimental)"],
+                                 index=0, help="CPU works on ordinary computers. GPU uses an optional CUDA + gsplat surface rasterizer.")
+        polish_backend = "gpu" if backend_label.startswith("GPU") else "cpu"
+        gpu_ready, gpu_message = False, "GPU capability has not been checked."
+        if polish_backend == "gpu":
+            try:
+                from src.splat_polish_gpu import gpu_status
+                gpu_ready, gpu_message = gpu_status()
+            except Exception as exc:  # noqa: BLE001
+                gpu_message = str(exc)
+            if gpu_ready:
+                c1.success(f"CUDA available: {gpu_message}")
+                gpu_quality = c1.radio("GPU refinement", ["Balanced · 500 steps", "High detail · 1,500 steps"], index=0)
+                steps = 500 if gpu_quality.startswith("Balanced") else 1500
+                polish_width = c1.select_slider("GPU training image width", [320, 480, 640, 800, 960], value=640)
+            else:
+                c1.warning(f"GPU refinement is unavailable: {gpu_message}")
+                c1.caption("Install CUDA-enabled PyTorch and gsplat; see GPU_REFINEMENT.md. CPU mode remains available.")
+                steps, polish_width = 0, 480
+            polish_crop, max_growth = 200, 1.0
+        else:
+            cpu_fit = brush_plan()[1]
+            quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"],
+                               index=0 if cpu_fit["cpu"] and cpu_fit["cpu_profile"] == "Quick preview" else 1,
+                               help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
+            profiles = {
+                "Quick preview": (0, 480, 200, 1.0),
+                "Balanced": (300, 480, 200, 1.4),
+                "High quality": (1000, 480, 240, 1.6),
+                "Photo finish": (800, 640, 256, 1.6),
+                "Maximum": (1800, 560, 280, 1.8),
+            }
+            steps, polish_width, polish_crop, max_growth = profiles[quality]
         with st.expander("CPU performance and quality controls"):
             polish_width = st.select_slider("Refinement image width", [320, 400, 480, 560, 640],
                                             value=polish_width,
@@ -3354,7 +3374,7 @@ with t_splat:
                                        help="Higher is more discriminating but takes longer on the CPU. Keep fixed across comparisons.")
         other = st.file_uploader("Compare with another splat (.ply from Brush, Postshot, …) — optional", type=["ply"],
                                  key="cmp_ply")
-        if st.button("Make splats", type="primary") and not cpu_busy():
+        if st.button("Make splats", type="primary", disabled=(polish_backend == "gpu" and not gpu_ready)) and not cpu_busy():
             from src.splat_make import splats_from_export, write_splat_ply, load_colmap
             from src.splat_eval import score
             bar = st.progress(0.0)

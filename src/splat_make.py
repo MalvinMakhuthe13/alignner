@@ -608,7 +608,8 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
                        progress: Optional[Callable[[float, str], None]] = None,
                        splat_budget: Optional[int] = None, sh_degree: Optional[int] = None,
                        threads: Optional[int] = None, seed_share: float = 0.8, use_normals: bool = True,
-                       view_colour: Optional[bool] = None, guard: Optional[Callable[..., Optional[str]]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
+                       view_colour: Optional[bool] = None, guard: Optional[Callable[..., Optional[str]]] = None,
+                        polish_backend: str = "cpu") -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
     (splats, info); info["warning"] says when there are too few points to
@@ -697,19 +698,30 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
         if splat_budget and len(sp["xyz"]) > splat_budget:
             sp = cap_with_background(sp, len(sp["xyz"]) - binfo["added"], splat_budget)
     if polish_steps:
-        from .splat_polish import polish
-        extra = {}
-        if splat_budget:
-            max_growth = min(max_growth, max(1.0, splat_budget / max(1, len(sp["xyz"]))))
-        if sh_degree is not None and sh_degree <= 0 and "f_rest" not in sp:
-            extra["lr_sh"] = 0.0
-        if guard is not None:
-            extra["guard"] = guard
-        sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop, max_growth=max_growth,
-                    structure=structure,
-                    progress=lambda f, m: pr(0.3 + 0.65 * f, m), **extra)
-        if "lr_sh" in extra:
-            sp.pop("f_rest", None)
+        if polish_backend == "gpu":
+            geometry_count = len(sp["xyz"])
+            from .splat_polish_gpu import polish_gpu
+            sp = polish_gpu(scene, sp, train, steps=polish_steps, width=polish_width,
+                            structure=structure, geometry_count=geometry_count,
+                            progress=lambda f, m: pr(0.3 + 0.65 * f, m))
+            info["polish_backend"] = "GPU · gsplat 2DGS (experimental)"
+        elif polish_backend == "cpu":
+            from .splat_polish import polish
+            extra = {}
+            if splat_budget:
+                max_growth = min(max_growth, max(1.0, splat_budget / max(1, len(sp["xyz"]))))
+            if sh_degree is not None and sh_degree <= 0 and "f_rest" not in sp:
+                extra["lr_sh"] = 0.0
+            if guard is not None:
+                extra["guard"] = guard
+            sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop, max_growth=max_growth,
+                        structure=structure,
+                        progress=lambda f, m: pr(0.3 + 0.65 * f, m), **extra)
+            info["polish_backend"] = "CPU · Alignner"
+            if "lr_sh" in extra:
+                sp.pop("f_rest", None)
+        else:
+            raise ValueError(f"Unknown splat polish backend: {polish_backend}")
     if clean:
         from .splat_clean import clean_splats
         arr = _as_struct(sp)
