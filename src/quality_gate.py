@@ -290,30 +290,30 @@ def evaluate_evidence(evidence: dict) -> dict:
 
     # 7. Advanced capture and held-out validation evidence.
     a = _section(e, "advanced")
-    advanced_keys = ("scale_uncertainty", "multi_session", "underside_coverage", "held_out_validation")
+    advanced_keys = ("scale_uncertainty", "session_count", "underside_coverage", "held_out_views")
     am = {k: a[k] for k in advanced_keys if k in a}
     af = ([] if "advanced" not in e or isinstance(e.get("advanced"), dict) else ["advanced evidence must be an object"])
-    af += _numeric_issues(a, ("scale_uncertainty", "underside_coverage"))
+    af += _numeric_issues(a, ("scale_uncertainty", "session_count", "underside_coverage", "held_out_views"))
+    af += _count_issues(a, ("session_count", "held_out_views"))
     aw = []
-    for key in ("multi_session", "held_out_validation"):
-        if key in a and not isinstance(a[key], bool):
-            af.append(f"{key} must be a boolean measurement")
     uncertainty = _number(a, "scale_uncertainty")
+    sessions = _integer(a, "session_count")
     underside = _number(a, "underside_coverage")
+    held_out = _integer(a, "held_out_views")
     if uncertainty is not None and uncertainty < 0:
         af.append("scale uncertainty cannot be negative")
+    elif uncertainty is not None and uncertainty > 0.05:
+        aw.append("multi-session scale uncertainty exceeds 5%; review scale consistency before accepting fusion")
+    if sessions is not None and sessions < 2:
+        aw.append("multi-session reconstruction requires at least two measured capture sessions")
     if underside is not None and not 0 <= underside <= 1:
         af.append("underside coverage must be between 0 and 1")
-    if a.get("multi_session") is False:
-        aw.append("multi-session reconstruction has not been demonstrated")
-    if a.get("held_out_validation") is False:
-        aw.append("held-out reconstruction validation has not been demonstrated")
-    if a.get("multi_session") is True and a.get("held_out_validation") is False:
-        aw.append("multi-session output has not been validated on held-out views")
-    if a.get("multi_session") is True and "scale_uncertainty" not in a:
-        aw.append("multi-session scale uncertainty is not recorded")
+    elif underside is not None and underside < 0.50:
+        aw.append("underside coverage is below 50%; capture and validate the underside where the object requires it")
+    if held_out is not None and held_out < 2:
+        aw.append("at least two held-out views are required to validate advanced reconstruction")
     checks.append(_check("advanced_reconstruction", am, af, aw,
-        "Advanced reconstruction evidence is internally consistent.",
+        "Advanced reconstruction has measured multi-session count, scale consistency, underside coverage and held-out views.",
         advanced_keys))
 
     statuses = [check.status for check in checks]
