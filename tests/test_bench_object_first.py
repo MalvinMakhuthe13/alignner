@@ -1,6 +1,8 @@
 """End-to-end benchmark for object-first multi-session reconstruction."""
 from pathlib import Path
 
+import numpy as np
+
 from src import bench
 
 
@@ -32,8 +34,12 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
         return FakeResult()
 
     class FakeRec:
+        views = []
+        registered_views = [object(), object()]
+
         def stats(self):
-            return {"registered": 2, "mean_reprojection_error_px": 0.8, "points": 1234}
+            return {"registered": 2, "mean_reprojection_error_px": 0.8,
+                    "mean_track_length": 3.2, "points": 1234}
 
     class FakeSfM:
         def __init__(self, **kwargs):
@@ -44,7 +50,34 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
             return FakeRec()
 
     def fake_export(rec, out):
-        Path(out).mkdir(parents=True, exist_ok=True)
+        sparse = Path(out) / "sparse" / "0"
+        sparse.mkdir(parents=True, exist_ok=True)
+        for name in ("cameras.bin", "images.bin", "points3D.bin"):
+            (sparse / name).write_bytes(b"fixture")
+        return {"components": 1}
+
+    class FakeScene:
+        names = ["a.png", "b.png"]
+        R = [np.eye(3), np.eye(3)]
+        t = [np.zeros(3), np.zeros(3)]
+        xyz = np.zeros((1, 3))
+        rgb = np.zeros((1, 3))
+
+    def fake_splats(*args, **kwargs):
+        calls["splats"] = True
+        return {"xyz": np.zeros((3, 3))}, {"source": "fixture"}
+
+    def fake_write_splat(path, splats):
+        Path(path).write_bytes(b"fixture")
+
+    def fake_load_splats(path):
+        return {"xyz": np.zeros((3, 3)), "scale": np.ones((3, 3)),
+                "rot": np.ones((3, 4)), "alpha": np.ones(3), "sh": np.ones((3, 16))}
+
+    def fake_score(*args, **kwargs):
+        return {"alignner": {"psnr": 24.0, "psnr_min": 21.0, "psnr_covered": 25.0,
+                             "ssim": 0.82, "ssim_min": 0.74, "coverage": 0.9,
+                             "splats": 3, "views": 2, "per_view": []}}
 
     monkeypatch.setattr("src.object_first.object_first", fake_object_first)
     monkeypatch.setattr("src.reconstruction_advisor.diagnose", lambda rec: {
@@ -55,11 +88,18 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
     })
     monkeypatch.setattr("src.sfm.IncrementalSfM", FakeSfM)
     monkeypatch.setattr("src.sfm.export_colmap", fake_export)
+    monkeypatch.setattr("src.splat_make.load_colmap", lambda path: FakeScene())
+    monkeypatch.setattr("src.splat_make.splats_from_export", fake_splats)
+    monkeypatch.setattr("src.splat_make.write_splat_ply", fake_write_splat)
+    monkeypatch.setattr("src.splat_eval.load_splats", fake_load_splats)
+    monkeypatch.setattr("src.splat_eval.score", fake_score)
+    monkeypatch.setattr("src.bench._camera_picture", lambda *args, **kwargs: None)
     work = tmp_path / "run"
     work.mkdir()
 
     result = bench.run_object_first(
-        {"images": "photos", "use_3d": True}, tmp_path, work, None, lambda *_: None
+        {"images": "photos", "use_3d": True, "splats": {"polish": 0, "width": 240}},
+        tmp_path, work, None, lambda *_: None
     )
     assert calls["object_first"][1]["use_3d"] is True
     assert calls["sfm_paths"] == FakeResult.paths
@@ -71,5 +111,9 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
     assert result["mask_iou"] is None
     assert result["reconstruction"]["registered"] == 2
     assert result["reconstruction"]["poor_images"] == 0
-    assert result["exports"]["colmap"] is False
+    assert result["exports"]["colmap"] is True
+    assert result["exports"]["gaussian_ply"] is True
+    assert result["exports"]["verified_round_trip"] is True
+    assert result["splats"]["held_out"] == 2
+    assert calls["splats"] is True
     assert result["advisor"]["diagnosis"] == "well_supported"
