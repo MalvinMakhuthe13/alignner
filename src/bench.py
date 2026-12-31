@@ -393,7 +393,7 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
     """Benchmark object-first multi-setup masking followed by a real SfM solve."""
     from .object_first import object_first
     from .sfm import IncrementalSfM, export_colmap
-    from .reconstruction_advisor import diagnose
+    from .reconstruction_advisor import diagnose, inspect_input_images
 
     imgs = _images(root / spec["images"])
     if len(imgs) < 2:
