@@ -2670,7 +2670,8 @@ class IncrementalSfM:
                 if not self._large_retry_allowed(paths, first):
                     if first is None:
                         raise err
-                    first.log.append("wide-angle retry skipped: large capture exceeds the bounded rescue frontier")
+                    if len(first.registered_views) < len(first.views):
+                        first.log.append("wide-angle retry skipped: large capture exceeds the bounded rescue frontier")
                     if report and first_end:
                         report(*first_end[-1])
                     return first
