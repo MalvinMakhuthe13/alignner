@@ -43,8 +43,27 @@ def issue_license(payload: dict, private_key) -> dict:
     body = dict(payload)
     body.setdefault("version", 1); body.setdefault("license_id", str(uuid.uuid4()))
     body.setdefault("issued_at", int(time.time())); body.setdefault("features", ["live_capture"])
-    if not isinstance(body.get("features"), list) or not body["features"]:
-        raise ValueError("A licence must contain at least one feature.")
+    if type(body.get("version")) is not int or body["version"] != 1:
+        raise ValueError("Unsupported licence version.")
+    customer = body.get("customer")
+    if not isinstance(customer, str) or not customer.strip():
+        raise ValueError("A licence must name a customer.")
+    features = body.get("features")
+    if (not isinstance(features, list) or not features
+            or any(not isinstance(x, str) or not x.strip() for x in features)
+            or len(set(features)) != len(features)):
+        raise ValueError("A licence must contain unique, non-empty feature names.")
+    for field in ("issued_at", "not_before", "expires_at"):
+        value = body.get(field)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                  or not __import__("math").isfinite(value)):
+            raise ValueError(f"Licence {field} must be a finite timestamp.")
+    if (body.get("issued_at") is not None and body.get("expires_at") is not None
+            and body["expires_at"] < body["issued_at"]):
+        raise ValueError("Licence expiry cannot precede its issue time.")
+    if (body.get("not_before") is not None and body.get("expires_at") is not None
+            and body["expires_at"] < body["not_before"]):
+        raise ValueError("Licence expiry cannot precede its activation time.")
     encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
     return {"payload": _b64(encoded), "signature": _b64(private_key.sign(encoded))}
 
@@ -62,23 +81,39 @@ def verify_license(token, *, feature: Optional[str] = None, now: Optional[float]
         key.verify(_unb64(token["signature"]), encoded)
     except InvalidSignature as exc:
         raise ValueError("Licence signature is invalid.") from exc
-    payload = json.loads(encoded)
-    if payload.get("version") != 1:
+    try:
+        payload = json.loads(encoded)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Licence payload is not valid JSON.") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Licence payload must be an object.")
+    if type(payload.get("version")) is not int or payload["version"] != 1:
         raise ValueError("Unsupported licence version.")
     features = payload.get("features")
-    if not isinstance(features, list) or not all(isinstance(x, str) for x in features):
+    if (not isinstance(features, list) or not features
+            or any(not isinstance(x, str) or not x.strip() for x in features)
+            or len(set(features)) != len(features)):
         raise ValueError("Licence features are invalid.")
     current = time.time() if now is None else float(now)
     issued, expires, not_before = payload.get("issued_at"), payload.get("expires_at"), payload.get("not_before")
-    if issued is not None and (not isinstance(issued, (int, float)) or issued > current + 300):
+    for field, value in (("issued_at", issued), ("expires_at", expires), ("not_before", not_before)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                  or not __import__("math").isfinite(value)):
+            raise ValueError(f"Licence {field} is invalid.")
+    if issued is not None and issued > current + 300:
         raise ValueError("Licence issue time is invalid.")
-    if not_before is not None and (not isinstance(not_before, (int, float)) or current < not_before):
+    if not_before is not None and current < not_before:
         raise ValueError("Licence is not active yet.")
-    if expires is not None and (not isinstance(expires, (int, float)) or current > expires):
+    if expires is not None and current > expires:
         raise ValueError("Licence has expired or has an invalid expiry.")
+    if issued is not None and expires is not None and expires < issued:
+        raise ValueError("Licence expiry precedes its issue time.")
+    if not_before is not None and expires is not None and expires < not_before:
+        raise ValueError("Licence expiry precedes its activation time.")
     if feature and feature not in features and "*" not in features:
         raise ValueError(f"Licence does not include the {feature!r} feature.")
-    if not payload.get("license_id") or not payload.get("customer"):
+    if (not isinstance(payload.get("license_id"), str) or not payload["license_id"].strip()
+            or not isinstance(payload.get("customer"), str) or not payload["customer"].strip()):
         raise ValueError("Licence is missing its customer or licence ID.")
     return payload
 
