@@ -137,3 +137,18 @@ diagnostics beside the summary; a scalar score cannot certify a beautiful recons
 
 The gate is deliberately read-only. It does not alter photos, camera poses, point clouds,
 splats or masks. It does not include FUMOCA editing functionality.
+
+
+## Decision-neutral SfM traces
+
+With a diagnostics directory enabled, each run writes:
+
+- `registration_attempts.jsonl`: every candidate camera considered, correspondence count,
+  threshold skips, PnP attempts, inlier/fit ratios, cross-check contradictions, acceptance,
+  and termination reason.
+- `bundle_adjustment.jsonl`: stage and invocation metadata, 4×4 observation grids, track
+  length distribution, initial and final residual statistics, each LM step's acceptance,
+  damping and parameter displacement, and sparse-BA summaries.
+
+These traces are observational: registration decisions, solver steps and stopping conditions
+remain unchanged. Diagnostic write failures are logged but do not interrupt reconstruction.

@@ -182,6 +182,15 @@ python -m pytest -q tests/test_ffmpeg_tools.py   # frames, cuts and clips, with 
 python -m pytest -q tests/test_video_splat.py    # video to a cleaned splat, Stop keeps Brush's last save
 ```
 
+## Diagnostics and benchmark artifacts
+
+When a diagnostics directory is supplied to the reconstruction engine, Alignner writes
+`registration_attempts.jsonl` (candidate correspondences, PnP outcomes and placement reasons),
+`bundle_adjustment.jsonl` (initial/final reprojection statistics and accepted/rejected LM
+steps), plus track and stage snapshots. Diagnostic I/O is best-effort and must not change
+camera placement or bundle-adjustment decisions. Use the traces to explain failures before
+changing registration or optimization thresholds.
+
 ## Current limitations
 
 - Runs on the CPU in Python: a few minutes for ~50 photos at 8000 features; large sets (500+) are slow
