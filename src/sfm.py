@@ -46,6 +46,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from . import cpu_threads
 from .track_diagnostics import TrackDiagnostics
 from .registration_diagnostics import RegistrationTrace
+from .ba_diagnostics import BundleAdjustmentTrace
 from .track_index import TrackIndex, kps_of, xyz_of
 from . import ignore
 from .mem_trim import trim_memory
@@ -372,12 +373,25 @@ class IncrementalSfM:
         self._registration_invocation_count = 0
         self._registration_run_count = 0
         self._registration_last_termination_reason = None
+        self._ba_trace = None
+        self._ba_invocation_count = 0
+        self._ba_stage = "unspecified"
         # photos from different cameras / crops / zooms (web images, video frames from
         # several sources): every photo gets its own lens instead of sharing one by size
         self.per_image_lens = per_image_lens
         self.local_contrast = local_contrast   # find features in the shadows too
         self.settle = True                     # and pull what it joined on tight
         self.rescue = rescue                   # go back for photos the first pass couldn't place
+
+    def _ba_trace_call(self, method: str, *args, **kwargs):
+        """Diagnostics are best-effort and must never affect reconstruction."""
+        trace = self._ba_trace
+        if trace is None:
+            return
+        try:
+            getattr(trace, method)(*args, **kwargs)
+        except Exception:
+            logger.warning("BA trace %s failed", method, exc_info=True)
 
     # -- helpers ------------------------------------------------------------
     def _p(self, frac: float, msg: str):
@@ -2317,6 +2331,8 @@ class IncrementalSfM:
                       fix_first: Optional[List[int]] = None, fix_scale_view: Optional[int] = None,
                       refine_intrinsics: bool = True, max_nfev: int = 60,
                       max_points: Optional[int] = None, tol: float = 1e-3, delta: float = 3.0) -> float:
+        self._ba_invocation_count += 1
+        ba_id = self._ba_invocation_count
         reg = [v for v in views if v.registered]
         if view_ids is not None:
             free_views = [views[i] for i in view_ids if views[i].registered]
@@ -2337,12 +2353,24 @@ class IncrementalSfM:
         if not pts:
             if self._diagnostics is not None:
                 self._diagnostics.bundle_adjust_event(0, 0.0)
+            self._ba_trace_call("skip", ba_id, stage=self._ba_stage,
+                                reason="no_optimizable_points", registered_views=len(reg),
+                                free_views=len(free_views), view_ids=view_ids,
+                                refine_intrinsics=refine_intrinsics)
             return 0.0
+        point_count_before_cap = len(pts)
+        point_cap_applied = bool(max_points and point_count_before_cap > max_points)
         if max_points and len(pts) > max_points:
             # local refinement: the best-constrained points (longest tracks) pin
             # the poses just as well; the rest are re-triangulated afterwards
             pts.sort(key=lambda t: -len(t.obs))
             pts = pts[:max_points]
+        self._ba_trace_call(
+            "begin", invocation_id=ba_id, stage=self._ba_stage,
+            registered_views=reg, free_views=free_views, fixed_view_ids=fixed,
+            points=pts, views=views, cams=cams, max_points=max_points,
+            point_cap_applied=point_cap_applied, view_ids=view_ids,
+            refine_intrinsics=refine_intrinsics)
         if self._scale is not None and len(free_views) >= 24:
             from .sparse_ba import sparse_bundle_adjust
             budget = self._scale.ba_obs
@@ -2355,6 +2383,10 @@ class IncrementalSfM:
                                              track_limit=self._scale.ba_track, family=fam)
             if left and view_ids is None:
                 self.triangulate(cams, views, left, only_new=False)
+            self._ba_trace_call("sparse_finish", ba_id, stage=self._ba_stage,
+                                rms=float(rms), points=len(pts),
+                                observations=sum(len(t.obs) for t in pts),
+                                remaining_points=len(left))
             return rms
         rest: List[Track] = []
         n_obs = sum(len(t.obs) for t in pts)
@@ -2541,9 +2573,10 @@ class IncrementalSfM:
         sr, sj, sc = scale_term(poses, intr)
         cost += sc or 0.0
         before = float(np.sqrt(np.mean(res ** 2)))
+        self._ba_trace_call("initial", ba_id, res, cost, intr, cams, cam_ids)
         lam = 1e-3
         iters = max(3, max_nfev // 2)
-        for _ in range(iters):
+        for iteration_index in range(iters):
             # ---- normal equations with the Schur complement on points
             wJc = Jc * w[:, None, None]
             wJp = Jp * w[:, None, None]
@@ -2601,7 +2634,17 @@ class IncrementalSfM:
             w_n, cost_n = robust(res_n)
             sr_n, _, sc_n = scale_term(np_poses, np_intr)
             cost_n += sc_n or 0.0
-            if cost_n < cost:
+            accepted = bool(cost_n < cost)
+            lam_after = max(lam / 3, 1e-9) if accepted else lam * 5
+            self._ba_trace_call(
+                "iteration", ba_id, iteration=iteration_index, accepted=accepted,
+                lam_before=lam, lam_after=lam_after, residual=res_n,
+                robust_cost=float(cost_n), previous_robust_cost=float(cost),
+                proposed_pose_step=dc[:6 * nv], proposed_intrinsics_step=dc[6 * nv:],
+                proposed_point_step=dp, current_poses=poses, proposed_poses=np_poses,
+                current_intrinsics=intr, proposed_intrinsics=np_intr,
+                current_points=X, proposed_points=np_X, cameras=cams, camera_ids=cam_ids)
+            if accepted:
                 rel = (cost - cost_n) / max(cost, 1e-12)
                 poses, intr, X, cost = np_poses, np_intr, np_X, cost_n
                 lam = max(lam / 3, 1e-9)
@@ -2626,6 +2669,7 @@ class IncrementalSfM:
         for pi, t in enumerate(pts):
             t.xyz = X[pi].copy()
         after = float(np.sqrt(np.mean(res ** 2)))
+        self._ba_trace_call("finish", ba_id, res, cost, intr, cams, cam_ids, before, after)
         if rest:
             self.triangulate(cams, views, rest, only_new=False)
         logger.info(f"BA: {nv} views, {npt} points, {nc} cams, rms {before:.2f} → {after:.2f}px f={[round(cams[c].f) for c in cam_ids]} k={[round(cams[c].k,4) for c in cam_ids]}")
@@ -2945,9 +2989,15 @@ class IncrementalSfM:
             self._registration_trace = RegistrationTrace(
                 diagnostics_path / "registration_attempts.jsonl",
                 run_pass=self._registration_run_count)
+            try:
+                self._ba_trace = BundleAdjustmentTrace(diagnostics_path / "bundle_adjustment.jsonl")
+            except Exception as exc:
+                self._ba_trace = None
+                logger.warning("Bundle-adjustment diagnostics unavailable: %s", exc)
         else:
             self._diagnostics = None
             self._registration_trace = None
+            self._ba_trace = None
         cams, views = self.extract(paths)
         trim_memory()                            # freed decode and SIFT buffers back to the OS
         if len(views) < 2:
