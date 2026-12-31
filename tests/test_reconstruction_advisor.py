@@ -141,3 +141,10 @@ def test_full_azimuth_horizontal_orbit_recommends_missing_elevation():
     assert result["next_photo_direction"] is not None
     assert result["next_photo_direction"]["elevation_deg"] < -10.0
     assert any("Capture another overlapping view" in item for item in result["recommendations"])
+
+
+def test_angular_coverage_is_rotation_invariant_at_sector_boundaries():
+    for offset in (0.0, 7.5, 14.9, 22.5):
+        angles = [(a + offset) % 360.0 for a in range(0, 360, 30)]
+        result = diagnose(_reconstruction(angles))
+        assert result["angular_coverage"] == 1.0, (offset, result["angular_coverage"])

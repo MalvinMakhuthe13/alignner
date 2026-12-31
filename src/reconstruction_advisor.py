@@ -19,6 +19,32 @@ def _unit(v):
     return np.asarray(v, dtype=np.float64) / n if n > 1e-12 else np.zeros(3)
 
 
+def _best_azimuth_bins(angles, sectors: int = 12):
+    """Choose a rotation-invariant sector origin, avoiding arbitrary bin-edge losses."""
+    width = 360.0 / sectors
+    values = np.asarray(angles, dtype=np.float64)
+    values = values[np.isfinite(values)] % 360.0
+    if not len(values):
+        return set(), [0] * sectors, 0.0
+    best_score = None
+    best_bins, best_counts, best_phase = set(), [0] * sectors, 0.0
+    # The sector origin is arbitrary. Search one sector at sub-degree resolution
+    # and prefer the phase that maximizes occupied sectors, then edge clearance.
+    for phase in np.linspace(0.0, width, 361, endpoint=False):
+        relative = (values - phase) % 360.0
+        bins = np.floor(relative / width).astype(np.int64) % sectors
+        counts = np.bincount(bins, minlength=sectors)
+        within = relative % width
+        margin = float(np.min(np.minimum(within, width - within)))
+        score = (int(np.count_nonzero(counts)), margin, -float(np.std(counts)))
+        if best_score is None or score > best_score:
+            best_score = score
+            best_bins = set(int(x) for x in np.flatnonzero(counts))
+            best_counts = counts.tolist()
+            best_phase = float(phase)
+    return best_bins, best_counts, best_phase
+
+
 def _largest_azimuth_gap(occupied, counts):
     missing = set(range(12)) - set(occupied)
     if not missing:
@@ -147,7 +173,7 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     ref = np.array([1.0, 0.0, 0.0]) if abs(up[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
     axis = _unit(np.cross(up, ref))
     side = _unit(np.cross(up, axis))
-    az_bins, el_bins, az_counts = set(), set(), [0] * 12
+    azimuths, el_bins = [], set()
     for v in registered:
         direction = camera_center(v) - centre
         length = float(np.linalg.norm(direction))
@@ -155,19 +181,22 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
             continue
         az = math.degrees(math.atan2(float(direction @ side), float(direction @ axis))) % 360.0
         el = math.degrees(math.asin(float(np.clip(direction @ up / length, -1.0, 1.0))))
-        az_bin = int(((az + 15.0) % 360.0) // 30.0)
+        azimuths.append(az)
         el_bin = int(np.clip(np.digitize(el, [-10.0, 25.0, 55.0]), 0, 3))
-        az_bins.add(az_bin); el_bins.add(el_bin); az_counts[az_bin] += 1
+        el_bins.add(el_bin)
+    az_bins, az_counts, az_phase = _best_azimuth_bins(azimuths)
     angular_coverage = len(az_bins) / 12.0
     elevation_coverage = len(el_bins) / 4.0
     coverage_score = 0.8 * angular_coverage + 0.2 * elevation_coverage
     next_az = _largest_azimuth_gap(az_bins, az_counts)
+    if next_az is not None:
+        next_az = (next_az + az_phase) % 360.0
     if next_az is None and n_registered:
         # When every azimuth sector is occupied, a horizontal orbit can still
         # leave the top or underside completely unseen. Point toward the least
         # represented azimuth so the missing elevation band remains actionable.
         least_covered = min(range(12), key=lambda idx: (az_counts[idx], idx))
-        next_az = float((least_covered + 0.5) * 30.0)
+        next_az = float((az_phase + (least_covered + 0.5) * 30.0) % 360.0)
     elevation_counts = [0] * 4
     for v in registered:
         direction = camera_center(v) - centre

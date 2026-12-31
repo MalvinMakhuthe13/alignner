@@ -15,6 +15,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.rescue import odd_camera_ids, strong_pair_limits  # noqa: E402
+from src.rescue_parts import _contradiction_degree  # noqa: E402
 from src.sfm import IncrementalSfM, Track, View, camera_center  # noqa: E402
 from tests.synthetic_scene import look_at, render  # noqa: E402
 from tests import synthetic_scene as S  # noqa: E402
@@ -127,3 +128,12 @@ def test_lowtexture_orbit_does_not_keep_a_misplaced_camera():
         assert pct.max() < 5.0, pct
         assert len(kept) >= 23
         assert any("warning:" in line and "pairs were verified" in line for line in rec.log), rec.log
+
+
+def test_recheck_prioritizes_a_camera_with_multiple_independent_contradictions():
+    bad_pairs = [(6, 7), (7, 8)]
+    degree = _contradiction_degree(bad_pairs)
+    hold = {6: 100, 7: 300, 8: 110}
+    first_pair = bad_pairs[0]
+    priority = sorted(first_pair, key=lambda view_id: (-degree[view_id], hold[view_id]))
+    assert priority[0] == 7

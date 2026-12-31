@@ -14,6 +14,15 @@ from .cross_check import ENOUGH
 from .join_parts import Surface, fit_parts, move_camera, place_pooled
 
 
+def _contradiction_degree(bad_pairs):
+    """Count how many independent strong-pair contradictions implicate each camera."""
+    degree = {}
+    for pair in bad_pairs:
+        for view_id in pair:
+            degree[view_id] = degree.get(view_id, 0) + 1
+    return degree
+
+
 class PooledStages:
     # -- one photo against all its neighbours at once
     ANCHORS = 14             # placed photos whose matches are pooled: the ones that look most alike
@@ -254,8 +263,10 @@ class PooledStages:
             bad = [p for p in sorted(strong, key=lambda q: -len(strong[q][0]))
                    if all(views[u].registered for u in p) and off(p) >= 0.6]
             # each photo is moved once at most, so this comes to an end
-            p, free = next(((p, f) for p in bad if (f := [u for u in sorted(p, key=lambda v: hold.get(v, 0))
-                                                         if u in ids and u not in seen])), (None, []))
+            degree = _contradiction_degree(bad)
+            p, free = next(((p, f) for p in bad if (f := [
+                u for u in sorted(p, key=lambda v: (-degree.get(v, 0), hold.get(v, 0)))
+                if u in ids and u not in seen])), (None, []))
             if p is None:
                 break
             done = next((u for u in free if stand(u)), None)     # the weaker one first, then the other
