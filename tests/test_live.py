@@ -457,3 +457,33 @@ def test_phone_app_keeps_rejected_uploads_and_will_not_finish_early(monkeypatch,
             srv.stop()
             web.shutdown()
             cs.APP_ORIGIN, cs.APP_URL, cs.MAX_UPLOAD = old_origin, old_url, old_limit
+
+
+def test_capture_server_upload_ids_remain_idempotent_after_restart(tmp_path):
+    paths, _, _ = make_scene(str(tmp_path / "img"), n=2)
+    folder = tmp_path / "live"
+    payload = Path(paths[0]).read_bytes()
+    photo_id = "capture-retry-0001"
+
+    first = CaptureServer(LiveCapture(str(folder)), host="127.0.0.1", https=False).start()
+    try:
+        url = f"http://127.0.0.1:{first.port}/upload?t={first.token}&mode=outside&id={photo_id}"
+        request = urllib.request.Request(url, data=payload, method="POST")
+        with urllib.request.urlopen(request) as response:
+            first_result = json.loads(response.read())
+        assert first_result["index"] == 0
+        assert (folder / "capture_upload_ids.json").is_file()
+    finally:
+        first.stop()
+
+    resumed = CaptureServer(LiveCapture(str(folder)), host="127.0.0.1", https=False).start()
+    try:
+        url = f"http://127.0.0.1:{resumed.port}/upload?t={resumed.token}&mode=outside&id={photo_id}"
+        request = urllib.request.Request(url, data=payload, method="POST")
+        with urllib.request.urlopen(request) as response:
+            retry_result = json.loads(response.read())
+        assert retry_result["duplicate"] is True
+        assert retry_result["index"] == 0
+        assert len(resumed.session.shots) == 1
+    finally:
+        resumed.stop()
