@@ -253,14 +253,20 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
                     sc = score(load_colmap(str(out)), {"alignner": str(ply)},
                                width=int(sp_opts.get("width", 480)),
                                save_dir=str(work / "pictures"))["alignner"]
-                    res["splats"] = {
-                        "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
-                        "psnr_covered": round(sc["psnr_covered"], 2),
-                        "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
-                        "coverage": round(sc["coverage"], 4), "count": sc["splats"],
-                        "held_out": sc["views"], "seconds": round(time.time() - t1, 1),
-                    }
-                    res["splats_per_view"] = sc.get("per_view", [])
+                    if int(sc.get("views", 0)) < 2:
+                        res["splats_error"] = (
+                            f"Only {int(sc.get('views', 0))} actually scored held-out view(s); "
+                            "at least 2 are required for acceptance."
+                        )
+                    else:
+                        res["splats"] = {
+                            "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
+                            "psnr_covered": round(sc["psnr_covered"], 2),
+                            "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
+                            "coverage": round(sc["coverage"], 4), "count": sc["splats"],
+                            "held_out": sc["views"], "seconds": round(time.time() - t1, 1),
+                        }
+                        res["splats_per_view"] = sc.get("per_view", [])
                 except Exception as exc:  # noqa: BLE001 — export remains valid even if scoring dependencies fail
                     res["splats_error"] = f"held-out scoring failed: {type(exc).__name__}: {exc}"
         finally:
@@ -549,14 +555,20 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
                     sc = score(load_colmap(str(out)), {"alignner": str(ply)},
                                width=int(sp_opts.get("width", 480)),
                                save_dir=str(work / "pictures"))["alignner"]
-                    res["splats"] = {
-                        "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
-                        "psnr_covered": round(sc["psnr_covered"], 2),
-                        "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
-                        "coverage": round(sc["coverage"], 4), "count": sc["splats"],
-                        "held_out": sc["views"], "seconds": round(time.time() - t0, 1),
-                    }
-                    res["splats_per_view"] = sc.get("per_view", [])
+                    if int(sc.get("views", 0)) < 2:
+                        res["splats_error"] = (
+                            f"Only {int(sc.get('views', 0))} actually scored held-out view(s); "
+                            "at least 2 are required for acceptance."
+                        )
+                    else:
+                        res["splats"] = {
+                            "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
+                            "psnr_covered": round(sc["psnr_covered"], 2),
+                            "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
+                            "coverage": round(sc["coverage"], 4), "count": sc["splats"],
+                            "held_out": sc["views"], "seconds": round(time.time() - t0, 1),
+                        }
+                        res["splats_per_view"] = sc.get("per_view", [])
                 except Exception as exc:  # noqa: BLE001 — export remains valid even if scoring dependencies fail
                     res["splats_error"] = f"held-out scoring failed: {type(exc).__name__}: {exc}"
         finally:
