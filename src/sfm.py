@@ -596,8 +596,17 @@ class IncrementalSfM:
         from .cpu_threads import WorkerPool as ThreadPoolExecutor
         cameras: Dict[Tuple, Camera] = {}
         views: List[View] = []
-        # photos in parallel (OpenCV releases the GIL); results and progress in order, on this thread
-        workers = max(1, min(6, (os.cpu_count() or 2)))
+        # Photos in parallel (OpenCV releases the GIL); results and progress in order,
+        # on this thread. Large captures use a RAM-aware cap: each SIFT worker holds
+        # decoded pixels, detector buffers and descriptors at once. Six concurrent
+        # extractions can exhaust a 16 GB desktop before matching even starts.
+        cpus = max(1, os.cpu_count() or 2)
+        workers = max(1, min(6, cpus))
+        if len(paths) >= 100:
+            from .room import free_gb
+            available = free_gb()
+            memory_workers = 1 if available < 8.0 else 2 if available < 10.0 else 3
+            workers = max(1, min(workers, memory_workers))
         results = []
         # The wide-angle retry only redoes the photos the first try left out (and their
         # neighbours); every other photo keeps the features it already has.
