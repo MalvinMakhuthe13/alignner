@@ -429,6 +429,7 @@ def test_phone_app_keeps_rejected_uploads_and_will_not_finish_early(monkeypatch,
                 assert not srv.session.finished
 
                 cs.MAX_UPLOAD = old_limit
+                page.click("#more")
                 page.click("#mSession")
                 page.click("#sRetry")
                 deadline = time.time() + 25
