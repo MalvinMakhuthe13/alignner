@@ -1,7 +1,8 @@
-"""Evidence-based, non-destructive acceptance checks for reconstruction outputs.
+"""Evidence-based, non-destructive acceptance checks for Alignner's six workstreams.
 
-This evaluates Alignner's creation pipeline only. It never edits, cleans, repairs or
-rewrites a reconstruction or Gaussian splat. Missing evidence remains unknown.
+Export interoperability is checked across the workstreams. This evaluates Alignner's
+creation pipeline only; it never edits, cleans, repairs or rewrites a reconstruction or
+Gaussian splat. Missing evidence remains unknown.
 """
 from __future__ import annotations
 
@@ -75,7 +76,7 @@ def _check(pillar: str, measurements: dict, failures: Iterable[str],
 
 
 def evaluate_evidence(evidence: dict) -> dict:
-    """Evaluate seven creation pillars from measured JSON evidence.
+    """Evaluate six Alignner workstreams plus cross-cutting export evidence.
 
     Sections: reconstruction, splat, object_centric, live_capture, performance,
     exports and advanced. Thresholds are conservative guardrails, not competitor claims.
