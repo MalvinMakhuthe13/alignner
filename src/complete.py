@@ -475,12 +475,10 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
     out.parent.mkdir(parents=True, exist_ok=True)
     stage = out.with_name(f".{out.name}.staging")
     backup = out.with_name(f".{out.name}.backup")
-    # Recover only an unambiguous interrupted move. Never delete a pre-existing
-    # staging or backup directory: it may contain user data from another process.
+    # Never overwrite, delete or auto-restore an unmarked staging/backup folder:
+    # it may contain user data from another process or an interrupted transaction.
     if backup.exists():
-        if out.exists():
-            raise FileExistsError(f"Existing completion backup needs inspection: {backup}")
-        backup.replace(out)
+        raise FileExistsError(f"Existing completion backup needs inspection: {backup}")
     if stage.exists():
         raise FileExistsError(f"Existing completion staging folder needs inspection: {stage}")
     (stage / "images").mkdir(parents=True)

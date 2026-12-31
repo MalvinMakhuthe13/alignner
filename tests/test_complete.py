@@ -281,3 +281,16 @@ def test_mirror_fill_never_deletes_preexisting_stage_or_backup_data(tmp_path):
     with np.testing.assert_raises_regex(FileExistsError, "Existing completion staging"):
         fill_hidden_side(str(root), str(out))
     assert (stage / "keep.txt").read_text() == "staged user data"
+
+
+def test_mirror_fill_does_not_auto_restore_unmarked_backup_folder(tmp_path):
+    backup = tmp_path / ".out.backup"
+    backup.mkdir()
+    (backup / "keep.txt").write_text("unmarked data")
+    root = _folder(str(tmp_path), _car(np.random.default_rng(22), 1200),
+                   np.full((1200, 3), 150, np.uint8), _half_orbit())
+    out = tmp_path / "out"
+    with np.testing.assert_raises_regex(FileExistsError, "Existing completion backup"):
+        fill_hidden_side(str(root), str(out))
+    assert not out.exists()
+    assert (backup / "keep.txt").read_text() == "unmarked data"
