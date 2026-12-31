@@ -38,7 +38,7 @@ def test_mirrored_camera_sees_the_mirrored_world_as_the_flipped_photo():
     mv = mirror_view(v, n, d, "mirror_a.png")
     assert abs(np.linalg.det(mv.R) - 1) < 1e-9, "a proper rotation"
     uv = _proj(v, X); uv2 = _proj(mv, reflect_points(X, n, d))
-    assert np.allclose(uv2[:, 0], v.w - uv[:, 0], atol=1e-6), "x flips: u' = W - u"
+    assert np.allclose(uv2[:, 0], (v.w - 1) - uv[:, 0], atol=1e-6), "x flips about the pixel centre: u' = W - 1 - u"
     assert np.allclose(uv2[:, 1], uv[:, 1], atol=1e-6), "y unchanged"
 
 
