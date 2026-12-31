@@ -2836,6 +2836,32 @@ with t_inspect:
         st.dataframe(rows, hide_index=True, height=320, **FULL)
         st.caption("Coverage = how much of the frame has matched points. Low coverage or high error images are the first to re-shoot or leave out.")
 
+        from src.reconstruction_advisor import diagnose
+        advisor_hit = ss.get("_reconstruction_advisor")
+        if not advisor_hit or advisor_hit[0] != _rec_key(rec):
+            advisor_hit = (_rec_key(rec), diagnose(rec))
+            ss["_reconstruction_advisor"] = advisor_hit
+        advisor = advisor_hit[1]
+        st.subheader("Reconstruction intelligence")
+        a1, a2 = st.columns(2)
+        a1.metric("Evidence confidence", f"{advisor['confidence']:.0f}/100")
+        a2.metric("Angular coverage", f"{advisor['angular_coverage'] * 100:.0f}%")
+        st.caption("Confidence is an evidence heuristic, not a probability or a guarantee of accuracy.")
+        labels = {
+            "insufficient_evidence": "Not enough evidence yet",
+            "missing_visual_information": "Missing viewing information",
+            "camera_pose_or_track_risk": "Camera pose or track risk",
+            "geometry_underconstrained": "Geometry is underconstrained",
+            "well_supported": "No major evidence gap detected",
+        }
+        st.write(f"**Finding:** {labels.get(advisor['diagnosis'], advisor['diagnosis'])}")
+        direction = advisor.get("next_photo_direction")
+        if direction:
+            st.info(f"Next useful capture direction: approximately {direction['azimuth_deg']:.0f}° azimuth, "
+                    f"{direction['elevation_deg']:.0f}° elevation.")
+        for advice in advisor["recommendations"]:
+            st.markdown(f"- {advice}")
+
         st.subheader("✨ Quick client preview")
         st.caption("A fast spin-around preview of this alignment to show a client (a few minutes on the CPU; uses "
                    "the dense cloud from ④ Scene if you built one). The full-quality model still comes from "

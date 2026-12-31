@@ -1,0 +1,213 @@
+"""Evidence-based post-alignment diagnosis and next-capture guidance.
+
+The scores are heuristics, not probabilities. The module deliberately separates
+missing viewing information from weak 3D support and camera-pose risk.
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .sfm import camera_center, project
+
+
+def _unit(v):
+    n = float(np.linalg.norm(v))
+    return np.asarray(v, dtype=np.float64) / n if n > 1e-12 else np.zeros(3)
+
+
+def _largest_azimuth_gap(occupied, counts):
+    missing = set(range(12)) - set(occupied)
+    if not missing:
+        return None
+    runs = []
+    for start in missing:
+        if (start - 1) % 12 in missing:
+            continue
+        length, k = 0, start
+        while k in missing and length < 12:
+            length += 1
+            k = (k + 1) % 12
+        runs.append((length, start))
+    if not runs:
+        return None
+    length, start = max(runs, key=lambda x: (x[0], -counts[x[1]]))
+    middle = (start + (length - 1) / 2.0) % 12
+    return float((middle + 0.5) * 30.0 % 360.0)
+
+
+def diagnose(rec, *, max_tracks_per_view: int = 12000) -> dict:
+    """Return camera/track evidence, likely evidence gap, and a useful next photo direction."""
+    views = list(rec.views)
+    registered = [v for v in views if v.registered]
+    points = list(rec.points)
+    n_images = len(views)
+    n_registered = len(registered)
+    unregistered = [Path(v.path).name for v in views if not v.registered]
+    if points:
+        xyz_all = np.asarray([t.xyz for t in points], dtype=np.float64)
+        centre = np.median(xyz_all, axis=0)
+        mean_track_length = float(np.mean([len(t.obs) for t in points]))
+    else:
+        xyz_all = np.empty((0, 3), dtype=np.float64)
+        centre = np.zeros(3, dtype=np.float64)
+        mean_track_length = 0.0
+
+    # Object-relative azimuth/elevation coverage. Use camera image-up to avoid
+    # assuming that a scan is aligned to a particular world axis.
+    ups = []
+    rotations = {}
+    for v in registered:
+        R, _ = cv2.Rodrigues(np.asarray(v.rvec, dtype=np.float64))
+        rotations[v.id] = R
+        ups.append(-R[1])
+    up = _unit(np.mean(ups, axis=0)) if ups else np.array([0.0, 1.0, 0.0])
+    if np.linalg.norm(up) < 1e-8:
+        up = np.array([0.0, 1.0, 0.0])
+    ref = np.array([1.0, 0.0, 0.0]) if abs(up[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+    axis = _unit(np.cross(up, ref))
+    side = _unit(np.cross(up, axis))
+    az_bins, el_bins, az_counts = set(), set(), [0] * 12
+    for v in registered:
+        direction = camera_center(v) - centre
+        length = float(np.linalg.norm(direction))
+        if length < 1e-9:
+            continue
+        az = math.degrees(math.atan2(float(direction @ side), float(direction @ axis))) % 360.0
+        el = math.degrees(math.asin(float(np.clip(direction @ up / length, -1.0, 1.0))))
+        az_bin = min(11, int(az // 30.0))
+        el_bin = int(np.clip(np.digitize(el, [-10.0, 25.0, 55.0]), 0, 3))
+        az_bins.add(az_bin); el_bins.add(el_bin); az_counts[az_bin] += 1
+    angular_coverage = len(az_bins) / 12.0
+    elevation_coverage = len(el_bins) / 4.0
+    coverage_score = 0.8 * angular_coverage + 0.2 * elevation_coverage
+    next_az = _largest_azimuth_gap(az_bins, az_counts)
+    elevation_counts = [0] * 4
+    for v in registered:
+        direction = camera_center(v) - centre
+        length = float(np.linalg.norm(direction))
+        if length:
+            el = math.degrees(math.asin(float(np.clip(direction @ up / length, -1.0, 1.0))))
+            elevation_counts[int(np.clip(np.digitize(el, [-10.0, 25.0, 55.0]), 0, 3))] += 1
+    band_edges = [(-90.0, -10.0), (-10.0, 25.0), (25.0, 55.0), (55.0, 90.0)]
+    least_band = min(range(4), key=lambda i: (elevation_counts[i], i))
+    next_el = sum(band_edges[least_band]) / 2.0 if n_registered else 0.0
+    next_direction = ({"azimuth_deg": round(next_az, 1), "elevation_deg": round(next_el, 1)}
+                      if next_az is not None else None)
+
+    observations = {v.id: [] for v in views}
+    for track in points:
+        for vid, kp in track.obs.items():
+            if vid in observations:
+                observations[vid].append((track, int(kp)))
+
+    per_view, all_errors, pose_suspects = [], [], []
+    frame_coverages, supported = [], 0
+    for v in views:
+        cam = rec.cameras[v.camera_id]
+        matched = observations.get(v.id, [])
+        supported += len(matched)
+        feature_count = len(v.keypoints)
+        kp_ids = np.asarray([kp for _, kp in matched], dtype=np.int64)
+        frame_coverage = 0.0
+        if len(kp_ids) and feature_count:
+            xy = v.keypoints[kp_ids]
+            gx = np.clip((xy[:, 0] / max(1, cam.width) * 4).astype(int), 0, 3)
+            gy = np.clip((xy[:, 1] / max(1, cam.height) * 4).astype(int), 0, 3)
+            frame_coverage = len(set((gy * 4 + gx).tolist())) / 16.0
+        frame_coverages.append(frame_coverage)
+        errors = np.empty(0, dtype=np.float64)
+        if v.registered and matched:
+            chosen = matched[:max_tracks_per_view]
+            X = np.asarray([t.xyz for t, _ in chosen], dtype=np.float64)
+            kps = np.asarray([kp for _, kp in chosen], dtype=np.int64)
+            try:
+                px, depth = project(cam, v.rvec, v.tvec, X)
+                err = np.linalg.norm(px - v.keypoints[kps], axis=1)
+                errors = err[np.isfinite(err) & (depth > 0)]
+                if len(errors):
+                    all_errors.extend(errors.tolist())
+            except (ValueError, FloatingPointError, cv2.error):
+                errors = np.empty(0, dtype=np.float64)
+        median_error = float(np.median(errors)) if len(errors) else None
+        p90_error = float(np.percentile(errors, 90)) if len(errors) else None
+        suspect = bool(v.registered and len(matched) >= 20 and median_error is not None
+                       and median_error > 3.0 and p90_error is not None and p90_error > 6.0)
+        if suspect:
+            pose_suspects.append({"image": Path(v.path).name, "median_error_px": round(median_error, 3),
+                                  "p90_error_px": round(p90_error, 3), "tracks": len(matched)})
+        per_view.append({
+            "image": Path(v.path).name, "registered": bool(v.registered),
+            "features": feature_count, "tracks": len(matched),
+            "frame_coverage": round(frame_coverage, 4),
+            "median_error_px": None if median_error is None else round(median_error, 3),
+            "p90_error_px": None if p90_error is None else round(p90_error, 3),
+            "pose_suspect": suspect,
+        })
+
+    median_reprojection = float(np.median(all_errors)) if all_errors else None
+    points_per_view = len(points) / max(1, n_registered)
+    registration_rate = n_registered / max(1, n_images)
+    if n_registered < 3 or len(points) < 20:
+        diagnosis = "insufficient_evidence"
+        evidence_gap = "insufficient_evidence"
+    elif coverage_score < 0.48:
+        diagnosis = "missing_visual_information"
+        evidence_gap = "visual_information_missing"
+    elif pose_suspects:
+        diagnosis = "camera_pose_or_track_risk"
+        evidence_gap = "camera_pose_or_track_risk"
+    elif mean_track_length < 2.5 or points_per_view < 40:
+        diagnosis = "geometry_underconstrained"
+        evidence_gap = "geometry_underconstrained"
+    else:
+        diagnosis = "well_supported"
+        evidence_gap = "no_obvious_gap"
+
+    confidence = 0.0
+    if n_registered >= 3 and points:
+        coverage_term = min(1.0, coverage_score / 0.75)
+        track_term = min(1.0, mean_track_length / 4.0)
+        density_term = min(1.0, points_per_view / 100.0)
+        sample_term = min(1.0, n_registered / 8.0)
+        confidence = 100.0 * (0.35 * coverage_term + 0.25 * track_term
+                              + 0.20 * density_term + 0.20 * sample_term)
+
+    recommendations = []
+    if next_direction is not None and coverage_score < 0.85:
+        recommendations.append(
+            f"Capture another overlapping view near azimuth {next_direction['azimuth_deg']:.0f}° "
+            f"and elevation {next_direction['elevation_deg']:.0f}°."
+        )
+    if unregistered:
+        recommendations.append(f"Review {len(unregistered)} unregistered photo(s); do not force them into the model.")
+    if pose_suspects:
+        recommendations.append("Inspect the flagged camera poses and their supporting tracks before exporting.")
+    if mean_track_length and mean_track_length < 3.0:
+        recommendations.append("Increase overlap between views so surface points are supported by more cameras.")
+    if diagnosis == "geometry_underconstrained":
+        recommendations.append("Add closer, well-lit views of the weakly supported surfaces; angular coverage alone is not enough.")
+    if diagnosis == "insufficient_evidence":
+        recommendations.append("Capture more overlapping views; this reconstruction does not yet contain enough evidence for a reliable diagnosis.")
+    if not recommendations:
+        recommendations.append("No major evidence gap was detected. Inspect the splat and held-out views before accepting the result.")
+
+    return {
+        "version": 1, "diagnosis": diagnosis, "evidence_gap": evidence_gap,
+        "confidence": round(float(confidence), 1),
+        "confidence_note": "Heuristic evidence score, not a probability or a guarantee of geometric accuracy.",
+        "registered": n_registered, "images": n_images, "unregistered": len(unregistered),
+        "unregistered_images": unregistered, "points": len(points),
+        "mean_track_length": round(mean_track_length, 3),
+        "median_reprojection_px": None if median_reprojection is None else round(median_reprojection, 3),
+        "angular_coverage": round(angular_coverage, 4),
+        "elevation_coverage": round(elevation_coverage, 4),
+        "coverage_score": round(coverage_score, 4),
+        "pose_outliers": len(pose_suspects), "pose_suspects": pose_suspects,
+        "mean_frame_coverage": round(float(np.mean(frame_coverages)) if frame_coverages else 0.0, 4),
+        "next_photo_direction": next_direction, "recommendations": recommendations,
+        "per_view": per_view,
+    }

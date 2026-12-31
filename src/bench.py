@@ -146,9 +146,14 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
     export_colmap(rec, str(out))
     st = rec.stats()
     err = st.get("mean_reprojection_error_px")
+    from .reconstruction_advisor import diagnose
+    advisor = diagnose(rec)
     res = {"photos": len(imgs), "placed": st["registered"], "seconds": round(secs, 1), "points": st["points"],
            "reprojection_px": round(float(err), 3) if err is not None else None,
-           "track_length": round(float(st["mean_track_length"] or 0), 2)}
+           "track_length": round(float(st["mean_track_length"] or 0), 2),
+           "advisor": {k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
+                                                "angular_coverage", "pose_outliers",
+                                                "next_photo_direction", "recommendations")}}
     ref = None
     if spec.get("reference"):
         ref = root / spec["reference"]
