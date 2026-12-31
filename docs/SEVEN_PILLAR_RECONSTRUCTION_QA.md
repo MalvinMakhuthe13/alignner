@@ -1,23 +1,26 @@
-# Alignner reconstruction engine: seven-pillar acceptance
+# Alignner reconstruction engine: six-workstream acceptance
 
 This document describes the **creation side** of Alignner. FUMOCA owns downstream editing,
-interaction and presentation; this work must not move those responsibilities into Alignner.
+repair, interaction and presentation; those responsibilities must not move into Alignner.
 
-## Seven pillars and the existing systems they build on
+## Six workstreams and the existing systems they build on
 
-| Pillar | Existing Alignner systems | Evidence required for acceptance |
+| Workstream | Existing Alignner systems | Evidence required for acceptance |
 |---|---|---|
-| 1. Reconstruction integrity | IncrementalSfM, retrieval, tracks, bundle adjustment, rescue, scalable growth | Input/registered counts, components, reprojection residuals, track support, per-photo rejection reasons |
-| 2. Gaussian splat quality | Dense cloud, oriented splat seeding, view-dependent colour, optional splat polishing | Held-out PSNR/SSIM, render coverage, held-out view count, visual review of floaters/holes/edges |
-| 3. Intelligent/object-centric reconstruction | Object-first setup grouping, cut-outs, cross-setup alignment, shot-angle and hidden-side workflows | Setup count, mask quality, registration rate, camera consistency; never mirror or invent unseen geometry without explicit evidence |
-| 4. Live capture | LiveCapture, photo checks, quick links, coverage dome, next-shot guidance, LAN capture server | Capture acceptance, registered views, coverage score, solve time, overlap and next-shot guidance |
-| 5. Creation/export interoperability | COLMAP export, dense PLY, Gaussian PLY, Brush hand-off, scale/measurement sidecars | Export presence, format round-trip, correct cameras/points/attributes, provenance |
-| 6. Performance and scale | ScalePlan, disk-backed features, CPU budgets, hardware tiers, memory-aware rescue | Wall time, peak RAM/VRAM, disk use, image count, recovery progress and repeatability |
-| 7. Advanced capture and validation | Video sections, multi-session workflows, underside/inside capture, known-scale workflows, held-out validation | Explicit capture intent, coverage by region, scale uncertainty, held-out views and honest unknowns |
+| 1. Reconstruction quality | IncrementalSfM, retrieval, tracks, bundle adjustment, rescue, scalable growth | Input/registered counts, components, reprojection residuals, track support, per-photo rejection reasons and mixed-background validation |
+| 2. Gaussian-splat creation and quality | Dense cloud, oriented splat seeding, view-dependent colour, optional splat polishing | Held-out PSNR/SSIM, render coverage, held-out view count, visual review of floaters/holes/edges and export compatibility |
+| 3. Intelligent and object-centric reconstruction | Reconstruction advisor, source-photo checks, object-first setup grouping, cut-outs, cross-setup alignment and shot-angle workflows | Image-health evidence, setup count, mask quality, registration rate, camera consistency and honest confidence; never invent unseen geometry |
+| 4. Live capture and licensing | LiveCapture, photo checks, durable phone queue, coverage dome, next-shot guidance, LAN capture server and offline feature licences | Actual phone acceptance, interrupted-session recovery, registered views, coverage score, licence entitlement and expiry tests |
+| 5. Performance and scale | ScalePlan, disk-backed features, CPU budgets, hardware tiers, memory-aware rescue and optional GPU paths | Wall time, peak RAM/VRAM, disk use, image count, recovery progress, 714-photo run and repeatability |
+| 6. Advanced capture and validation | Video-to-splat, multi-session workflows, underside/inside capture, known-scale workflows and held-out validation | End-to-end video-to-splat evidence, multi-session consistency, regional coverage, scale uncertainty, held-out views and honest unknowns |
+
+**Cross-cutting release requirement — export interoperability:** COLMAP export, dense PLY,
+Gaussian PLY, Brush hand-off, scale/measurement sidecars, round-trip validation and provenance
+must work for every applicable workstream. This is not a seventh development workstream.
 
 The table is an inventory, not a claim that every workflow is already production-complete.
-The codebase contains substantial implementations in these areas; the benchmark and test
-suite must determine what is reliable, what is partial, and what still needs engineering.
+A feature is accepted only when implementation, automated regression tests, representative
+real-world captures, measured quality targets and no-regression checks support its status.
 
 ## New benchmark kind: live_capture
 
@@ -49,7 +52,7 @@ the same set against a saved baseline using `bench.py`.
 
 Every benchmark set also records sampled peak process RAM and normalized elapsed time when
 available. Declare a per-set RAM budget with `performance.ram_budget_gb` to compare measured
-peak use against the target in the seven-pillar QA report.
+peak use against the target in the six-workstream QA report.
 
 ## New benchmark kind: object_first
 
@@ -98,13 +101,13 @@ This is an opt-in experiment: view-dependent colour can help reflections and app
 changes, but it must earn its place on held-out views and should not be assumed to improve
 every object or material.
 
-## Seven-pillar evidence gate
+## Six-workstream evidence gate and cross-cutting export check
 
 `python -m src.quality_gate evidence.json --out quality_report.json`
 
 The JSON input contains optional sections named `reconstruction`, `splat`,
 `object_centric`, `live_capture`, `performance`, `exports` and `advanced`.
-The report returns one status per pillar:
+The report returns one status per workstream check plus export interoperability:
 
 - `pass`: all required evidence was supplied and passed the guardrails.
 - `warn`: evidence exists but calls for review.
