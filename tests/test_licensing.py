@@ -132,3 +132,43 @@ def test_activation_rejects_invalid_json_without_writing_license(monkeypatch, tm
     with pytest.raises(ValueError, match="JSON"):
         activate_license(b"{")
     assert not (tmp_path / "license.json").exists()
+
+
+
+def test_license_keygen_refuses_same_private_and_public_path(tmp_path):
+    from argparse import Namespace
+    from tools.license_admin import keygen
+
+    path = tmp_path / "publisher.pem"
+    with pytest.raises(ValueError, match="different"):
+        keygen(Namespace(private_key=str(path), public_key=str(path)))
+    assert not path.exists()
+
+
+def test_license_keygen_never_overwrites_an_existing_public_key(tmp_path):
+    from argparse import Namespace
+    from tools.license_admin import keygen
+
+    private_path = tmp_path / "private" / "publisher.pem"
+    public_path = tmp_path / "public" / "publisher.pem"
+    public_path.parent.mkdir()
+    public_path.write_text("existing public key", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        keygen(Namespace(private_key=str(private_path), public_key=str(public_path)))
+    assert public_path.read_text(encoding="utf-8") == "existing public key"
+    assert not private_path.exists()
+
+
+def test_license_keygen_creates_distinct_parseable_keypair_with_private_permissions(tmp_path):
+    from argparse import Namespace
+    from tools.license_admin import keygen
+
+    private_path = tmp_path / "private" / "publisher.pem"
+    public_path = tmp_path / "public" / "publisher.pem"
+    keygen(Namespace(private_key=str(private_path), public_key=str(public_path)))
+    private = serialization.load_pem_private_key(private_path.read_bytes(), password=None)
+    public = serialization.load_pem_public_key(public_path.read_bytes())
+    assert private.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    ) == public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    assert private_path.stat().st_mode & 0o777 == 0o600
