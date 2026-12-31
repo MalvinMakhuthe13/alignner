@@ -490,8 +490,9 @@ def object_first(paths: Sequence[str], out_dir: str, *,
     if len(paths) < 2:
         raise ValueError("Need at least two photos.")
     st = setups or setups_of(paths)
-    if set(st) != set(paths):
-        raise ValueError("Every input photo must have exactly one setup assignment.")
+    if not set(paths).issubset(st):
+        missing_setup = [Path(p).name for p in paths if p not in st]
+        raise ValueError("Missing setup assignments for: " + ", ".join(missing_setup[:8]))
     fixed = {p: (np.asarray(m) > 0).astype(np.uint8) for p, m in (fixed or {}).items() if p in set(paths) and np.any(m)}
     if fixed and all(p in fixed for p in paths):
         cut = write_cutouts(fixed, out_dir)
@@ -515,16 +516,24 @@ def object_first(paths: Sequence[str], out_dir: str, *,
     # 3D, setup by setup: the whole object, also the sides only one setup sees
     found3d: Dict[str, np.ndarray] = {}
     diagnostics: List[str] = []
+    if not use_3d:
+        diagnostics.append("3D masking was disabled; masks rely on supplied seeds and 2D feature-following.")
     todo = [(s_, ps) for s_, ps in by_setup.items() if use_3d and len(ps) >= 4]
+    if use_3d:
+        for s_, ps in by_setup.items():
+            if len(ps) < 4:
+                diagnostics.append(f"{s_}: only {len(ps)} photos; 3D masking needs at least 4, so this setup relies on feature-following.")
     for k, (s_, ps) in enumerate(todo):
         own = {p: seeds[p] for p in ps if p in seeds}
         if boxes and not own and len(seeds):
             diagnostics.append(f"{s_}: 3D masking not run because the manual seed belongs to another setup; this setup will be followed from that seed.")
             continue                      # boxes elsewhere: this setup is followed from them below
+        setup_diagnostics: List[str] = []
         try:
             found3d.update(masks_3d(ps, own or None, feats,
                                     progress=lambda f, m, k=k, s_=s_: pr(0.25 + 0.5 * (k + f) / len(todo), f"{s_}: {m}"),
-                                    diagnostics=diagnostics))
+                                    diagnostics=setup_diagnostics))
+            diagnostics.extend(f"{s_}: {message}" for message in setup_diagnostics)
         except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error) as exc:
             diagnostics.append(f"{s_}: 3D masking failed ({type(exc).__name__}: {exc}); falling back to feature-following without inventing geometry.")
     refs = {**seeds, **found3d}
