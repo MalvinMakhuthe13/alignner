@@ -466,6 +466,7 @@ def test_capture_server_upload_ids_remain_idempotent_after_restart(tmp_path):
     photo_id = "capture-retry-0001"
 
     first = CaptureServer(LiveCapture(str(folder)), host="127.0.0.1", https=False).start()
+    original_token = first.token
     try:
         url = f"http://127.0.0.1:{first.port}/upload?t={first.token}&mode=outside&id={photo_id}"
         request = urllib.request.Request(url, data=payload, method="POST")
@@ -478,6 +479,7 @@ def test_capture_server_upload_ids_remain_idempotent_after_restart(tmp_path):
 
     resumed = CaptureServer(LiveCapture(str(folder)), host="127.0.0.1", https=False).start()
     try:
+        assert resumed.token == original_token
         url = f"http://127.0.0.1:{resumed.port}/upload?t={resumed.token}&mode=outside&id={photo_id}"
         request = urllib.request.Request(url, data=payload, method="POST")
         with urllib.request.urlopen(request) as response:
