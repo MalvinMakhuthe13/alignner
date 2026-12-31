@@ -57,7 +57,7 @@ st.markdown(f"""
   .thumb.bad .badge {{ color:#ff8a8a }}
   .thumb .name {{ position:absolute; left:4px; top:4px; font:500 10px/1 system-ui; padding:2px 5px; border-radius:5px; background:rgba(0,0,0,.55); color:#ddd; max-width:90%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }}
 </style>
-<div class="an-title"><b>📷 Alignner</b><span>alignment for photogrammetry &amp; Gaussian splatting · CPU only · no AI</span></div>
+<div class="an-title"><b>📷 Alignner</b><span>photogrammetry &amp; Gaussian splatting · CPU-first · optional CUDA refinement</span></div>
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────── sidebar: quality presets
@@ -3297,7 +3297,7 @@ st.caption("Alignner · incremental SfM + bundle adjustment · RootSIFT · MAGSA
 
 
 with t_splat:
-    st.markdown('<div class="an-step">CPU-first splat creation and refinement (with a graphics card, the Build button in ⑤ trains in Brush instead). Alignner builds oriented surface discs from the dense cloud, then improves colour, opacity, scale, position and view-dependent colour against the training photos — without requiring a GPU.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="an-step">CPU-first splat creation and refinement, with optional experimental CUDA 2DGS refinement when a compatible GPU environment is installed. Alignner builds oriented surface splats from the dense cloud and trains against the source photos; the CPU path remains available on ordinary computers.</div>', unsafe_allow_html=True)
     exp_dir = Path(ss["out_dir"]) if ss.get("out_dir") else None
     if not ss.get("export_zip") or exp_dir is None or not exp_dir.exists():
         st.info("Prepare the export in ⑤ first (with the dense cloud built in ④ for solid splats).")
