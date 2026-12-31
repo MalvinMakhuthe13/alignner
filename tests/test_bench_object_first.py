@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from src.splat_measure import ScaleRecord
+from src.quality_gate import evaluate_evidence
 
 from src import bench
 
@@ -131,5 +132,6 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
         "session_count": 2, "scale_uncertainty": 0.018,
         "held_out_views": 2, "underside_coverage": 0.85,
     }
+    assert evaluate_evidence({"advanced": result["advanced"]})["checks"][6]["status"] == "pass"
     assert calls["splats"] is True
     assert result["advisor"]["diagnosis"] == "well_supported"
