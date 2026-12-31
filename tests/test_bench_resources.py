@@ -58,3 +58,15 @@ def test_compare_includes_elapsed_time_and_skips_failed_live_solves():
     assert any(row["set"] == "ok" and row["metric"] == "elapsed_seconds"
                and row["verdict"] == "faster" for row in rows)
     assert not any(row["set"] == "failed" for row in rows)
+
+
+def test_bench_reads_only_explicit_measured_scale_uncertainty(tmp_path):
+    from src.splat_measure import ScaleRecord
+
+    assert bench._scale_uncertainty({}, tmp_path) is None
+    sidecar = tmp_path / "scale.json"
+    sidecar.write_text(json.dumps(ScaleRecord(
+        scaled=True, source="sheet", uncertainty_rel=0.018
+    ).as_dict()))
+    assert bench._scale_uncertainty({"scale_record": "scale.json"}, tmp_path) == 0.018
+    assert bench._scale_uncertainty({"scale_folder": "."}, tmp_path) is None
