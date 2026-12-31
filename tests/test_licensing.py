@@ -219,3 +219,20 @@ def test_license_issue_never_overwrites_an_existing_customer_file(tmp_path):
     with pytest.raises(FileExistsError):
         issue(args)
     assert output.read_text(encoding="utf-8") == "previous customer licence"
+
+
+def test_capture_server_token_fsync_failure_leaves_no_partial_token(monkeypatch, tmp_path):
+    from src import capture_server
+    from src.capture_server import CaptureServer
+    from src.live import LiveCapture
+
+    session = LiveCapture(str(tmp_path / "capture"))
+
+    def fail_fsync(_fd):
+        raise OSError("simulated token storage failure")
+
+    monkeypatch.setattr(capture_server.os, "fsync", fail_fsync)
+    with pytest.raises(OSError, match="simulated token storage failure"):
+        CaptureServer(session, https=False)
+    assert not (session.folder / "capture_token").exists()
+    assert not (session.folder / "capture_token.tmp").exists()
