@@ -144,15 +144,22 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
     secs = time.time() - t0
     out = work / "colmap"
     shutil.rmtree(out, ignore_errors=True)
-    export_colmap(rec, str(out))
+    export_info = export_colmap(rec, str(out))
     # Re-open the actual export through Alignner's importer; file existence alone
     # is not enough to call a COLMAP export interoperable.
     colmap_ok = False
     try:
         exported_scene = load_colmap(str(out))
+        expected_primary = len(rec.registered_views)
+        components = int(export_info.get("components", 1))
+        component_files = all(
+            all((out / "sparse" / str(i) / name).is_file()
+                for name in ("cameras.bin", "images.bin", "points3D.bin"))
+            for i in range(components)
+        )
         colmap_ok = (bool(exported_scene.names)
-                     and len(exported_scene.names) == len(exported_scene.R)
-                     and len(exported_scene.names) == int(rec.stats()["registered"]))
+                     and len(exported_scene.names) == len(exported_scene.R) == expected_primary
+                     and component_files)
     except Exception:  # noqa: BLE001 — record failed export validation in the report
         colmap_ok = False
     st = rec.stats()

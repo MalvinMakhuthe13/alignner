@@ -11,6 +11,8 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
         (images / f"view_{i:02d}.jpg").write_bytes(b"not decoded by the fake pipeline")
 
     class FakeRec:
+        registered_views = [object() for _ in range(8)]
+
         def stats(self):
             return {"registered": 8, "points": 5000, "mean_reprojection_error_px": 0.7,
                     "mean_track_length": 3.0}
@@ -25,6 +27,7 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
 
     def fake_export(rec, folder):
         Path(folder).mkdir(parents=True, exist_ok=True)
+        return {"components": 1}
 
     def fake_splats(folder, **kwargs):
         return {"xyz": [[0, 0, 0]]}, {}
