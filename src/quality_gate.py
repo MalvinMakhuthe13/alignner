@@ -282,14 +282,16 @@ def evaluate_evidence(evidence: dict) -> dict:
 
     # 5. Runtime and process memory budget.
     p = _section(e, "performance")
-    if not p and any(key in e for key in ("elapsed_seconds", "peak_ram_gb", "ram_budget_gb")):
+    if not p and any(key in e for key in ("elapsed_seconds", "peak_ram_gb", "ram_budget_gb", "peak_vram_gb", "vram_budget_gb")):
         p = e
-    elapsed, peak, budget = (_number(p, k) for k in ("elapsed_seconds", "peak_ram_gb", "ram_budget_gb"))
+    elapsed, peak, budget, peak_vram, vram_budget = (
+        _number(p, k) for k in ("elapsed_seconds", "peak_ram_gb", "ram_budget_gb", "peak_vram_gb", "vram_budget_gb"))
     pm = {k: v for k, v in {
         "elapsed_seconds": elapsed, "peak_ram_gb": peak, "ram_budget_gb": budget,
+        "peak_vram_gb": peak_vram, "vram_budget_gb": vram_budget,
     }.items() if v is not None}
     pf = ([] if "performance" not in e or isinstance(e.get("performance"), dict) else ["performance evidence must be an object"])
-    pf += _numeric_issues(p, ("elapsed_seconds", "peak_ram_gb", "ram_budget_gb"))
+    pf += _numeric_issues(p, ("elapsed_seconds", "peak_ram_gb", "ram_budget_gb", "peak_vram_gb", "vram_budget_gb"))
     pw = []
     if peak is not None and peak <= 0:
         pf.append("peak RAM measurement must be greater than zero")
@@ -297,6 +299,12 @@ def evaluate_evidence(evidence: dict) -> dict:
         pf.append("RAM budget must be greater than zero")
     if peak is not None and budget is not None and peak > budget:
         pf.append("measured peak RAM exceeds the declared run budget")
+    if peak_vram is not None and peak_vram <= 0:
+        pf.append("peak VRAM measurement must be greater than zero")
+    if vram_budget is not None and vram_budget <= 0:
+        pf.append("VRAM budget must be greater than zero")
+    if peak_vram is not None and vram_budget is not None and peak_vram > vram_budget:
+        pf.append("measured peak VRAM exceeds the declared device budget")
     if elapsed is not None and elapsed < 0:
         pf.append("elapsed time cannot be negative")
     checks.append(_check("performance", pm, pf, pw,

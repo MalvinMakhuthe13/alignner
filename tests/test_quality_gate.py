@@ -333,3 +333,14 @@ def test_reconstruction_cannot_pass_without_track_coverage_and_source_health_evi
     for field in ("mean_track_length", "components", "angular_coverage",
                   "poor_images", "input_images_inspected", "poor_image_fraction"):
         assert field in check["summary"]
+
+
+def test_performance_gate_rejects_gpu_vram_over_budget():
+    report = evaluate_evidence({"performance": {
+        "elapsed_seconds": 30, "peak_ram_gb": 4.0, "ram_budget_gb": 8.0,
+        "peak_vram_gb": 5.5, "vram_budget_gb": 4.0,
+    }})
+    check = report["checks"][4]
+    assert check["status"] == "fail"
+    assert check["measurements"]["peak_vram_gb"] == 5.5
+    assert "measured peak VRAM exceeds" in check["summary"]

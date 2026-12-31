@@ -720,10 +720,12 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
     if polish_steps:
         if polish_backend == "gpu":
             from .splat_polish_gpu import polish_gpu
-            sp = polish_gpu(scene, sp, train, steps=polish_steps, width=polish_width,
-                            structure=structure, geometry_count=surface_count,
-                            progress=lambda f, m: pr(0.3 + 0.65 * f, m))
+            sp, gpu_stats = polish_gpu(scene, sp, train, steps=polish_steps, width=polish_width,
+                                       structure=structure, geometry_count=surface_count,
+                                       return_stats=True,
+                                       progress=lambda f, m: pr(0.3 + 0.65 * f, m))
             info["polish_backend"] = "GPU · gsplat 2DGS (experimental)"
+            info["gpu_refinement"] = gpu_stats
         elif polish_backend == "cpu":
             from .splat_polish import polish
             extra = {}

@@ -117,6 +117,7 @@ def polish_gpu(
     normal_weight: float = 0.02,
     distortion_weight: float = 0.01,
     progress: Optional[Callable[[float, str], None]] = None,
+    return_stats: bool = False,
 ) -> Dict[str, np.ndarray]:
     """Refine an existing Alignner splat set on CUDA with gsplat 2DGS."""
     try:
@@ -160,7 +161,7 @@ def polish_gpu(
     extent = max(extent, 1e-3)
 
     # One view per iteration keeps the rasterizer's activation memory bounded.
-    free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
     effective_width = min(width, 960 if n >= 1_000_000 or free_bytes < 5 * 1024**3 else width)
     if free_bytes < 4 * 1024**3:
         effective_width = min(effective_width, 800)
@@ -349,5 +350,12 @@ def polish_gpu(
     original_rest = np.asarray(sp.get("f_rest", np.empty((n, 0))), dtype=np.float32)
     result["f_rest"] = (np.concatenate([optimised_rest, original_rest[:, 9:]], axis=1)
                         if original_rest.ndim == 2 and original_rest.shape[1] > 9 else optimised_rest)
-    pr(1.0, f"GPU refinement complete · peak VRAM {peak_gb:.2f} GB")
-    return result
+    stats = {
+        "backend": "CUDA · gsplat 2DGS",
+        "steps": int(steps),
+        "effective_width": int(effective_width),
+        "peak_vram_gb": round(float(peak_gb), 3),
+        "vram_budget_gb": round(float(total_bytes / 1024**3), 3),
+    }
+    pr(1.0, f"GPU refinement complete · peak VRAM {peak_gb:.2f} GB / {total_bytes / 1024**3:.2f} GB")
+    return (result, stats) if return_stats else result

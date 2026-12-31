@@ -3412,6 +3412,10 @@ with t_splat:
             info = res["info"]
             if info.get("warning"):
                 st.warning(info["warning"])
+            if info.get("gpu_refinement"):
+                gpu = info["gpu_refinement"]
+                st.caption(f"GPU 2DGS · {gpu['steps']:,} steps · {gpu['effective_width']}px · "
+                           f"peak VRAM {gpu['peak_vram_gb']:.2f}/{gpu['vram_budget_gb']:.2f} GB")
             st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
