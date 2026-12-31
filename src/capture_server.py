@@ -113,8 +113,20 @@ class CaptureServer:
                 self.https = True
         self._thread: Optional[threading.Thread] = None
         self.tunnel = None
-        self.seen: dict = {}
+        self.seen_path = self.session.folder / "capture_upload_ids.json"
+        try:
+            saved_ids = json.loads(self.seen_path.read_text(encoding="utf-8"))
+            self.seen: dict = {str(k): v for k, v in saved_ids.items()} if isinstance(saved_ids, dict) else {}
+        except (OSError, ValueError, TypeError):
+            self.seen = {}
         self.lock = threading.Lock()
+
+    def _save_seen(self) -> None:
+        """Persist upload idempotency receipts so a lost response survives server restart."""
+        self.seen_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.seen_path.with_suffix(self.seen_path.suffix + ".tmp")
+        temporary.write_text(json.dumps(self.seen, separators=(",", ":")), encoding="utf-8")
+        temporary.replace(self.seen_path)
 
     @property
     def local_url(self) -> str:
@@ -278,6 +290,12 @@ def _make_handler(server: CaptureServer):
                     return self._json(400, {"error": "that file is not a photo"})
                 if pid:
                     server.seen[pid] = fb
+                    try:
+                        server._save_seen()
+                    except OSError:
+                        # The photo itself is already durable; keep this process idempotent
+                        # even if the receipt file cannot be updated on this disk.
+                        pass
             self._json(200, fb)
 
     return H
