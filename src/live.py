@@ -131,6 +131,8 @@ class CachedSfM(IncrementalSfM):
                 new_camera_ids[source_id] = next_camera_id
                 next_camera_id += 1
             current.camera_id = new_camera_ids[source_id]
+        used_camera_ids = {v.camera_id for v in views}
+        cams = {cid: cam for cid, cam in cams.items() if cid in used_camera_ids}
 
         pairs = self.match(cams, views)
         tracks = self.build_tracks(views, pairs)
