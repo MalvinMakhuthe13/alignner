@@ -630,6 +630,17 @@ def run_live_capture(spec: dict, root: Path, work: Path, base: Optional[Path], p
     parts = status.get("parts") or {}
     stats = session.rec.stats() if session.rec is not None else {}
     solve_ok = session.rec is not None and not status.get("error")
+    advisor = None
+    advisor_error = None
+    if session.rec is not None:
+        try:
+            from .reconstruction_advisor import diagnose
+            advisor = diagnose(session.rec)
+        except Exception as exc:  # noqa: BLE001 — retain live-capture metrics if advisor inspection fails
+            advisor_error = f"{type(exc).__name__}: {exc}"
+    reconstruction_photos = len(getattr(session.rec, "views", [])) if session.rec is not None else total
+    if not reconstruction_photos:
+        reconstruction_photos = total
     result = {
         "photos": total,
         "submitted": submitted,
@@ -647,6 +658,25 @@ def run_live_capture(spec: dict, root: Path, work: Path, base: Optional[Path], p
         "total_seconds": round(elapsed, 2),
         "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
             if stats.get("mean_reprojection_error_px") is not None else None,
+        "advisor": ({k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
+                                               "angular_coverage", "pose_outliers", "components",
+                                               "next_photo_direction", "recommendations", "image_quality")}
+                    if advisor is not None else None),
+        "advisor_error": advisor_error,
+        "reconstruction": {
+            "photos": reconstruction_photos, "registered": placed,
+            "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
+                if stats.get("mean_reprojection_error_px") is not None else None,
+            "mean_track_length": (round(float(stats["mean_track_length"]), 2)
+                                  if stats.get("mean_track_length") is not None else None),
+            "angular_coverage": advisor["angular_coverage"] if advisor is not None else None,
+            "confidence": advisor["confidence"] if advisor is not None else None,
+            "pose_outliers": advisor["pose_outliers"] if advisor is not None else None,
+            "components": advisor["components"] if advisor is not None else None,
+            "poor_images": advisor["image_quality"]["poor"] if advisor is not None else None,
+            "input_images_inspected": advisor["image_quality"]["inspected"] if advisor is not None else None,
+            "poor_image_fraction": advisor["image_quality"]["poor_fraction"] if advisor is not None else None,
+        },
         "rejected_or_flagged": flagged,
         "solve_error": status.get("error"),
     }
