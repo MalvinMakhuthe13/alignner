@@ -87,3 +87,33 @@ def test_issuer_rejects_boolean_timestamps():
     with pytest.raises(ValueError, match="timestamp"):
         issue_license({"customer": "Test Customer", "features": ["live_capture"], "issued_at": True},
                       Ed25519PrivateKey.generate())
+
+
+@pytest.mark.parametrize("token", [
+    {"payload": "%%%", "signature": "%%%"},
+    {"payload": "e30", "signature": "%%%"},
+])
+def test_malformed_base64_is_reported_as_value_error(monkeypatch, tmp_path, token):
+    _keys(monkeypatch, tmp_path)
+    with pytest.raises(ValueError, match="base64"):
+        verify_license(token)
+
+
+@pytest.mark.parametrize("raw", [b"{", b"not-json", b""])
+def test_malformed_license_json_is_reported_as_value_error(monkeypatch, tmp_path, raw):
+    _keys(monkeypatch, tmp_path)
+    with pytest.raises(ValueError, match="JSON"):
+        verify_license(raw)
+
+
+@pytest.mark.parametrize("payload", [None, [], "not-an-object"])
+def test_issuer_requires_mapping_payload(payload):
+    with pytest.raises(TypeError, match="dictionary"):
+        issue_license(payload, Ed25519PrivateKey.generate())
+
+
+def test_verifier_rejects_non_finite_clock(monkeypatch, tmp_path):
+    private = _keys(monkeypatch, tmp_path)
+    token = issue_license({"customer": "Test", "features": ["live_capture"]}, private)
+    with pytest.raises(ValueError, match="finite"):
+        verify_license(token, now=float("nan"))
