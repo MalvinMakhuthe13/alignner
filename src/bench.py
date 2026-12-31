@@ -510,13 +510,19 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
                            and all(np.isfinite(np.asarray(loaded[k])).all() for k in required))
             res["exports"]["gaussian_ply"] = bool(gaussian_ok)
             res["exports"]["verified_round_trip"] = bool(res["exports"]["colmap"] and gaussian_ok)
-        except Exception as exc:  # noqa: BLE001 — preserve alignment/mask evidence if splat export fails
+        except Exception as exc:  # noqa: BLE001 — preserve reconstruction evidence if splat export fails
             res["exports"]["gaussian_ply"] = False
             res["exports"]["verified_round_trip"] = False
             res["splats_error"] = f"{type(exc).__name__}: {exc}"
         else:
+            held_out_available = int(info.get("test", 0)) if isinstance(info, dict) else 0
             if not (res["exports"]["colmap"] and res["exports"]["gaussian_ply"]):
                 res["splats_error"] = "Held-out scoring skipped because a required export round-trip check failed."
+            elif held_out_available < 2:
+                res["splats_error"] = (
+                    f"Only {held_out_available} genuinely held-out view(s) are available; "
+                    "at least 2 are required. Training views are never relabelled as held out."
+                )
             else:
                 try:
                     sc = score(load_colmap(str(out)), {"alignner": str(ply)},
