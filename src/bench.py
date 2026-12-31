@@ -433,7 +433,7 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
             mask_scores.append(iou(mask, truth))
     elapsed = time.time() - t0
     placed = int(stats.get("registered", 0))
-    return {
+    res = {
         "photos": len(imgs),
         "setups": len(set(result.setups.values())),
         "cutouts": len(result.paths),
@@ -468,6 +468,45 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
         "exports": {"colmap": bool(colmap_ok), "verified_round_trip": bool(colmap_ok)},
     }
 
+    if spec.get("splats") is not None:
+        from .splat_make import splats_from_export, write_splat_ply, load_colmap
+        from .splat_eval import load_splats, score
+        sp_opts = dict(spec["splats"])
+        ply = work / "splats.ply"
+        try:
+            sp, info = splats_from_export(str(out), polish_steps=int(sp_opts.get("polish", 0)),
+                                          view_colour=sp_opts.get("view_colour"),
+                                          progress=lambda f, m: pr(0.9 + 0.1 * f, m))
+            write_splat_ply(str(ply), sp)
+            loaded = load_splats(str(ply))
+            required = ("xyz", "scale", "rot", "alpha", "sh")
+            gaussian_ok = (all(k in loaded for k in required)
+                           and len(loaded["xyz"]) > 0
+                           and len(loaded["xyz"]) == len(sp["xyz"])
+                           and all(np.isfinite(np.asarray(loaded[k])).all() for k in required))
+            res["exports"]["gaussian_ply"] = bool(gaussian_ok)
+            res["exports"]["verified_round_trip"] = bool(res["exports"]["colmap"] and gaussian_ok)
+            sc = score(load_colmap(str(out)), {"alignner": str(ply)},
+                       width=int(sp_opts.get("width", 480)),
+                       save_dir=str(work / "pictures"))["alignner"]
+            res["splats"] = {
+                "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
+                "psnr_covered": round(sc["psnr_covered"], 2),
+                "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
+                "coverage": round(sc["coverage"], 4), "count": sc["splats"],
+                "held_out": sc["views"], "seconds": round(time.time() - t0, 1),
+            }
+            res["splats_per_view"] = sc.get("per_view", [])
+        except Exception as exc:  # noqa: BLE001 — preserve alignment/mask evidence if splat scoring fails
+            res["exports"]["gaussian_ply"] = False
+            res["exports"]["verified_round_trip"] = False
+            res["splats_error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            ply.unlink(missing_ok=True)
+
+    res["seconds"] = round(time.time() - t0, 1)
+    _camera_picture(out, work / "pictures" / "cameras_from_above.jpg")
+    return res
 
 def run_live_capture(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
     """Replay original photos through the phone's LiveCapture path and measure the solve."""
