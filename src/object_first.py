@@ -544,10 +544,18 @@ def object_first(paths: Sequence[str], out_dir: str, *,
         how += f", {len(fixed)} finished by you"
     if not boxes and len(set(st.values())) >= 2 and not {st[p] for p in found3d} >= set(st.values()):
         # setups 3D couldn't settle (too few photos, tracking shots): what matches across setups
-        refs = {**auto_seeds(paths, st, feats, progress=lambda f, m: pr(0.75 + 0.1 * f, m)), **refs}
+        try:
+            automatic = auto_seeds(paths, st, feats, progress=lambda f, m: pr(0.75 + 0.1 * f, m))
+            refs = {**automatic, **refs}
+            if not automatic:
+                diagnostics.append("Cross-setup feature matching found no reliable object seed; capture overlapping views of the same object or provide a manual box.")
+        except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error) as exc:
+            diagnostics.append(f"Cross-setup seed discovery failed ({type(exc).__name__}: {exc}); provide a manual object box or stronger overlap.")
     if not refs:
+        detail = " ".join(diagnostics[:3])
         raise ValueError("Couldn't find the object on its own. Draw a box round it on one photo (one per "
-                         "setup is best), or walk round it so the photos all look at it.")
+                         "setup is best), or walk round it so the photos all look at it."
+                         + (f" Diagnostics: {detail}" if detail else ""))
     # the rest (setups too small to line up on their own, photos that weren't placed): followed in 2D
     masks, _, fgs = follow(paths, refs, feats, st, progress=lambda f, m: pr(0.85 + 0.13 * f, m))
     full = {p: (_generous(m, np.zeros((0, 2)), grow=0.012) if p in found3d
