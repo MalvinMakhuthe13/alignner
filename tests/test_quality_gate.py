@@ -201,7 +201,7 @@ def test_advanced_pillar_remains_unknown_when_coverage_evidence_is_missing():
     check = report["checks"][6]
     assert check["status"] == "unknown"
     assert "underside_coverage" in check["summary"]
-    assert "held_out_views" in check["summary"]
+    assert "held_out_views" not in check["summary"]
     assert report["overall"] == "incomplete"
 
 
