@@ -455,7 +455,7 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
                                              "angular_coverage", "pose_outliers", "components",
                                              "next_photo_direction", "recommendations", "image_quality")},
         "reconstruction": {
-            "photos": len(imgs), "registered": placed,
+            "photos": len(result.paths), "registered": placed,
             "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
                 if stats.get("mean_reprojection_error_px") is not None else None,
             "mean_track_length": round(float(stats.get("mean_track_length") or 0), 2),
