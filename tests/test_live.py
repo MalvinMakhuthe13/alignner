@@ -13,7 +13,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.live import LiveCapture, photo_check  # noqa: E402
+from src.live import CachedSfM, LiveCapture, photo_check  # noqa: E402
+from src.sfm import IncrementalSfM  # noqa: E402
 from src.capture_server import CaptureServer  # noqa: E402
 from tests.synthetic_scene import make_scene  # noqa: E402
 
@@ -291,3 +292,27 @@ def test_done_on_the_phone_finishes_the_capture():
                 b.close()
         finally:
             srv.stop()
+
+def test_live_feature_cache_keeps_normal_and_wide_features_separate(monkeypatch):
+    calls = []
+
+    def fake_features(self, path, affine=None):
+        calls.append((str(path), bool(affine)))
+        return {"path": str(path), "affine": bool(affine)}
+
+    monkeypatch.setattr(IncrementalSfM, "_features_one", fake_features)
+    sfm = CachedSfM(affine=False)
+
+    normal = sfm._features_one("same-photo.jpg")
+    assert sfm._features_one("same-photo.jpg") is normal
+
+    wide = sfm._features_one("same-photo.jpg", True)
+    assert wide is not normal
+    assert sfm._features_one("same-photo.jpg", True) is wide
+
+    # The default follows the current mode, so a later wide-mode extraction
+    # cannot accidentally receive the normal-mode cache entry.
+    sfm.affine = True
+    assert sfm._features_one("same-photo.jpg") is wide
+    assert calls == [("same-photo.jpg", False), ("same-photo.jpg", True)]
+

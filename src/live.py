@@ -41,15 +41,18 @@ class CachedSfM(IncrementalSfM):
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
-        self._feat: Dict[str, object] = {}
+        # A photo has a distinct feature representation for normal and wide-angle
+        # extraction. Reusing by path alone silently disabled wide-angle retries.
+        self._feat: Dict[Tuple[str, bool], object] = {}
         self._pairs: Dict[Tuple[str, str], Optional[TwoViewGeometry]] = {}
         self._lock = threading.Lock()
 
     def _features_one(self, path, wide=None):
-        key = str(path)
+        affine = self.affine if wide is None else bool(wide)
+        key = (str(path), bool(affine))
         if key in self._feat:
-            return self._feat[key]               # as before: a photo keeps the features it first got
-        r = super()._features_one(path, wide)
+            return self._feat[key]
+        r = super()._features_one(path, affine)
         self._feat[key] = r
         return r
 
