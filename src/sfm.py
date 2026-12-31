@@ -2668,6 +2668,8 @@ class IncrementalSfM:
                 # _retry_plan can reuse nearly all ordinary features and widen only
                 # the missing photos plus their immediate neighbours.
                 if not self._large_retry_allowed(paths, first):
+                    if first is None:
+                        raise err
                     first.log.append("wide-angle retry skipped: large capture exceeds the bounded rescue frontier")
                     if report and first_end:
                         report(*first_end[-1])
