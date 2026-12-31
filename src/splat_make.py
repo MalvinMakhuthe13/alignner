@@ -422,10 +422,10 @@ def _balance_exposure(colour: np.ndarray, reference: np.ndarray) -> np.ndarray:
 
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.2,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
-                exposure_balance: bool = True, sharpness: float = 2.0, view_colour: bool = False,
-                normals: Optional[np.ndarray] = None,
-                threads: Optional[int] = None,
-                progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
+                sharpness: float = 2.0, view_colour: bool = False,
+                normals: Optional[np.ndarray] = None, threads: Optional[int] = None,
+                progress: Optional[Callable[[float, str], None]] = None,
+                exposure_balance: bool = True) -> Dict[str, np.ndarray]:
     """Points → surface discs with colours solved from the training photos.
 
     view_colour: each disc keeps how it looks from each photo's direction (degree-2 spherical
@@ -641,9 +641,10 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
                        progress: Optional[Callable[[float, str], None]] = None,
                        splat_budget: Optional[int] = None, sh_degree: Optional[int] = None,
                        threads: Optional[int] = None, seed_share: float = 0.8, use_normals: bool = True,
-                       view_colour: Optional[bool] = None, exposure_balance: Optional[bool] = None,
+                       view_colour: Optional[bool] = None,
                        guard: Optional[Callable[..., Optional[str]]] = None,
-                       polish_backend: str = "cpu") -> Tuple[Dict[str, np.ndarray], dict]:
+                       polish_backend: str = "cpu",
+                       exposure_balance: Optional[bool] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
     (splats, info); info["warning"] says when there are too few points to
