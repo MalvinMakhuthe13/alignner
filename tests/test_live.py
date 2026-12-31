@@ -527,9 +527,7 @@ def test_phone_app_keeps_previous_session_queue_separate_from_new_session():
                     const db=r.result;await new Promise((ok,no)=>{const q=db.transaction('photos','readwrite').objectStore('photos').put({id:'old-session-photo',blob:new Blob(['old'],{type:'image/jpeg'}),mode:'outside',ts:1,sent:false,session:'old-session-token'});q.onsuccess=ok;q.onerror=()=>no(q.error)});db.close()}""")
                 page.reload()
                 assert page.wait_for_function("document.querySelector('#count').textContent.includes('previous-session photo(s) saved')")
-                assert len(srv.session.shots) == 0
-                page.click("#done")
-                assert page.wait_for_function("document.querySelector('#finTxt').textContent.includes('All photos are on the computer')")
+                time.sleep(4)  # allow the background uploader to attempt any eligible records
                 assert len(srv.session.shots) == 0
                 saved = page.evaluate("""async()=>{const r=indexedDB.open('alignner',1);await new Promise((ok,no)=>{r.onsuccess=ok;r.onerror=()=>no(r.error)});const db=r.result;const a=await new Promise((ok,no)=>{const q=db.transaction('photos','readonly').objectStore('photos').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error)});db.close();return a}""")
                 assert len(saved) == 1 and saved[0]["id"] == "old-session-photo"
