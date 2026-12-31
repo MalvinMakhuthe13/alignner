@@ -178,3 +178,28 @@ def test_low_pixel_occupancy_is_a_warning_not_a_universal_splat_failure():
                   "coverage": 0.2, "held_out_views": 5},
     })
     assert report["checks"][1]["status"] == "warn"
+
+def test_advanced_pillar_does_not_pass_when_capabilities_are_unavailable():
+    report = evaluate_evidence({"advanced": {
+        "scale_uncertainty": 0.02,
+        "multi_session": False,
+        "underside_coverage": 0.6,
+        "held_out_validation": False,
+    }})
+    check = report["checks"][6]
+    assert check["status"] == "warn"
+    assert "multi-session reconstruction has not been demonstrated" in check["summary"]
+    assert "held-out reconstruction validation has not been demonstrated" in check["summary"]
+
+
+def test_advanced_pillar_remains_unknown_when_coverage_evidence_is_missing():
+    report = evaluate_evidence({"advanced": {
+        "scale_uncertainty": 0.02,
+        "multi_session": True,
+        "held_out_validation": True,
+    }})
+    check = report["checks"][6]
+    assert check["status"] == "unknown"
+    assert "underside_coverage" in check["summary"]
+    assert report["overall"] == "incomplete"
+

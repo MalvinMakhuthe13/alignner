@@ -304,13 +304,17 @@ def evaluate_evidence(evidence: dict) -> dict:
         af.append("scale uncertainty cannot be negative")
     if underside is not None and not 0 <= underside <= 1:
         af.append("underside coverage must be between 0 and 1")
+    if a.get("multi_session") is False:
+        aw.append("multi-session reconstruction has not been demonstrated")
+    if a.get("held_out_validation") is False:
+        aw.append("held-out reconstruction validation has not been demonstrated")
     if a.get("multi_session") is True and a.get("held_out_validation") is False:
         aw.append("multi-session output has not been validated on held-out views")
     if a.get("multi_session") is True and "scale_uncertainty" not in a:
         aw.append("multi-session scale uncertainty is not recorded")
     checks.append(_check("advanced_reconstruction", am, af, aw,
         "Advanced reconstruction evidence is internally consistent.",
-        ("multi_session", "held_out_validation")))
+        advanced_keys))
 
     statuses = [check.status for check in checks]
     overall = ("fail" if "fail" in statuses else
