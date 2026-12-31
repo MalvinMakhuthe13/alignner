@@ -40,18 +40,26 @@ def _largest_azimuth_gap(occupied, counts):
 
 
 def _inspect_input_image(path: str):
-    """Measure basic capture quality on a reduced image; missing synthetic paths are ignored."""
+    """Measure capture quality at a consistent ~800px scale; missing synthetic paths are ignored."""
     if not Path(path).is_file():
         return None
-    image = cv2.imread(str(path), cv2.IMREAD_REDUCED_COLOR_4)
+    image = cv2.imread(str(path), cv2.IMREAD_REDUCED_COLOR_2)
     if image is None:
         return {"available": False, "sharpness": None, "brightness": None,
                 "dark_fraction": None, "bright_fraction": None, "issues": ["unreadable"]}
     h, w = image.shape[:2]
-    scale = min(1.0, 800.0 / max(h, w))
-    if scale < 1.0:
+    # Reduced decoding keeps 4K inputs memory-bounded. For small photos, reload
+    # the original before scaling so the sharpness threshold stays comparable.
+    if max(h, w) < 400:
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if image is None:
+            return {"available": False, "sharpness": None, "brightness": None,
+                    "dark_fraction": None, "bright_fraction": None, "issues": ["unreadable"]}
+        h, w = image.shape[:2]
+    scale = 800.0 / max(h, w)
+    if abs(scale - 1.0) > 1e-3:
         image = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
-                           interpolation=cv2.INTER_AREA)
+                           interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     brightness = float(gray.mean())
