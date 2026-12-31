@@ -1,6 +1,8 @@
 """Splat benchmarks retain full held-out quality, coverage and per-view diagnostics."""
 from pathlib import Path
 
+import numpy as np
+
 from src import bench, sfm, splat_make, splat_eval
 
 
@@ -33,7 +35,7 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
         return {"components": 1}
 
     def fake_splats(folder, **kwargs):
-        return {"xyz": [[0, 0, 0]]}, {}
+        return {"xyz": [[0, 0, 0]]}, {"train": 6, "test": 2}
 
     def fake_write(path, splats):
         Path(path).write_bytes(b"ply")
@@ -52,8 +54,9 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
         return {"alignner": {
             "psnr": 23.4, "psnr_min": 17.8, "psnr_covered": 26.1,
             "ssim": 0.79, "ssim_min": 0.61, "coverage": 0.93,
-            "splats": 12345, "views": 1,
-            "per_view": [{"image": "view_00.jpg", "psnr": 17.8, "coverage": 0.93}],
+            "splats": 12345, "views": 2,
+            "per_view": [{"image": "view_00.jpg", "psnr": 17.8, "coverage": 0.93},
+                         {"image": "view_08.jpg", "psnr": 19.0, "coverage": 0.91}],
         }}
 
     monkeypatch.setattr(sfm, "IncrementalSfM", FakeSfM)
@@ -62,6 +65,7 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
         "diagnosis": "well_supported", "evidence_gap": "no_obvious_gap", "confidence": 90.0,
         "angular_coverage": 0.9, "pose_outliers": 0, "components": 1,
         "next_photo_direction": None, "recommendations": [],
+        "image_quality": {"inspected": 8, "poor": 0, "poor_fraction": 0.0, "poor_images": []},
     })
     monkeypatch.setattr(splat_make, "splats_from_export", fake_splats)
     monkeypatch.setattr(splat_make, "write_splat_ply", fake_write)
