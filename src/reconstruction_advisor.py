@@ -39,20 +39,21 @@ def _largest_azimuth_gap(occupied, counts):
     return float((middle + 0.5) * 30.0 % 360.0)
 
 
-def diagnose(rec, *, max_tracks_per_view: int = 12000) -> dict:
+def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     """Return camera/track evidence, likely evidence gap, and a useful next photo direction."""
     views = list(rec.views)
     registered = [v for v in views if v.registered]
     points = list(rec.points)
+    point_count = len(points)
     n_images = len(views)
     n_registered = len(registered)
     unregistered = [Path(v.path).name for v in views if not v.registered]
     if points:
-        xyz_all = np.asarray([t.xyz for t in points], dtype=np.float64)
-        centre = np.median(xyz_all, axis=0)
-        mean_track_length = float(np.mean([len(t.obs) for t in points]))
+        stride = max(1, point_count // 20000)
+        xyz_sample = np.asarray([t.xyz for t in points[::stride]], dtype=np.float64)
+        centre = np.median(xyz_sample, axis=0)
+        mean_track_length = float(sum(len(t.obs) for t in points) / point_count)
     else:
-        xyz_all = np.empty((0, 3), dtype=np.float64)
         centre = np.zeros(3, dtype=np.float64)
         mean_track_length = 0.0
 
@@ -98,18 +99,25 @@ def diagnose(rec, *, max_tracks_per_view: int = 12000) -> dict:
     next_direction = ({"azimuth_deg": round(next_az, 1), "elevation_deg": round(next_el, 1)}
                       if next_az is not None else None)
 
-    observations = {v.id: [] for v in views}
+    # Keep only a bounded deterministic sample per view. A Python tuple for every
+    # observation in a 700+ photo reconstruction can itself consume hundreds of MB.
+    track_counts = {v.id: 0 for v in views}
+    samples = {v.id: [] for v in views}
     for track in points:
         for vid, kp in track.obs.items():
-            if vid in observations:
-                observations[vid].append((track, int(kp)))
+            if vid not in samples:
+                continue
+            track_counts[vid] += 1
+            sample = samples[vid]
+            if len(sample) < max_tracks_per_view:
+                sample.append((track.xyz, int(kp)))
 
     per_view, all_errors, pose_suspects = [], [], []
-    frame_coverages, supported = [], 0
+    frame_coverages = []
     for v in views:
         cam = rec.cameras[v.camera_id]
-        matched = observations.get(v.id, [])
-        supported += len(matched)
+        matched = samples.get(v.id, [])
+        track_count = track_counts.get(v.id, 0)
         feature_count = len(v.keypoints)
         kp_ids = np.asarray([kp for _, kp in matched], dtype=np.int64)
         frame_coverage = 0.0
@@ -121,9 +129,8 @@ def diagnose(rec, *, max_tracks_per_view: int = 12000) -> dict:
         frame_coverages.append(frame_coverage)
         errors = np.empty(0, dtype=np.float64)
         if v.registered and matched:
-            chosen = matched[:max_tracks_per_view]
-            X = np.asarray([t.xyz for t, _ in chosen], dtype=np.float64)
-            kps = np.asarray([kp for _, kp in chosen], dtype=np.int64)
+            X = np.asarray([xyz for xyz, _ in matched], dtype=np.float64)
+            kps = np.asarray([kp for _, kp in matched], dtype=np.int64)
             try:
                 px, depth = project(cam, v.rvec, v.tvec, X)
                 err = np.linalg.norm(px - v.keypoints[kps], axis=1)
@@ -134,14 +141,14 @@ def diagnose(rec, *, max_tracks_per_view: int = 12000) -> dict:
                 errors = np.empty(0, dtype=np.float64)
         median_error = float(np.median(errors)) if len(errors) else None
         p90_error = float(np.percentile(errors, 90)) if len(errors) else None
-        suspect = bool(v.registered and len(matched) >= 20 and median_error is not None
+        suspect = bool(v.registered and track_count >= 20 and median_error is not None
                        and median_error > 3.0 and p90_error is not None and p90_error > 6.0)
         if suspect:
             pose_suspects.append({"image": Path(v.path).name, "median_error_px": round(median_error, 3),
-                                  "p90_error_px": round(p90_error, 3), "tracks": len(matched)})
+                                  "p90_error_px": round(p90_error, 3), "tracks": track_count})
         per_view.append({
             "image": Path(v.path).name, "registered": bool(v.registered),
-            "features": feature_count, "tracks": len(matched),
+            "features": feature_count, "tracks": track_count,
             "frame_coverage": round(frame_coverage, 4),
             "median_error_px": None if median_error is None else round(median_error, 3),
             "p90_error_px": None if p90_error is None else round(p90_error, 3),
@@ -149,9 +156,9 @@ def diagnose(rec, *, max_tracks_per_view: int = 12000) -> dict:
         })
 
     median_reprojection = float(np.median(all_errors)) if all_errors else None
-    points_per_view = len(points) / max(1, n_registered)
+    points_per_view = point_count / max(1, n_registered)
     registration_rate = n_registered / max(1, n_images)
-    if n_registered < 3 or len(points) < 20:
+    if n_registered < 3 or point_count < 20:
         diagnosis = "insufficient_evidence"
         evidence_gap = "insufficient_evidence"
     elif coverage_score < 0.48:
@@ -168,7 +175,7 @@ def diagnose(rec, *, max_tracks_per_view: int = 12000) -> dict:
         evidence_gap = "no_obvious_gap"
 
     confidence = 0.0
-    if n_registered >= 3 and points:
+    if n_registered >= 3 and point_count:
         coverage_term = min(1.0, coverage_score / 0.75)
         track_term = min(1.0, mean_track_length / 4.0)
         density_term = min(1.0, points_per_view / 100.0)
@@ -200,7 +207,7 @@ def diagnose(rec, *, max_tracks_per_view: int = 12000) -> dict:
         "confidence": round(float(confidence), 1),
         "confidence_note": "Heuristic evidence score, not a probability or a guarantee of geometric accuracy.",
         "registered": n_registered, "images": n_images, "unregistered": len(unregistered),
-        "unregistered_images": unregistered, "points": len(points),
+        "unregistered_images": unregistered, "points": point_count,
         "mean_track_length": round(mean_track_length, 3),
         "median_reprojection_px": None if median_reprojection is None else round(median_reprojection, 3),
         "angular_coverage": round(angular_coverage, 4),

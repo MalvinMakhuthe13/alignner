@@ -1,7 +1,12 @@
 name: Alignner tests
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
+concurrency:
+  group: alignner-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
