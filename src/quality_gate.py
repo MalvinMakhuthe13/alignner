@@ -87,15 +87,18 @@ def evaluate_evidence(evidence: dict) -> dict:
     r = _section(e, "reconstruction")
     photos, registered = _number(r, "photos"), _number(r, "registered")
     reproj, tracks = _number(r, "reprojection_px"), _number(r, "mean_track_length")
+    angular, confidence, pose_outliers = (_number(r, k) for k in ("angular_coverage", "confidence", "pose_outliers"))
     rate = registered / photos if photos is not None and photos > 0 and registered is not None else None
     rm = {k: v for k, v in {
         "photos": photos, "registered": registered, "registration_rate": rate,
         "reprojection_px": reproj, "mean_track_length": tracks,
-        "components": r.get("components"),
+        "angular_coverage": angular, "confidence": confidence, "pose_outliers": pose_outliers,
+        "evidence_gap": r.get("evidence_gap"), "components": r.get("components"),
     }.items() if v is not None}
     rf, rw = ([] if "reconstruction" not in e or isinstance(e.get("reconstruction"), dict) else ["reconstruction evidence must be an object"]), []
-    rf += _numeric_issues(r, ("photos", "registered", "reprojection_px", "mean_track_length"))
-    rf += _count_issues(r, ("photos", "registered", "components"))
+    rf += _numeric_issues(r, ("photos", "registered", "reprojection_px", "mean_track_length",
+                               "angular_coverage", "confidence", "pose_outliers"))
+    rf += _count_issues(r, ("photos", "registered", "components", "pose_outliers"))
     if photos is not None and photos <= 0:
         rf.append("photos must be greater than zero")
     if registered is not None and photos is not None and registered > photos:
@@ -114,6 +117,16 @@ def evaluate_evidence(evidence: dict) -> dict:
         rw.append("reprojection error is elevated; inspect residuals and camera geometry")
     if tracks is not None and tracks < 2.0:
         rw.append("short average tracks may indicate weak multi-view support")
+    if angular is not None and not 0 <= angular <= 1:
+        rf.append("angular coverage must be between 0 and 1")
+    elif angular is not None and angular < 0.50:
+        rw.append("camera coverage is incomplete; capture additional overlapping viewing directions")
+    if confidence is not None and not 0 <= confidence <= 100:
+        rf.append("reconstruction evidence confidence must be between 0 and 100")
+    elif confidence is not None and confidence < 50:
+        rw.append("reconstruction evidence confidence is low; do not treat the result as fully validated")
+    if pose_outliers is not None and pose_outliers > 0:
+        rw.append("camera-pose or track outliers were detected; inspect flagged views before export")
     checks.append(_check("reconstruction", rm, rf, rw,
         "Registration and geometric residual checks are within the default guardrails.",
         ("registration_rate", "reprojection_px")))

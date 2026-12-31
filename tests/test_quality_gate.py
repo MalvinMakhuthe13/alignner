@@ -73,6 +73,17 @@ def test_quality_gate_cli_writes_json_report(tmp_path):
     assert len(report["checks"]) == 7
 
 
+def test_quality_gate_uses_reconstruction_advisor_evidence():
+    report = evaluate_evidence({"reconstruction": {
+        "photos": 20, "registered": 20, "reprojection_px": 0.6, "mean_track_length": 4.2,
+        "angular_coverage": 0.33, "confidence": 42.0, "pose_outliers": 1,
+        "evidence_gap": "visual_information_missing"}})
+    check = next(x for x in report["checks"] if x["pillar"] == "reconstruction")
+    assert check["status"] == "warn"
+    assert check["measurements"]["angular_coverage"] == 0.33
+    assert check["measurements"]["pose_outliers"] == 1
+
+
 def test_quality_gate_rejects_out_of_range_image_metrics():
     report = evaluate_evidence({
         "splat": {"psnr": 20, "ssim": 1.2, "coverage": 1.1, "held_out_views": 4},

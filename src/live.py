@@ -254,6 +254,8 @@ class LiveCapture:
     def __init__(self, folder: str, *, has_inside: Optional[bool] = None, has_under: Optional[bool] = None,
                  span: Optional[float] = None, max_features: int = 6000,
                  feature_max_side: int = 1600, min_new: int = 1):
+        from .licensing import require_feature
+        self.license_status = require_feature("live_capture")
         self.folder = Path(folder); self.folder.mkdir(parents=True, exist_ok=True)
         self._manifest = self.folder / "session.json"
         try:
@@ -313,7 +315,8 @@ class LiveCapture:
     def _save_manifest(self) -> None:
         """Persist capture settings and completion state atomically beside the photos."""
         data = {"version": 1, "has_inside": self.has_inside, "has_under": self.has_under,
-                "span": self.span, "finished": self.finished}
+                "span": self.span, "finished": self.finished,
+                "license_id": self.license_status.get("license_id")}
         temp = self._manifest.with_suffix(".json.tmp")
         try:
             temp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")

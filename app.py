@@ -2428,6 +2428,23 @@ def _dome_figure(stt):
 
 
 with t_live:
+    from src.licensing import activate_license, license_status
+    live_license = license_status("live_capture")
+    if live_license["licensed"]:
+        st.success(f"Live capture licensed to {live_license['customer']}.")
+    elif live_license["required"]:
+        st.warning(f"A valid live-capture licence is required: {live_license['reason']}")
+    else:
+        st.caption("Local capture is enabled. Commercial deployments can enforce signed, offline customer licences.")
+    if live_license["configured"] or live_license["required"]:
+        licence_upload = st.file_uploader("Activate live-capture licence (.json)", type=["json"], key="live_license_upload")
+        if licence_upload is not None:
+            try:
+                activated = activate_license(licence_upload.getvalue())
+                st.success(f"Licence activated for {activated['customer']}.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Licence activation failed: {exc}")
     st.markdown('<div class="an-step">Shoot with your phone and watch coverage fill in. Every photo is checked as it '
                 'arrives (sharp? overlapping?), the set is re-aligned in the background, and the dome shows which '
                 'angles are still missing. Phone and laptop must be on the same Wi-Fi.</div>', unsafe_allow_html=True)
@@ -2450,7 +2467,7 @@ with t_live:
                          help="Anywhere: the phone reaches this computer over the internet through a free, "
                               "temporary Cloudflare link (no account). Photos go straight to this computer; "
                               "they are not stored in the cloud. Uses the phone's data.")
-        if c1.button("📱 Start live capture", type="primary"):
+        if c1.button("📱 Start live capture", type="primary", disabled=not live_license["allowed"]):
             from src.live import LiveCapture
             from src.capture_server import CaptureServer
             tmp = Path(work_dir.make(prefix="alignner_live_"))
