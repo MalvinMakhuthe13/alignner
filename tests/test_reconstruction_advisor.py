@@ -77,3 +77,29 @@ def test_empty_reconstruction_reports_insufficient_evidence():
     assert result["diagnosis"] == "insufficient_evidence"
     assert result["confidence"] == 0.0
     assert result["next_photo_direction"] is None
+
+
+def test_advisor_samples_tracks_across_the_full_reconstruction_not_only_the_first_tracks():
+    rec = _reconstruction(list(range(0, 360, 30)))
+    base_points = [track.xyz.copy() for track in rec.tracks]
+    tracks = []
+    for i in range(1200):
+        xyz = base_points[i % len(base_points)].copy()
+        if i >= 300:
+            xyz += np.array([0.5, 0.0, 0.0])
+        tracks.append(Track(obs={v.id: i % len(base_points) for v in rec.views}, xyz=xyz))
+    rec.tracks = tracks
+
+    result = diagnose(rec, max_tracks_per_view=600)
+
+    # The first 600 tracks contain only half shifted points, while the full set
+    # contains 75% shifted points. A first-N sample masks the residual problem.
+    assert result["pose_outliers"] == len(rec.views)
+    assert result["per_view"][0]["median_error_px"] > 3.0
+
+
+def test_advisor_rejects_a_non_positive_track_sample_limit():
+    import pytest
+    rec = _reconstruction([0, 90, 180, 270])
+    with pytest.raises(ValueError, match="positive integer"):
+        diagnose(rec, max_tracks_per_view=0)
