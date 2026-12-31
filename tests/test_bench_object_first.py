@@ -47,6 +47,12 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
         Path(out).mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr("src.object_first.object_first", fake_object_first)
+    monkeypatch.setattr("src.reconstruction_advisor.diagnose", lambda rec: {
+        "diagnosis": "well_supported", "evidence_gap": "no_obvious_gap", "confidence": 90.0,
+        "angular_coverage": 0.9, "pose_outliers": 0, "components": 1,
+        "next_photo_direction": None, "recommendations": [],
+        "image_quality": {"inspected": 3, "poor": 0, "poor_fraction": 0.0, "poor_images": []},
+    })
     monkeypatch.setattr("src.sfm.IncrementalSfM", FakeSfM)
     monkeypatch.setattr("src.sfm.export_colmap", fake_export)
     work = tmp_path / "run"
@@ -63,3 +69,7 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
     assert result["registration_rate"] == 1.0
     assert result["reprojection_px"] == 0.8
     assert result["mask_iou"] is None
+    assert result["reconstruction"]["registered"] == 2
+    assert result["reconstruction"]["poor_images"] == 0
+    assert result["exports"]["colmap"] is False
+    assert result["advisor"]["diagnosis"] == "well_supported"
