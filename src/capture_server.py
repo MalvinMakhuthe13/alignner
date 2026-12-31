@@ -131,7 +131,7 @@ class CaptureServer:
         """Append one durable idempotency receipt; never rewrite an O(n) map per photo."""
         self.seen_path.parent.mkdir(parents=True, exist_ok=True)
         with self.seen_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"id": pid, "result": feedback}, separators=(",", ":")) + "\\n")
+            stream.write(json.dumps({"id": pid, "result": feedback}, separators=(",", ":")) + "\n")
             stream.flush()
 
     @property
