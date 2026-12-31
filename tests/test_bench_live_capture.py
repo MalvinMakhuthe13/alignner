@@ -15,7 +15,7 @@ def test_live_capture_bench_replays_photos_and_reports_coverage(tmp_path, monkey
 
     class FakeRec:
         def stats(self):
-            return {"mean_reprojection_error_px": 0.72}
+            return {"mean_reprojection_error_px": 0.72, "mean_track_length": 3.4}
 
     class FakeCapture:
         def __init__(self, folder, **kwargs):
@@ -40,6 +40,12 @@ def test_live_capture_bench_replays_photos_and_reports_coverage(tmp_path, monkey
             }
 
     monkeypatch.setattr("src.live.LiveCapture", FakeCapture)
+    monkeypatch.setattr("src.reconstruction_advisor.diagnose", lambda rec: {
+        "diagnosis": "well_supported", "evidence_gap": "no_obvious_gap", "confidence": 90.0,
+        "angular_coverage": 0.9, "pose_outliers": 0, "components": 1,
+        "next_photo_direction": None, "recommendations": [],
+        "image_quality": {"inspected": 4, "poor": 0, "poor_fraction": 0.0, "poor_images": []},
+    })
     work = tmp_path / "run"
     work.mkdir()
     result = bench.run_live_capture(
@@ -56,6 +62,10 @@ def test_live_capture_bench_replays_photos_and_reports_coverage(tmp_path, monkey
     assert result["capture_score"] == 92
     assert result["coverage"] == 0.95
     assert result["reprojection_px"] == 0.72
+    assert result["reconstruction"]["photos"] == 4
+    assert result["reconstruction"]["mean_track_length"] == 3.4
+    assert result["reconstruction"]["poor_images"] == 0
+    assert result["advisor"]["diagnosis"] == "well_supported"
 
 
 def test_live_capture_bench_refuses_less_than_three_usable_photos(tmp_path, monkeypatch):
