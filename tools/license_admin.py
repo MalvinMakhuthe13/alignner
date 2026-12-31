@@ -10,15 +10,44 @@ sys.path.insert(0, str(ROOT))
 from src.licensing import issue_license  # noqa: E402
 
 def keygen(args):
+    private_path = Path(args.private_key).expanduser()
+    public_path = Path(args.public_key).expanduser()
+    if private_path.resolve() == public_path.resolve():
+        raise ValueError("Private and public key paths must be different.")
+    for path in (private_path, public_path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+
     private = Ed25519PrivateKey.generate()
-    private_bytes = private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-    public_bytes = private.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-    for path in (args.private_key, args.public_key): Path(path).expanduser().parent.mkdir(parents=True, exist_ok=True)
-    Path(args.private_key).expanduser().write_bytes(private_bytes); Path(args.public_key).expanduser().write_bytes(public_bytes)
-    try: Path(args.private_key).expanduser().chmod(0o600)
-    except OSError: pass
-    print(f"Private signing key: {args.private_key} (keep offline; never commit)")
-    print(f"Public verification key: {args.public_key}")
+    private_bytes = private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption())
+    public_bytes = private.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+    # Exclusive creation prevents silently destroying a publisher's existing key.
+    # If the second file cannot be created, remove only the private file created here.
+    private_created = False
+    try:
+        with private_path.open("xb") as stream:
+            private_created = True
+            stream.write(private_bytes)
+        try:
+            with public_path.open("xb") as stream:
+                stream.write(public_bytes)
+        except BaseException:
+            private_path.unlink(missing_ok=True)
+            raise
+    except BaseException:
+        if private_created and private_path.exists() and not public_path.exists():
+            private_path.unlink(missing_ok=True)
+        raise
+
+    try:
+        private_path.chmod(0o600)
+    except OSError:
+        pass
+    print(f"Private signing key: {private_path} (keep offline; never commit)")
+    print(f"Public verification key: {public_path}")
 
 def issue(args):
     private = serialization.load_pem_private_key(Path(args.private_key).expanduser().read_bytes(), password=None)
