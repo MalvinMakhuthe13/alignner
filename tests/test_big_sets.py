@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src.sfm import IncrementalSfM, _IndexCache, _as_f32  # noqa: E402
+from src.sfm import IncrementalSfM, Reconstruction, View, _IndexCache, _as_f32  # noqa: E402
 from tests.synthetic_scene import make_scene  # noqa: E402
 
 
@@ -178,3 +178,56 @@ def test_large_capture_without_a_registered_start_cannot_retry():
     s, paths, _ = _large_retry_fixture(missing=714)
 
     assert not s._large_retry_allowed(paths, None)
+
+
+
+def _fake_reconstruction(paths, registered):
+    views = []
+    for i, path in enumerate(paths):
+        placed = i < registered
+        views.append(View(i, path, 0, np.zeros((1, 2), np.float32),
+                          np.zeros((1, 128), np.float32), np.zeros((1, 3), np.uint8),
+                          np.zeros(3, np.float64) if placed else None,
+                          np.zeros(3, np.float64) if placed else None))
+    return Reconstruction({}, views, [])
+
+
+def test_714_photo_retry_runs_only_for_small_missing_frontier_and_reuses_features():
+    s = IncrementalSfM()
+    paths = [f"capture-{i:04d}.jpg" for i in range(714)]
+    features = {p: {"pts": np.zeros((1, 2)), "desc": np.zeros((1, 128), np.uint8),
+                    "colors": np.zeros((1, 3), np.uint8)} for p in paths}
+    first = _fake_reconstruction(paths, 664)
+    second = _fake_reconstruction(paths, 700)
+    calls = []
+
+    def fake_run(given_paths):
+        calls.append(s.affine)
+        if len(calls) == 1:
+            s._features_of = features
+            return first
+        assert given_paths == paths
+        assert s.affine is True
+        assert s._start_in == set(paths[:664])
+        assert s._wide_only == set(paths[663:])  # missing photos plus one bridge neighbour
+        assert len(s._reuse_features) == len(paths) - len(s._wide_only)
+        return second
+
+    s._run = fake_run
+    result = s._run_sets(paths)
+
+    assert result is second
+    assert calls == [False, True]
+    assert s.affine is False
+    assert s._wide_only is None and s._reuse_features is None and s._start_in is None
+
+
+def test_714_photo_complete_first_pass_does_not_run_a_second_alignment():
+    s = IncrementalSfM()
+    paths = [f"capture-{i:04d}.jpg" for i in range(714)]
+    first = _fake_reconstruction(paths, 714)
+    calls = []
+    s._run = lambda _: (calls.append(True) or first)
+
+    assert s._run_sets(paths) is first
+    assert len(calls) == 1
