@@ -150,7 +150,9 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
     colmap_ok = False
     try:
         exported_scene = load_colmap(str(out))
-        colmap_ok = bool(exported_scene.names) and len(exported_scene.names) == len(exported_scene.R)
+        colmap_ok = (bool(exported_scene.names)
+                     and len(exported_scene.names) == len(exported_scene.R)
+                     and len(exported_scene.names) == int(rec.stats()["registered"]))
     except Exception:  # noqa: BLE001 — record failed export validation in the report
         colmap_ok = False
     st = rec.stats()
@@ -194,6 +196,7 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
         loaded = load_splats(str(ply))
         required = ("xyz", "scale", "rot", "alpha", "sh")
         gaussian_ok = (all(k in loaded for k in required)
+                       and len(loaded["xyz"]) > 0
                        and len(loaded["xyz"]) == len(sp["xyz"])
                        and all(np.isfinite(np.asarray(loaded[k])).all() for k in required))
         res["exports"]["gaussian_ply"] = bool(gaussian_ok)
