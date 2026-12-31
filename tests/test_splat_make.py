@@ -306,3 +306,15 @@ def test_gpu_backend_helpers_are_safe_in_cpu_only_installations():
     assert np.isfinite(sh).all()
     available, message = gpu_status()
     assert isinstance(available, bool) and isinstance(message, str) and message
+
+
+def test_single_photo_is_kept_for_training_and_cannot_be_scored_as_held_out():
+    import pytest
+    from types import SimpleNamespace
+    from src.splat_eval import score
+
+    assert split_views(0) == ([], [])
+    assert split_views(1) == ([0], [])
+    scene = SimpleNamespace(names=["only.jpg"])
+    with pytest.raises(ValueError, match="No held-out photos"):
+        score(scene, {}, width=320)

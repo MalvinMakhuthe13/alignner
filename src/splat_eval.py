@@ -157,6 +157,8 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
     """PSNR / SSIM of each splat file on the held-out photos."""
     from skimage.metrics import structural_similarity
     _, test = split_views(len(scene.names), every)
+    if not test:
+        raise ValueError("No held-out photos are available for scoring; add more views or disable held-out scoring.")
     res: Dict[str, Dict[str, float]] = {}
     rows = []
     for name, path in splat_paths.items():

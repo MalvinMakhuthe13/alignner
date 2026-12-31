@@ -3388,7 +3388,7 @@ with t_splat:
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)
                 ss["splat_out"] = {"path": str(out_ply), "info": sinfo}
-                if hold:
+                if hold and sinfo.get("test", 0) > 0:
                     files = {"Alignner": str(out_ply)}
                     if other is not None:
                         op = exp_dir / "compare_other.ply"
@@ -3401,10 +3401,14 @@ with t_splat:
                                                          save_dir=str(cmp_dir))
                     ss["splat_out"]["score_width"] = score_width
                     ss["splat_out"]["cmp_dir"] = str(cmp_dir)
+                elif hold:
+                    ss["splat_out"]["score_warning"] = "This capture has no held-out photo; the only photo was kept for training."
             except ValueError as e:
                 st.error(str(e))
         res = ss.get("splat_out")
         if res:
+            if res.get("score_warning"):
+                st.info(res["score_warning"])
             info = res["info"]
             if info.get("warning"):
                 st.warning(info["warning"])

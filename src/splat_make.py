@@ -146,9 +146,14 @@ def load_colmap(folder: str) -> Scene:
 
 
 def split_views(n: int, every: int = 8) -> Tuple[List[int], List[int]]:
-    """Standard protocol: every 8th photo is held out for scoring."""
+    """Hold out every Nth photo when possible, always retaining training data."""
+    if n <= 0:
+        return [], []
     test = [i for i in range(n) if every and i % every == 0]
-    train = [i for i in range(n) if i not in set(test)]
+    test_set = set(test)
+    train = [i for i in range(n) if i not in test_set]
+    if not train:
+        train, test = [0], []
     return train, test
 
 
