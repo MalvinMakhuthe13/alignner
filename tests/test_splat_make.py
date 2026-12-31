@@ -271,7 +271,6 @@ def test_make_splats_rejects_malformed_geometry_and_camera_calibration(tmp_path)
 
 def test_make_splats_rejects_training_views_that_produce_no_usable_pixels(tmp_path):
     import pytest
-    from types import SimpleNamespace
 
     class Scene:
         xyz = np.random.default_rng(13).normal(size=(120, 3))
