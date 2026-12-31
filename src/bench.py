@@ -724,9 +724,14 @@ def _md(results: dict, rows: List[dict]) -> str:
             lines += [f"Failed: {r['error']}", ""]
             continue
         for k, v in r.items():
-            if k.endswith("per_photo") or k.endswith("_per_view"):
+            if k.endswith("per_photo") or k.endswith("_per_view") or k == "quality_gate":
                 continue
             lines.append(f"- {k}: {v}")
+        gate = r.get("quality_gate")
+        if isinstance(gate, dict):
+            lines.append(f"- Quality gate: {gate.get('overall', 'unknown')}")
+            for check in gate.get("checks", []):
+                lines.append(f"  - {check.get('name', 'check')}: {check.get('status', 'unknown')} — {check.get('summary', '')}")
         lines.append("")
     if rows:
         lines += ["## Against the baseline", "", "| Set | Metric | Before | After | |", "|---|---|---|---|---|"]
@@ -791,6 +796,12 @@ def run(bench_file: str, out_dir: str, *, baseline: Optional[str] = None, only: 
     for result in results.values():
         if isinstance(result, dict) and isinstance(result.get("exports"), dict):
             result["exports"]["report"] = bool(report_ok)
+    # Every benchmark set receives the same six-workstream acceptance evaluation.
+    # Missing evidence stays "unknown"/"incomplete"; a benchmark must never infer a pass.
+    from .quality_gate import evaluate_evidence
+    for result in results.values():
+        if isinstance(result, dict) and "error" not in result:
+            result["quality_gate"] = evaluate_evidence(result)
     results_json.write_text(json.dumps(results, indent=1, default=float))
     results_md.write_text(_md(results, rows))
     return BenchRun(results, rows, str(out))
