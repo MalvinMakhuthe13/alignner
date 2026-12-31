@@ -153,7 +153,7 @@ def split_views(n: int, every: int = 8) -> Tuple[List[int], List[int]]:
     test_set = set(test)
     train = [i for i in range(n) if i not in test_set]
     if not train:
-        train, test = [0], []
+        train, test = list(range(n)), []
     return train, test
 
 

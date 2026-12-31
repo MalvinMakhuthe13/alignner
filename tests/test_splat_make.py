@@ -315,6 +315,7 @@ def test_single_photo_is_kept_for_training_and_cannot_be_scored_as_held_out():
 
     assert split_views(0) == ([], [])
     assert split_views(1) == ([0], [])
+    assert split_views(3, every=1) == ([0, 1, 2], [])
     scene = SimpleNamespace(names=["only.jpg"])
     with pytest.raises(ValueError, match="No held-out photos"):
         score(scene, {}, width=320)
