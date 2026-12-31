@@ -109,6 +109,8 @@ class BundleAdjustmentTrace:
                     grid_counts[vid] = np.zeros((4, 4), dtype=np.int64)
                     observation_counts[vid] = 0
                 x, y = v.keypoints[kp]
+                if not np.isfinite(x) or not np.isfinite(y):
+                    continue
                 ix = int(np.clip(x * 4 / w, 0, 3))
                 iy = int(np.clip(y * 4 / h, 0, 3))
                 grid_counts[vid][iy, ix] += 1
