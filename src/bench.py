@@ -218,32 +218,53 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
         from .splat_eval import load_splats, score
         sp_opts = dict(spec["splats"])
         t1 = time.time()
-        sp, info = splats_from_export(str(out), polish_steps=int(sp_opts.get("polish", 0)),
-                                      view_colour=sp_opts.get("view_colour"),
-                                      progress=lambda f, m: pr(0.6 + 0.3 * f, m))
         ply = work / "splats.ply"
-        write_splat_ply(str(ply), sp)
-        # Read the emitted Gaussian PLY back through the standard 3DGS loader.
-        # Validate finite geometry, opacity, scale and quaternion data before scoring.
-        loaded = load_splats(str(ply))
-        required = ("xyz", "scale", "rot", "alpha", "sh")
-        gaussian_ok = (all(k in loaded for k in required)
-                       and len(loaded["xyz"]) > 0
-                       and len(loaded["xyz"]) == len(sp["xyz"])
-                       and all(np.isfinite(np.asarray(loaded[k])).all() for k in required))
-        res["exports"]["gaussian_ply"] = bool(gaussian_ok)
-        res["exports"]["verified_round_trip"] = bool(res["exports"]["colmap"] and gaussian_ok)
-        sc = score(load_colmap(str(out)), {"alignner": str(ply)}, width=int(sp_opts.get("width", 480)),
-                   save_dir=str(work / "pictures"))["alignner"]
-        res["splats"] = {
-            "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
-            "psnr_covered": round(sc["psnr_covered"], 2),
-            "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
-            "coverage": round(sc["coverage"], 4), "count": sc["splats"],
-            "held_out": sc["views"], "seconds": round(time.time() - t1, 1),
-        }
-        res["splats_per_view"] = sc.get("per_view", [])
-        ply.unlink(missing_ok=True)                 # big, and the score is what's kept
+        try:
+            sp, info = splats_from_export(str(out), polish_steps=int(sp_opts.get("polish", 0)),
+                                          view_colour=sp_opts.get("view_colour"),
+                                          progress=lambda f, m: pr(0.6 + 0.3 * f, m))
+            res["splat_build_info"] = info
+            write_splat_ply(str(ply), sp)
+            # Read the emitted Gaussian PLY back through the standard 3DGS loader.
+            # Validate finite geometry, opacity, scale and quaternion data before scoring.
+            loaded = load_splats(str(ply))
+            required = ("xyz", "scale", "rot", "alpha", "sh")
+            gaussian_ok = (all(k in loaded for k in required)
+                           and len(loaded["xyz"]) > 0
+                           and len(loaded["xyz"]) == len(sp["xyz"])
+                           and all(np.isfinite(np.asarray(loaded[k])).all() for k in required))
+            res["exports"]["gaussian_ply"] = bool(gaussian_ok)
+            res["exports"]["verified_round_trip"] = bool(res["exports"]["colmap"] and gaussian_ok)
+        except Exception as exc:  # noqa: BLE001 — preserve reconstruction evidence if splat export fails
+            res["exports"]["gaussian_ply"] = False
+            res["exports"]["verified_round_trip"] = False
+            res["splats_error"] = f"{type(exc).__name__}: {exc}"
+        else:
+            held_out_available = int(info.get("test", 0)) if isinstance(info, dict) else 0
+            if not (res["exports"]["colmap"] and res["exports"]["gaussian_ply"]):
+                res["splats_error"] = "Held-out scoring skipped because a required export round-trip check failed."
+            elif held_out_available < 2:
+                res["splats_error"] = (
+                    f"Only {held_out_available} genuinely held-out view(s) are available; "
+                    "at least 2 are required. Training views are never relabelled as held out."
+                )
+            else:
+                try:
+                    sc = score(load_colmap(str(out)), {"alignner": str(ply)},
+                               width=int(sp_opts.get("width", 480)),
+                               save_dir=str(work / "pictures"))["alignner"]
+                    res["splats"] = {
+                        "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
+                        "psnr_covered": round(sc["psnr_covered"], 2),
+                        "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
+                        "coverage": round(sc["coverage"], 4), "count": sc["splats"],
+                        "held_out": sc["views"], "seconds": round(time.time() - t1, 1),
+                    }
+                    res["splats_per_view"] = sc.get("per_view", [])
+                except Exception as exc:  # noqa: BLE001 — export remains valid even if scoring dependencies fail
+                    res["splats_error"] = f"held-out scoring failed: {type(exc).__name__}: {exc}"
+        finally:
+            ply.unlink(missing_ok=True)
     _camera_picture(out, work / "pictures" / "cameras_from_above.jpg")
     return res
 
