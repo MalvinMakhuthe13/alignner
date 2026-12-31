@@ -18,7 +18,7 @@ def test_photo_benchmark_preserves_metrics_only_with_genuine_held_out_views(tmp_
         registered_views = [object() for _ in range(16)]
 
         def stats(self):
-            return {"registered": 8, "points": 5000, "mean_reprojection_error_px": 0.7,
+            return {"registered": 16, "points": 5000, "mean_reprojection_error_px": 0.7,
                     "mean_track_length": 3.0}
 
     class FakeSfM:
