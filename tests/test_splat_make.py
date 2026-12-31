@@ -23,6 +23,27 @@ def test_render_single_splat_lands_where_expected():
     assert img[0, 0].sum() == 0
 
 
+
+def test_surface_splat_frames_follow_anisotropic_local_neighbourhoods():
+    from scipy.spatial import cKDTree
+    from src.splat_make import _surface_frames
+
+    x, y = np.meshgrid(np.linspace(-2.0, 2.0, 60), np.linspace(-0.5, 0.5, 30))
+    P = np.column_stack([x.ravel(), y.ravel(), np.zeros(x.size)])
+    N = np.tile(np.array([0.0, 0.0, 1.0]), (len(P), 1))
+    distances, indices = cKDTree(P).query(P, k=9)
+    spacing = np.median(distances[:, 1:], axis=1)
+    t1, t2, scale = _surface_frames(P, N, indices[:, 1:], spacing, 0.65, 0.2)
+
+    assert np.median(scale[:, 0] / scale[:, 1]) > 1.2
+    assert np.mean(np.abs(t1[:, 0])) > 0.8
+    assert np.allclose(np.linalg.norm(t1, axis=1), 1.0, atol=1e-6)
+    assert np.allclose(np.linalg.norm(t2, axis=1), 1.0, atol=1e-6)
+    frames = np.stack([t1, t2, N], axis=2)
+    assert np.allclose(np.linalg.det(frames), 1.0, atol=1e-5)
+    assert np.all(scale[:, 2] < scale[:, 1])
+
+
 def test_make_and_score_splats_from_colmap():
     with tempfile.TemporaryDirectory() as td:
         paths, _, _ = make_scene(td + "/img", n=16)

@@ -289,6 +289,53 @@ def _carry_normals(src_P: np.ndarray, src_N: np.ndarray, P: np.ndarray) -> np.nd
     return out
 
 
+
+def _surface_frames(P: np.ndarray, N: np.ndarray, neighbours: np.ndarray, spacing: np.ndarray,
+                    overlap: float, flat: float, chunk: int = 25000):
+    """Build locally oriented, gently anisotropic surface discs.
+
+    The dominant tangent direction follows the local point distribution. Stretch is
+    capped so sparse or irregular neighbourhoods cannot create giant needle splats.
+    """
+    T1 = np.empty_like(N)
+    scales = np.empty((len(P), 3), dtype=np.float64)
+    for start in range(0, len(P), chunk):
+        end = min(len(P), start + chunk)
+        ids = neighbours[start:end]
+        delta = P[ids] - P[start:end, None, :]
+        normal = N[start:end]
+        height = np.einsum("nki,ni->nk", delta, normal)
+        tangent = delta - height[:, :, None] * normal[:, None, :]
+        cov = np.einsum("nki,nkj->nij", tangent, tangent) / max(1, tangent.shape[1])
+        values, vectors = np.linalg.eigh(cov)
+        major = vectors[:, :, -1]
+        major -= np.einsum("ni,ni->n", major, normal)[:, None] * normal
+        length = np.linalg.norm(major, axis=1)
+        bad = length < 1e-8
+        if bad.any():
+            ref = np.tile(np.array([1.0, 0.0, 0.0]), (end - start, 1))
+            ref[np.abs(normal[:, 0]) > 0.9] = np.array([0.0, 1.0, 0.0])
+            fallback = np.cross(normal, ref)
+            major[bad] = fallback[bad]
+            length[bad] = np.linalg.norm(major[bad], axis=1)
+        major /= np.maximum(length[:, None], 1e-12)
+        ratio = values[:, -1] / np.maximum(values[:, -2], 1e-12)
+        stretch = np.clip(np.sqrt(np.maximum(ratio, 1.0)), 1.0, 1.45)
+        local = spacing[start:end]
+        s1 = np.clip(overlap * local * stretch, 0.55 * local, 1.5 * local)
+        s2 = np.clip(overlap * local / stretch, 0.45 * local, 1.0 * local)
+        T1[start:end] = major
+        scales[start:end, 0] = s1
+        scales[start:end, 1] = s2
+        scales[start:end, 2] = np.maximum(flat * np.sqrt(s1 * s2), 1e-6)
+    T2 = np.cross(N, T1)
+    T2 /= np.maximum(np.linalg.norm(T2, axis=1, keepdims=True), 1e-12)
+    # Re-orthogonalise the first tangent to remove round-off from the normal projection.
+    T1 = np.cross(T2, N)
+    T1 /= np.maximum(np.linalg.norm(T1, axis=1, keepdims=True), 1e-12)
+    return T1, T2, scales
+
+
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.2,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
                 sharpness: float = 2.0, view_colour: bool = False, normals: Optional[np.ndarray] = None,
@@ -311,8 +358,9 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     pr(0.02, "Surface normals")
     workers = int(threads) if threads else -1
     N = _given_normals(P, normals if normals is not None else getattr(scene, "normals", None), workers)
-    dist, _ = cKDTree(P).query(P, k=k + 1, workers=workers)
+    dist, neighbours = cKDTree(P).query(P, k=k + 1, workers=workers)
     spacing = np.median(dist[:, 1:], axis=1)
+    del dist
     typical = float(np.median(spacing))
     if snap:
         # pull each point onto the local surface of its neighbours (depth noise → a thin, crisp surface)
@@ -391,11 +439,7 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     near = cams[cKDTree(cams).query(P)[1]]
     flip = np.einsum("ni,ni->n", near - P, N) < 0
     N[flip] *= -1
-    a = np.where(np.abs(N[:, :1]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 1.0, 0]]))
-    T1 = np.cross(N, a); T1 /= np.linalg.norm(T1, axis=1, keepdims=True)
-    T2 = np.cross(N, T1)
-    sig = overlap * spacing
-    scale = np.stack([sig, sig, np.maximum(flat * sig, 1e-6)], 1)
+    T1, T2, scale = _surface_frames(P, N, neighbours[:, 1:], spacing, overlap, flat)
     rot = _quat_from_basis(T1, T2, N)
     keep = seen & ~lonely
     pr(0.95, "Writing splats")
