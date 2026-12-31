@@ -591,6 +591,13 @@ class IncrementalSfM:
             desc = np.clip(np.rint(desc * 255.0), 0, 255).astype(np.uint8)
         return desc
 
+    @staticmethod
+    def _feature_extraction_workers(available_gb: float, cpu_count: int = 6) -> int:
+        """Keep concurrent full-resolution feature extraction within a RAM budget."""
+        cpus = max(1, int(cpu_count or 1))
+        memory_workers = 1 if available_gb < 8.0 else 2 if available_gb < 10.0 else 3
+        return max(1, min(6, cpus, memory_workers))
+
     def extract(self, paths: List[str]) -> Tuple[Dict[int, Camera], List[View]]:
         import os
         from .cpu_threads import WorkerPool as ThreadPoolExecutor
@@ -605,8 +612,7 @@ class IncrementalSfM:
         if len(paths) >= 100:
             from .room import free_gb
             available = free_gb()
-            memory_workers = 1 if available < 8.0 else 2 if available < 10.0 else 3
-            workers = max(1, min(workers, memory_workers))
+            workers = self._feature_extraction_workers(available, cpus)
         results = []
         # The wide-angle retry only redoes the photos the first try left out (and their
         # neighbours); every other photo keeps the features it already has.
