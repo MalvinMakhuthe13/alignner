@@ -95,6 +95,10 @@ class _Server(ThreadingHTTPServer):
 
 class CaptureServer:
     def __init__(self, session: LiveCapture, port: int = 0, host: str = "0.0.0.0", https: bool = True):
+        # Enforce the commercial entitlement at the service boundary as well as in
+        # the Streamlit UI, so direct Python/API callers cannot bypass the UI toggle.
+        from .licensing import require_feature
+        require_feature("live_capture")
         self.session = session
         self.token_path = self.session.folder / "capture_token"
         try:
