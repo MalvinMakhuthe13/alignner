@@ -116,13 +116,14 @@ class CaptureServer:
         self.seen_path = self.session.folder / "capture_upload_ids.jsonl"
         self.seen: dict = {}
         try:
-            for line in self.seen_path.read_text(encoding="utf-8").splitlines():
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("result"), dict):
-                        self.seen[item["id"]] = item["result"]
-                except (ValueError, TypeError):
-                    continue  # ignore a torn final journal line after an interrupted write
+            with self.seen_path.open("r", encoding="utf-8") as journal:
+                for line in journal:
+                    try:
+                        item = json.loads(line)
+                        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("result"), dict):
+                            self.seen[item["id"]] = item["result"]
+                    except (ValueError, TypeError):
+                        continue  # ignore a torn journal line after an interrupted write
         except OSError:
             pass
         self.lock = threading.Lock()
@@ -133,6 +134,7 @@ class CaptureServer:
         with self.seen_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"id": pid, "result": feedback}, separators=(",", ":")) + "\n")
             stream.flush()
+            os.fsync(stream.fileno())
 
     @property
     def local_url(self) -> str:
