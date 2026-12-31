@@ -68,6 +68,19 @@ def _inspect_input_image(path: str):
             "dark_fraction": round(dark, 4), "bright_fraction": round(bright, 4), "issues": issues}
 
 
+def inspect_input_images(paths) -> dict:
+    """Summarize capture-quality checks for original source photos."""
+    checked = [(Path(path), _inspect_input_image(str(path))) for path in paths]
+    inspected = [(path, quality) for path, quality in checked if quality is not None]
+    poor = [(path, quality) for path, quality in inspected if quality["issues"]]
+    return {
+        "inspected": len(inspected),
+        "poor": len(poor),
+        "poor_fraction": round(len(poor) / max(1, len(inspected)), 4),
+        "poor_images": [path.name for path, _ in poor],
+    }
+
+
 def _component_count(rec, registered):
     """Count disconnected registered-view groups using shared feature tracks."""
     ids = {v.id for v in registered}
