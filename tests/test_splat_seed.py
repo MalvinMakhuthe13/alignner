@@ -230,3 +230,28 @@ def test_video_path_falls_back_without_dense(tmp_path, monkeypatch):
         raise ValueError("no texture")
     job, got, out = _video_job(tmp_path, monkeypatch, fail)
     assert got["dense"] is None and "no texture" in job.result["export_info"]["dense_note"]
+
+@pytest.mark.parametrize("view_colour, exposure_balance, expected", [
+    (False, True, True),
+    (True, False, False),
+    (False, None, True),
+    (True, None, False),
+])
+def test_export_pipeline_propagates_exposure_balance(export, monkeypatch, view_colour, exposure_balance, expected):
+    """The public export option reaches make_splats in both default and explicit modes."""
+    calls = {}
+
+    def fake_make_splats(scene, train, **kwargs):
+        calls.update(kwargs)
+        return {"xyz": np.zeros((1, 3), np.float32)}
+
+    monkeypatch.setattr(M, "make_splats", fake_make_splats)
+    options = {"view_colour": view_colour}
+    if exposure_balance is not None:
+        options["exposure_balance"] = exposure_balance
+    _, info = M.splats_from_export(
+        str(export), hold_out=False, clean=False, surroundings=False, **options
+    )
+    assert calls["exposure_balance"] is expected
+    assert info["exposure_balance"] is expected
+
