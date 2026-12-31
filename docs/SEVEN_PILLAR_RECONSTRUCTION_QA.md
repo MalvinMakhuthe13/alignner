@@ -161,3 +161,9 @@ shared visible points, ignoring clipped and very dark samples and requiring a mi
 before applying a gain. The optional directional-colour fit uses the same streamed balanced
 samples when explicitly enabled. Set `exposure_balance: false` in a photo benchmark to
 compare the unbalanced path on exactly the same capture.
+
+
+Live-capture benchmark results also preserve per-part coverage from the actual capture solve
+(`outside`, `inside`, and `underside`) as `part_coverage`, with
+`underside_coverage` exposed separately. A missing underside value remains unknown rather
+than being presented as complete.

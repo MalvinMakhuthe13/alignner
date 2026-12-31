@@ -40,7 +40,7 @@ A bench file (JSON) lists the sets. Five kinds:
 Paths are relative to the bench file. Each run writes results.json, results.md and
 pictures to its own folder; with a baseline folder every number is compared and anything
 that got worse beyond its tolerance is flagged (and the command exits with 1).
-CPU only, no AI.
+CPU-first, no learned AI matcher; optional CUDA splat refinement is benchmarked when installed.
 """
 from __future__ import annotations
 
