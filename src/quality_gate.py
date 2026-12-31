@@ -88,17 +88,23 @@ def evaluate_evidence(evidence: dict) -> dict:
     photos, registered = _number(r, "photos"), _number(r, "registered")
     reproj, tracks = _number(r, "reprojection_px"), _number(r, "mean_track_length")
     angular, confidence, pose_outliers = (_number(r, k) for k in ("angular_coverage", "confidence", "pose_outliers"))
+    poor_images, inspected_images = (_number(r, k) for k in ("poor_images", "input_images_inspected"))
+    poor_fraction = _number(r, "poor_image_fraction")
     rate = registered / photos if photos is not None and photos > 0 and registered is not None else None
     rm = {k: v for k, v in {
         "photos": photos, "registered": registered, "registration_rate": rate,
         "reprojection_px": reproj, "mean_track_length": tracks,
         "angular_coverage": angular, "confidence": confidence, "pose_outliers": pose_outliers,
+        "poor_images": poor_images, "input_images_inspected": inspected_images,
+        "poor_image_fraction": poor_fraction,
         "evidence_gap": r.get("evidence_gap"), "components": r.get("components"),
     }.items() if v is not None}
     rf, rw = ([] if "reconstruction" not in e or isinstance(e.get("reconstruction"), dict) else ["reconstruction evidence must be an object"]), []
     rf += _numeric_issues(r, ("photos", "registered", "reprojection_px", "mean_track_length",
-                               "angular_coverage", "confidence", "pose_outliers"))
-    rf += _count_issues(r, ("photos", "registered", "components", "pose_outliers"))
+                               "angular_coverage", "confidence", "pose_outliers", "poor_images",
+                               "input_images_inspected", "poor_image_fraction"))
+    rf += _count_issues(r, ("photos", "registered", "components", "pose_outliers",
+                            "poor_images", "input_images_inspected"))
     if photos is not None and photos <= 0:
         rf.append("photos must be greater than zero")
     if registered is not None and photos is not None and registered > photos:
@@ -130,6 +136,12 @@ def evaluate_evidence(evidence: dict) -> dict:
         rw.append("reconstruction evidence confidence is low; do not treat the result as fully validated")
     if pose_outliers is not None and pose_outliers > 0:
         rw.append("camera-pose or track outliers were detected; inspect flagged views before export")
+    if poor_images is not None and inspected_images is not None and poor_images > inspected_images:
+        rf.append("poor image count exceeds the number of inspected source images")
+    if poor_fraction is not None and not 0 <= poor_fraction <= 1:
+        rf.append("poor image fraction must be between 0 and 1")
+    elif poor_fraction is not None and poor_fraction >= 0.20:
+        rw.append("source-photo quality is weak; retake or exclude blurry, dark or overexposed inputs")
     checks.append(_check("reconstruction", rm, rf, rw,
         "Registration and geometric residual checks are within the default guardrails.",
         ("registration_rate", "reprojection_px")))
