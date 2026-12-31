@@ -303,3 +303,13 @@ def test_object_first_cutout_accounting_cannot_exceed_source_photos():
     check = report["checks"][2]
     assert check["status"] == "fail"
     assert "generated and failed cut-outs exceed" in check["summary"]
+
+
+def test_advanced_pillar_does_not_treat_zero_scale_uncertainty_as_perfect_measurement():
+    report = evaluate_evidence({"advanced": {
+        "scale_uncertainty": 0.0, "session_count": 2,
+        "underside_coverage": 0.9, "held_out_views": 8,
+    }})
+    check = report["checks"][6]
+    assert check["status"] == "warn"
+    assert "scale uncertainty is zero" in check["summary"]
