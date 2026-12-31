@@ -31,6 +31,10 @@ def test_bench_run_attaches_peak_ram_elapsed_and_declared_budget(tmp_path, monke
     assert row["elapsed_seconds"] == 12.5
     assert row["ram_budget_gb"] == 2.0
     assert row["exports"]["report"] is True
+    assert row["quality_gate"]["overall"] == "incomplete"
+    assert row["quality_gate"]["checks"][4]["status"] == "pass"
+    assert row["quality_gate"]["checks"][5]["status"] == "pass"
+    assert "Quality gate: incomplete" in (tmp_path / "out" / "results.md").read_text()
     assert (tmp_path / "out" / "results.json").is_file()
     assert (tmp_path / "out" / "results.md").is_file()
 
