@@ -4,7 +4,7 @@ The publisher's Ed25519 private key stays outside this repository and offline.
 Customers receive a signed JSON licence; the application contains only a public key.
 """
 from __future__ import annotations
-import base64, json, os, time, uuid
+import base64, binascii, json, math, os, time, uuid
 from pathlib import Path
 from typing import Optional
 from cryptography.exceptions import InvalidSignature
@@ -15,7 +15,12 @@ def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 
 def _unb64(value: str) -> bytes:
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if not isinstance(value, str) or not value or any(ch.isspace() for ch in value):
+        raise ValueError("Licence contains invalid base64 data.")
+    try:
+        return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Licence contains invalid base64 data.") from exc
 
 def license_file_path() -> Path:
     return Path(os.environ.get("ALIGNNER_LICENSE_FILE", str(Path.home() / ".alignner" / "license.json"))).expanduser()
@@ -40,6 +45,8 @@ def issue_license(payload: dict, private_key) -> dict:
         private_key = serialization.load_pem_private_key(raw, password=None)
     if not isinstance(private_key, Ed25519PrivateKey):
         raise TypeError("private_key must be an Ed25519 private key.")
+    if not isinstance(payload, dict):
+        raise TypeError("payload must be a dictionary.")
     body = dict(payload)
     body.setdefault("version", 1); body.setdefault("license_id", str(uuid.uuid4()))
     body.setdefault("issued_at", int(time.time())); body.setdefault("features", ["live_capture"])
@@ -56,7 +63,7 @@ def issue_license(payload: dict, private_key) -> dict:
     for field in ("issued_at", "not_before", "expires_at"):
         value = body.get(field)
         if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
-                                  or not __import__("math").isfinite(value)):
+                                  or not math.isfinite(value)):
             raise ValueError(f"Licence {field} must be a finite timestamp.")
     if (body.get("issued_at") is not None and body.get("expires_at") is not None
             and body["expires_at"] < body["issued_at"]):
@@ -64,7 +71,9 @@ def issue_license(payload: dict, private_key) -> dict:
     if (body.get("not_before") is not None and body.get("expires_at") is not None
             and body["expires_at"] < body["not_before"]):
         raise ValueError("Licence expiry cannot precede its activation time.")
-    encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    if not isinstance(body.get("license_id"), str) or not body["license_id"].strip():
+        raise ValueError("A licence must have a non-empty licence ID.")
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     return {"payload": _b64(encoded), "signature": _b64(private_key.sign(encoded))}
 
 def verify_license(token, *, feature: Optional[str] = None, now: Optional[float] = None) -> dict:
@@ -73,7 +82,10 @@ def verify_license(token, *, feature: Optional[str] = None, now: Optional[float]
     if key is None:
         raise ValueError("No Alignner licence public key is configured.")
     if isinstance(token, (str, bytes)):
-        token = json.loads(token)
+        try:
+            token = json.loads(token)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Licence file is not valid JSON.") from exc
     if not isinstance(token, dict) or not isinstance(token.get("payload"), str) or not isinstance(token.get("signature"), str):
         raise ValueError("Licence file has an invalid format.")
     encoded = _unb64(token["payload"])
@@ -95,6 +107,8 @@ def verify_license(token, *, feature: Optional[str] = None, now: Optional[float]
             or len(set(features)) != len(features)):
         raise ValueError("Licence features are invalid.")
     current = time.time() if now is None else float(now)
+    if not math.isfinite(current):
+        raise ValueError("Licence verification time must be finite.")
     issued, expires, not_before = payload.get("issued_at"), payload.get("expires_at"), payload.get("not_before")
     for field, value in (("issued_at", issued), ("expires_at", expires), ("not_before", not_before)):
         if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -144,7 +158,11 @@ def require_feature(feature: str) -> dict:
 
 def activate_license(data: bytes, *, feature: str = "live_capture") -> dict:
     """Verify a supplied licence before storing it locally."""
-    payload = verify_license(json.loads(data), feature=feature)
+    try:
+        token = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Licence file is not valid JSON.") from exc
+    payload = verify_license(token, feature=feature)
     path = license_file_path(); path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
     temp.write_text(json.dumps(json.loads(data), indent=2), encoding="utf-8")
