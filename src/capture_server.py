@@ -231,6 +231,9 @@ def _make_handler(server: CaptureServer):
                 return self._send(403, b"Not allowed", "text/plain")
             if urlparse(self.path).path == "/finish":
                 server.session.finished = True
+                server.session._finalized = False
+                server.session._save_manifest()
+                server.session._wake.set()
                 return self._json(200, {"finished": True, "photos": len(server.session.shots)})
             if urlparse(self.path).path == "/settings":
                 q = parse_qs(urlparse(self.path).query)
@@ -239,6 +242,7 @@ def _make_handler(server: CaptureServer):
                 except ValueError:
                     span = 360.0
                 server.session.span = span if span in (90.0, 180.0, 360.0) else 360.0
+                server.session._save_manifest()
                 return self._json(200, {"span": server.session.span})
             if urlparse(self.path).path == "/preview/start":
                 ok = server.session.start_preview()
