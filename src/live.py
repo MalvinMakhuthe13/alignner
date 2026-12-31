@@ -8,6 +8,7 @@ does the work the new photos add.
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import threading
@@ -106,18 +107,30 @@ class CachedSfM(IncrementalSfM):
         if not old_paths.issubset(by_path):
             return self.run(paths)
 
-        # Preserve the optimized intrinsics from the previous solve. New camera IDs
-        # are still taken from extract(); existing IDs must retain their old lens.
-        for cid, old_cam in previous.cameras.items():
-            cam = cams.get(cid)
-            if cam is not None and (cam.width, cam.height) == (old_cam.width, old_cam.height):
-                cam.f, cam.cx, cam.cy = old_cam.f, old_cam.cx, old_cam.cy
-                cam.k, cam.k2, cam.f_prior = old_cam.k, old_cam.k2, old_cam.f_prior
-
+        # Camera IDs may have been split to one lens per image by the previous
+        # solve. Rebuild that mapping by path, not by the newly extracted ID.
+        extracted_cameras = dict(cams)
+        next_camera_id = max(previous.cameras, default=0) + 1
+        new_camera_ids = {}
         for old in previous.views:
             current = by_path[old.path]
+            old_cam = previous.cameras[old.camera_id]
+            cams[old.camera_id] = copy.copy(old_cam)
+            current.camera_id = old.camera_id
             current.rvec = None if old.rvec is None else old.rvec.copy()
             current.tvec = None if old.tvec is None else old.tvec.copy()
+        for current in views:
+            if current.path in old_paths:
+                continue
+            source_id = current.camera_id
+            if source_id not in new_camera_ids:
+                source = extracted_cameras[source_id]
+                cloned = copy.copy(source)
+                cloned.id = next_camera_id
+                cams[next_camera_id] = cloned
+                new_camera_ids[source_id] = next_camera_id
+                next_camera_id += 1
+            current.camera_id = new_camera_ids[source_id]
 
         pairs = self.match(cams, views)
         tracks = self.build_tracks(views, pairs)
