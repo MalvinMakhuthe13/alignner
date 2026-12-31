@@ -369,9 +369,9 @@ def test_capture_server_rejects_malformed_content_length_without_crashing():
         srv = CaptureServer(LiveCapture(td + "/live"), host="127.0.0.1", https=False).start()
         try:
             with socket.create_connection(("127.0.0.1", srv.port), timeout=3) as sock:
-                request = (f"POST /upload?t={srv.token} HTTP/1.1\\r\\n"
-                           f"Host: 127.0.0.1\\r\\nContent-Length: invalid\\r\\n"
-                           "Connection: close\\r\\n\\r\\n").encode()
+                request = (f"POST /upload?t={srv.token} HTTP/1.1\r\n"
+                           f"Host: 127.0.0.1\r\nContent-Length: invalid\r\n"
+                           "Connection: close\r\n\r\n").encode()
                 sock.sendall(request)
                 chunks = []
                 while True:
@@ -380,7 +380,7 @@ def test_capture_server_rejects_malformed_content_length_without_crashing():
                         break
                     chunks.append(chunk)
                 response = b"".join(chunks)
-            assert b"400" in response.split(b"\\r\\n", 1)[0]
+            assert b"400" in response.split(b"\r\n", 1)[0]
             assert b"invalid Content-Length" in response
         finally:
             srv.stop()
