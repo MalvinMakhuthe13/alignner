@@ -140,15 +140,17 @@ def evaluate_evidence(evidence: dict) -> dict:
     psnr_min, ssim_min = (_number(s, k) for k in ("psnr_min", "ssim_min"))
     psnr_covered = _number(s, "psnr_covered")
     views, count = _number(s, "held_out_views"), _number(s, "count")
+    if views is None:
+        views = _number(s, "held_out")
     sm = {k: v for k, v in {
         "psnr_db": psnr, "psnr_min_db": psnr_min, "psnr_covered_db": psnr_covered,
         "ssim": ssim, "ssim_min": ssim_min, "coverage": cov,
         "held_out_views": views, "count": count,
     }.items() if v is not None}
     sf = ([] if "splat" not in e or isinstance(e.get("splat"), dict) else ["splat evidence must be an object"])
-    sf += _numeric_issues(s, ("psnr", "psnr_min", "psnr_covered", "ssim", "ssim_min", "coverage", "held_out_views", "count"))
+    sf += _numeric_issues(s, ("psnr", "psnr_min", "psnr_covered", "ssim", "ssim_min", "coverage", "held_out_views", "held_out", "count"))
     sw = []
-    sf += _count_issues(s, ("held_out_views", "count"))
+    sf += _count_issues(s, ("held_out_views", "held_out", "count"))
     if views is not None and views < 2:
         sf.append("at least two held-out views are required")
     for key, value in (("PSNR", psnr), ("minimum PSNR", psnr_min), ("covered-region PSNR", psnr_covered)):
@@ -214,14 +216,17 @@ def evaluate_evidence(evidence: dict) -> dict:
 
     # 4. Live capture quality and successful solve.
     l = _section(e, "live_capture")
-    score, live_photos, placed, live_cov, quality_rate = (_number(l, k) for k in ("score", "photos", "placed", "coverage", "capture_quality_rate"))
+    score = _number(l, "capture_score")
+    if score is None:
+        score = _number(l, "score")
+    live_photos, placed, live_cov, quality_rate = (_number(l, k) for k in ("photos", "placed", "coverage", "capture_quality_rate"))
     lm = {k: v for k, v in {
         "capture_score": score, "photos": live_photos, "placed": placed, "coverage": live_cov,
         "capture_quality_rate": quality_rate,
         "solve_ok": l.get("solve_ok"),
     }.items() if v is not None}
     lf = ([] if "live_capture" not in e or isinstance(e.get("live_capture"), dict) else ["live_capture evidence must be an object"])
-    lf += _numeric_issues(l, ("score", "photos", "placed", "coverage", "capture_quality_rate"))
+    lf += _numeric_issues(l, ("score", "capture_score", "photos", "placed", "coverage", "capture_quality_rate"))
     lf += _count_issues(l, ("score", "photos", "placed"))
     lw = []
     if "solve_ok" in l and not isinstance(l["solve_ok"], bool):
