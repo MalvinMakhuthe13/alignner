@@ -9,6 +9,7 @@ them, only the recent ones kept. Sets up to ~240 photos are unchanged, and the i
 of sets up to ~130 photos are still all built up front, as before."""
 import sys
 import threading
+from types import SimpleNamespace
 from pathlib import Path
 
 import cv2
@@ -138,3 +139,42 @@ def test_huge_set_lines_up_with_fewer_features_and_says_so(scene):
     assert s.max_features == 4000
     assert "2,500 per photo instead of 4,000" in rec.log[0]
     assert len(rec.registered_views) == len(paths)
+
+
+
+def _large_retry_fixture(n=714, missing=50):
+    s = IncrementalSfM()
+    paths = [f"photo-{i:04d}.jpg" for i in range(n)]
+    # A compact synthetic feature record is enough to exercise retry planning;
+    # actual descriptors are reused by identity for every photo outside the frontier.
+    features = {p: {"pts": np.zeros((1, 2)), "desc": np.zeros((1, 128), np.uint8),
+                    "colors": np.zeros((1, 3), np.uint8)} for p in paths}
+    s._features_of = features
+    placed_paths = paths[:n - missing]
+    first = SimpleNamespace(registered_views=[SimpleNamespace(path=p) for p in placed_paths])
+    return s, paths, first
+
+
+def test_714_photo_capture_allows_small_targeted_wide_angle_frontier():
+    s, paths, first = _large_retry_fixture(missing=50)
+
+    assert s._large_retry_allowed(paths, first)
+    wide, keep, placed = s._retry_plan(paths, first)
+
+    assert len(wide) <= 52                    # 50 missing photos + at most 2 boundary neighbours
+    assert len(keep) == len(paths) - len(wide)
+    assert placed == set(paths[:len(paths) - 50])
+    assert all(keep[p] is s._features_of[p] for p in keep)
+    assert all(p in wide for p in paths[-50:])
+
+
+def test_714_photo_capture_skips_unbounded_wide_angle_frontier():
+    s, paths, first = _large_retry_fixture(missing=150)
+
+    assert not s._large_retry_allowed(paths, first)
+
+
+def test_large_capture_without_a_registered_start_cannot_retry():
+    s, paths, _ = _large_retry_fixture(missing=714)
+
+    assert not s._large_retry_allowed(paths, None)
