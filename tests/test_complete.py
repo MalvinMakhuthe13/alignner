@@ -3,6 +3,8 @@ half-filmed symmetric object, the whole step writes a Brush-ready folder, and a 
 object is left alone."""
 import sys
 import tempfile
+import pytest
+import src.complete as complete_module
 from pathlib import Path
 
 import cv2
@@ -215,22 +217,28 @@ def test_mirror_line_runs_along_the_car_even_with_stray_points_round_it():
     assert ang < 5.0, f"plane angle off by {ang:.1f}°"
 
 
-def test_noop_mirror_fill_preserves_an_existing_output_folder():
+def test_failed_mirror_fill_preserves_previous_output_folder(monkeypatch, tmp_path):
     rng = np.random.default_rng(17)
     P = np.vstack([rng.normal([0.0, -0.5, 0.0], [1.2, 0.4, 0.6], (2500, 3)),
                    rng.normal([1.4, -1.0, 0.8], [0.3, 0.3, 0.3], (1200, 3)),
                    rng.normal([-0.9, -0.2, -0.4], [0.5, 0.2, 0.2], (800, 3))])
     cols = np.full((len(P), 3), 150, np.uint8)
-    with tempfile.TemporaryDirectory() as td:
-        root = _folder(td, P, cols, _half_orbit())
-        out = Path(td) / "out"
-        out.mkdir()
-        sentinel = out / "previous-good-result.txt"
-        sentinel.write_text("keep this result")
-        result = fill_hidden_side(str(root), str(out))
-        assert result.mirrored == 0 and result.skipped
-        assert sentinel.read_text() == "keep this result"
-        assert not list(Path(td).glob(".out.staging*"))
+    root = _folder(str(tmp_path), P, cols, _half_orbit())
+    out = tmp_path / "out"
+    out.mkdir()
+    sentinel = out / "previous-good-result.txt"
+    sentinel.write_text("keep this result")
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("simulated output disk failure")
+
+    monkeypatch.setattr(complete_module, "write_model", fail_write)
+    with pytest.raises(OSError, match="simulated output disk failure"):
+        fill_hidden_side(str(root), str(out))
+
+    assert sentinel.read_text() == "keep this result"
+    assert not list(tmp_path.glob(".out.staging*"))
+    assert not list(tmp_path.glob(".out.backup*"))
 
 
 def test_mirror_fill_refuses_output_that_contains_or_overwrites_input():

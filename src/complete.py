@@ -540,7 +540,11 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
                           skipped=skipped or "No mirrored view was needed.",
                           info={"object_from": how, "mirror_contrast": float(mir.contrast) if mir else 0.0})
     allv = new_views + added
-    write_model(stage, allv, Pout, Cout)
+    try:
+        write_model(stage, allv, Pout, Cout)
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
     # Keep the previous good result until the replacement is complete, then
     # publish with same-filesystem renames and restore the old result on failure.
     moved_old = False

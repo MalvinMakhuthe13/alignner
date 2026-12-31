@@ -155,7 +155,7 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
             continue
         az = math.degrees(math.atan2(float(direction @ side), float(direction @ axis))) % 360.0
         el = math.degrees(math.asin(float(np.clip(direction @ up / length, -1.0, 1.0))))
-        az_bin = min(11, int(az // 30.0))
+        az_bin = int(((az + 15.0) % 360.0) // 30.0)
         el_bin = int(np.clip(np.digitize(el, [-10.0, 25.0, 55.0]), 0, 3))
         az_bins.add(az_bin); el_bins.add(el_bin); az_counts[az_bin] += 1
     angular_coverage = len(az_bins) / 12.0
