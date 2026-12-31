@@ -14,6 +14,8 @@ def test_complete_healthy_evidence_passes_all_workstreams_and_export_checks():
     evidence = {
         "reconstruction": {"photos": 100, "registered": 99, "reprojection_px": 0.7,
                            "mean_track_length": 3.2, "components": 1},
+                           "angular_coverage": 0.85, "confidence": 90, "pose_outliers": 0,
+                           "poor_images": 0, "input_images_inspected": 100, "poor_image_fraction": 0.0,
         "splat": {"psnr": 24.1, "psnr_min": 21.0, "psnr_covered": 25.4,
                  "ssim": 0.81, "ssim_min": 0.74, "coverage": 0.98,
                  "held_out_views": 12, "count": 250000},
@@ -76,7 +78,8 @@ def test_quality_gate_cli_writes_json_report(tmp_path):
 def test_quality_gate_warns_when_reconstruction_components_remain_disconnected():
     report = evaluate_evidence({"reconstruction": {
         "photos": 20, "registered": 20, "reprojection_px": 0.6, "mean_track_length": 4.2,
-        "components": 2}})
+        "components": 2}}, "angular_coverage": 0.8, "confidence": 90, "pose_outliers": 0,
+        "poor_images": 0, "input_images_inspected": 20, "poor_image_fraction": 0.0)
     check = next(x for x in report["checks"] if x["pillar"] == "reconstruction")
     assert check["status"] == "warn"
     assert "disconnected reconstruction components" in check["summary"]
@@ -86,7 +89,7 @@ def test_quality_gate_uses_reconstruction_advisor_evidence():
     report = evaluate_evidence({"reconstruction": {
         "photos": 20, "registered": 20, "reprojection_px": 0.6, "mean_track_length": 4.2,
         "angular_coverage": 0.33, "confidence": 42.0, "pose_outliers": 1,
-        "evidence_gap": "visual_information_missing"}})
+        "evidence_gap": "visual_information_missing"}}, "components": 1, "poor_images": 0, "input_images_inspected": 20, "poor_image_fraction": 0.0)
     check = next(x for x in report["checks"] if x["pillar"] == "reconstruction")
     assert check["status"] == "warn"
     assert check["measurements"]["angular_coverage"] == 0.33
@@ -106,6 +109,9 @@ def test_quality_gate_rejects_out_of_range_image_metrics():
 def test_unknown_pillar_cannot_be_hidden_by_a_warning_elsewhere():
     report = evaluate_evidence({
         "reconstruction": {"photos": 100, "registered": 95, "reprojection_px": 1.5},
+                           "mean_track_length": 3.2, "components": 1, "angular_coverage": 0.8,
+                           "confidence": 90, "pose_outliers": 0, "poor_images": 0,
+                           "input_images_inspected": 100, "poor_image_fraction": 0.0,
     })
     assert report["checks"][0]["status"] == "warn"
     assert report["overall"] == "incomplete"
@@ -237,6 +243,7 @@ def test_quality_gate_consumes_raw_benchmark_result_shapes():
         "reconstruction": {"photos": 100, "registered": 100, "reprojection_px": 0.7,
                            "mean_track_length": 3.5, "components": 1,
                            "angular_coverage": 0.9, "confidence": 90, "pose_outliers": 0},
+                           "poor_images": 0, "input_images_inspected": 100, "poor_image_fraction": 0.0,
         "splats": {"psnr": 24, "psnr_min": 20, "ssim": 0.8, "ssim_min": 0.7,
                    "coverage": 0.95, "held_out": 8, "count": 10000},
         "exports": {"colmap": True, "gaussian_ply": True, "report": True, "verified_round_trip": True},
@@ -313,3 +320,15 @@ def test_advanced_pillar_does_not_treat_zero_scale_uncertainty_as_perfect_measur
     check = report["checks"][6]
     assert check["status"] == "warn"
     assert "scale uncertainty is zero" in check["summary"]
+
+
+
+def test_reconstruction_cannot_pass_without_track_coverage_and_source_health_evidence():
+    report = evaluate_evidence({"reconstruction": {
+        "photos": 100, "registered": 100, "reprojection_px": 0.5,
+    }})
+    check = report["checks"][0]
+    assert check["status"] == "unknown"
+    for field in ("mean_track_length", "components", "angular_coverage",
+                  "poor_images", "input_images_inspected", "poor_image_fraction"):
+        assert field in check["summary"]

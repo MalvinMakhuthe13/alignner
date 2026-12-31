@@ -160,7 +160,9 @@ class CaptureServer:
         tag = _upload_id_tag(pid)
         if not tag:
             return None
-        for shot in self.session.shots:
+        with self.session._lock:
+            shots = tuple(self.session.shots)
+        for shot in shots:
             path = Path(shot.path)
             if not path.stem.endswith("_" + tag):
                 continue

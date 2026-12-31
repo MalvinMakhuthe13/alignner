@@ -25,20 +25,19 @@ def keygen(args):
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
 
     # Exclusive creation prevents silently destroying a publisher's existing key.
-    # If the second file cannot be created, remove only the private file created here.
-    private_created = False
+    # Roll back only files created by this invocation if either write fails.
+    private_created = public_created = False
     try:
         with private_path.open("xb") as stream:
             private_created = True
             stream.write(private_bytes)
-        try:
-            with public_path.open("xb") as stream:
-                stream.write(public_bytes)
-        except BaseException:
-            private_path.unlink(missing_ok=True)
-            raise
+        with public_path.open("xb") as stream:
+            public_created = True
+            stream.write(public_bytes)
     except BaseException:
-        if private_created and private_path.exists() and not public_path.exists():
+        if public_created:
+            public_path.unlink(missing_ok=True)
+        if private_created:
             private_path.unlink(missing_ok=True)
         raise
 

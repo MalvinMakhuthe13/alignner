@@ -145,7 +145,9 @@ def evaluate_evidence(evidence: dict) -> dict:
         rw.append("source-photo quality is weak; retake or exclude blurry, dark or overexposed inputs")
     checks.append(_check("reconstruction", rm, rf, rw,
         "Registration and geometric residual checks are within the default guardrails.",
-        ("registration_rate", "reprojection_px")))
+        ("registration_rate", "reprojection_px", "mean_track_length", "components",
+         "angular_coverage", "confidence", "pose_outliers", "poor_images",
+         "input_images_inspected", "poor_image_fraction")))
 
     # 2. Gaussian-splat render quality on held-out views.
     s = _section(e, "splat") or _section(e, "splats")

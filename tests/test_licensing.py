@@ -172,3 +172,18 @@ def test_license_keygen_creates_distinct_parseable_keypair_with_private_permissi
         serialization.Encoding.Raw, serialization.PublicFormat.Raw
     ) == public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     assert private_path.stat().st_mode & 0o777 == 0o600
+
+
+
+def test_license_keygen_never_overwrites_an_existing_private_key(tmp_path):
+    from argparse import Namespace
+    from tools.license_admin import keygen
+
+    private_path = tmp_path / "private" / "publisher.pem"
+    public_path = tmp_path / "public" / "publisher.pem"
+    private_path.parent.mkdir()
+    private_path.write_text("existing private key", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        keygen(Namespace(private_key=str(private_path), public_key=str(public_path)))
+    assert private_path.read_text(encoding="utf-8") == "existing private key"
+    assert not public_path.exists()
