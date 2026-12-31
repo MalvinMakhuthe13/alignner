@@ -1841,22 +1841,13 @@ class IncrementalSfM:
                 trace.begin_invocation(
                     invocation_id=invocation_id, run_pass=run_pass,
                     unregistered_count=len(unregistered), candidates_with_correspondences=0,
-                    zero_correspondence_count=len(unregistered), minimum_correspondences=threshold)
+                    zero_correspondence_count=0, minimum_correspondences=threshold)
             result = self._register_plain(cams, views, tracks)
             reason = "camera_registered" if result is not None else "plain_registration_failed"
             self._registration_last_termination_reason = reason
             if trace is not None:
-                for offset, v in enumerate(unregistered):
-                    trace.record_candidate({
-                        "invocation_id": invocation_id, "run_pass": run_pass,
-                        "candidate_order": offset, "view_id": int(v.id),
-                        "image": Path(v.path).name, "correspondence_count": 0,
-                        "minimum_correspondences": threshold, "pnp_attempted": False,
-                        "solver_success": None, "inlier_count": 0, "inlier_ratio": None,
-                        "registration_accepted": False, "reason": "plain_registration_path",
-                        "skip_reason": "handled_by_plain_registration", "candidate_evaluated": False,
-                        "elapsed_seconds": 0.0,
-                    })
+                # The plain path performs its own candidate search; do not label
+                # every unregistered view as a zero-correspondence candidate.
                 trace.end_invocation(invocation_id, outcome=reason, termination_reason=reason,
                                      registered_view_id=result)
             return result
