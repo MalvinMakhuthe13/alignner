@@ -50,8 +50,7 @@ def test_torch_ssim_loss_is_differentiable_when_torch_is_installed():
 
 
 try:
-    import torch as _torch
-    _CUDA_AVAILABLE = _torch.cuda.is_available()
+    _CUDA_AVAILABLE = gpu_status()[0]
 except Exception:  # noqa: BLE001
     _CUDA_AVAILABLE = False
 
