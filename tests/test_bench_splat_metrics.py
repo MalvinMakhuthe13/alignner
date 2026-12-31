@@ -2,11 +2,13 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from src import bench, sfm, splat_make, splat_eval
 
 
-def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_path, monkeypatch):
+@pytest.mark.parametrize("held_out_available", [0, 2])
+def test_photo_benchmark_preserves_metrics_only_with_genuine_held_out_views(tmp_path, monkeypatch, held_out_available):
     images = tmp_path / "photos"
     images.mkdir()
     for i in range(8):
@@ -35,7 +37,7 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
         return {"components": 1}
 
     def fake_splats(folder, **kwargs):
-        return {"xyz": [[0, 0, 0]]}, {"train": 6, "test": 2}
+        return {"xyz": [[0, 0, 0]]}, {"train": 8 - held_out_available, "test": held_out_available}
 
     def fake_write(path, splats):
         Path(path).write_bytes(b"ply")
@@ -54,9 +56,10 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
         return {"alignner": {
             "psnr": 23.4, "psnr_min": 17.8, "psnr_covered": 26.1,
             "ssim": 0.79, "ssim_min": 0.61, "coverage": 0.93,
-            "splats": 12345, "views": 2,
-            "per_view": [{"image": "view_00.jpg", "psnr": 17.8, "coverage": 0.93},
-                         {"image": "view_08.jpg", "psnr": 19.0, "coverage": 0.91}],
+            "splats": 12345, "views": held_out_available,
+            "per_view": ([{"image": "view_00.jpg", "psnr": 17.8, "coverage": 0.93},
+                          {"image": "view_08.jpg", "psnr": 19.0, "coverage": 0.91}]
+                         if held_out_available >= 2 else []),
         }}
 
     monkeypatch.setattr(sfm, "IncrementalSfM", FakeSfM)
@@ -80,11 +83,15 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
         {"name": "sample", "images": "photos", "splats": {"polish": 0}},
         tmp_path, work, None, lambda *_: None,
     )
-    assert result["splats"]["coverage"] == 0.93
-    assert result["splats"]["psnr_min"] == 17.8
-    assert result["splats"]["ssim_min"] == 0.61
-    assert result["splats_per_view"][0]["image"] == "view_00.jpg"
     assert result["exports"]["colmap"] is True
     assert result["exports"]["gaussian_ply"] is True
     assert result["exports"]["verified_round_trip"] is True
+    if held_out_available >= 2:
+        assert result["splats"]["coverage"] == 0.93
+        assert result["splats"]["psnr_min"] == 17.8
+        assert result["splats"]["ssim_min"] == 0.61
+        assert result["splats_per_view"][0]["image"] == "view_00.jpg"
+    else:
+        assert "splats" not in result
+        assert "genuinely held-out" in result["splats_error"]
     assert "report" not in result["exports"]  # added by the complete bench runner
