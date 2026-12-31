@@ -152,3 +152,12 @@ With a diagnostics directory enabled, each run writes:
 
 These traces are observational: registration decisions, solver steps and stopping conditions
 remain unchanged. Diagnostic write failures are logged but do not interrupt reconstruction.
+
+
+## Exposure-balanced splat colour
+
+The default photo-splat path estimates robust per-channel exposure/white-balance gains from
+shared visible points, ignoring clipped and very dark samples and requiring a minimum overlap
+before applying a gain. The optional directional-colour fit uses the same streamed balanced
+samples when explicitly enabled. Set `exposure_balance: false` in a photo benchmark to
+compare the unbalanced path on exactly the same capture.
