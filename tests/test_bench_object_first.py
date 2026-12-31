@@ -4,34 +4,33 @@ from pathlib import Path
 
 import numpy as np
 
-from src.splat_measure import ScaleRecord
-from src.quality_gate import evaluate_evidence
-
 from src import bench
+from src.quality_gate import evaluate_evidence
+from src.splat_measure import ScaleRecord
 
 
-def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
+def test_object_first_bench_runs_cutouts_sfm_and_held_out_splats(tmp_path, monkeypatch):
     images = tmp_path / "photos"
     images.mkdir()
     originals = []
-    for name in ("day1_01.jpg", "day1_02.jpg", "day2_01.jpg"):
-        path = images / name
+    for i in range(16):
+        path = images / f"photo_{i:02d}.jpg"
         path.write_bytes(b"photo")
         originals.append(str(path))
     calls = {}
 
     class FakeResult:
-        paths = [str(tmp_path / "cutouts" / "a.png"), str(tmp_path / "cutouts" / "b.png")]
-        cutout_of = {}
-        setups = {originals[0]: "day1", originals[1]: "day1", originals[2]: "day2"}
-        seeds = [originals[0], originals[2]]
-        missing = [originals[2]]
+        paths = [str(tmp_path / "cutouts" / f"cutout_{i:02d}.png") for i in range(16)]
+        cutout_of = {original: cutout for original, cutout in zip(originals, paths)}
+        setups = {original: ("day1" if i < 8 else "day2") for i, original in enumerate(originals)}
+        seeds = [originals[0], originals[8]]
+        missing = []
         how = "test masks"
         masks = {}
         diagnostics = []
 
         def summary(self):
-            return "Object cut out of 2/3 photos from 2 setups"
+            return "Object cut out of 16/16 photos from 2 setups"
 
     def fake_object_first(paths, out_dir, **kwargs):
         calls["object_first"] = (list(paths), kwargs)
@@ -88,7 +87,7 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
         "diagnosis": "well_supported", "evidence_gap": "no_obvious_gap", "confidence": 90.0,
         "angular_coverage": 0.9, "pose_outliers": 0, "components": 1,
         "next_photo_direction": None, "recommendations": [],
-        "image_quality": {"inspected": 3, "poor": 0, "poor_fraction": 0.0, "poor_images": []},
+        "image_quality": {"inspected": 16, "poor": 0, "poor_fraction": 0.0, "poor_images": []},
     })
     monkeypatch.setattr("src.reconstruction_advisor.inspect_input_images", lambda paths: {
         "inspected": len(paths), "poor": 0, "poor_fraction": 0.0, "poor_images": [],
@@ -101,6 +100,7 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
     monkeypatch.setattr("src.splat_eval.load_splats", fake_load_splats)
     monkeypatch.setattr("src.splat_eval.score", fake_score)
     monkeypatch.setattr("src.bench._camera_picture", lambda *args, **kwargs: None)
+
     work = tmp_path / "run"
     work.mkdir()
     (tmp_path / "scale.json").write_text(json.dumps(
@@ -112,13 +112,15 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
          "scale_record": "scale.json", "advanced": {"underside_coverage": 0.85}},
         tmp_path, work, None, lambda *_: None
     )
+
+    assert calls["object_first"][0] == originals
     assert calls["object_first"][1]["use_3d"] is True
     assert calls["sfm_paths"] == FakeResult.paths
     assert result["photos"] == 16
     assert result["reconstruction"]["photos"] == 16
     assert result["setups"] == 2
     assert result["cutouts"] == 16
-    assert result["failed_cutouts"] == 1
+    assert result["failed_cutouts"] == 0
     assert result["registration_rate"] == 1.0
     assert result["reprojection_px"] == 0.8
     assert result["mask_iou"] is None
