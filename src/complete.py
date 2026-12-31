@@ -475,14 +475,14 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
     out.parent.mkdir(parents=True, exist_ok=True)
     stage = out.with_name(f".{out.name}.staging")
     backup = out.with_name(f".{out.name}.backup")
-    # Recover a prior interrupted publication before starting a new build.
+    # Recover only an unambiguous interrupted move. Never delete a pre-existing
+    # staging or backup directory: it may contain user data from another process.
     if backup.exists():
         if out.exists():
-            shutil.rmtree(backup) if backup.is_dir() else backup.unlink()
-        else:
-            backup.replace(out)
+            raise FileExistsError(f"Existing completion backup needs inspection: {backup}")
+        backup.replace(out)
     if stage.exists():
-        shutil.rmtree(stage) if stage.is_dir() else stage.unlink()
+        raise FileExistsError(f"Existing completion staging folder needs inspection: {stage}")
     (stage / "images").mkdir(parents=True)
     up = scene_up(views)
     pr(0.02, "Finding the object")

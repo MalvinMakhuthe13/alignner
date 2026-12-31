@@ -255,3 +255,28 @@ def test_mirror_fill_refuses_output_that_contains_or_overwrites_input():
         with np.testing.assert_raises_regex(ValueError, "separate from"):
             fill_hidden_side(str(root), str(nested))
         assert not nested.exists()
+
+
+def test_mirror_fill_never_deletes_preexisting_stage_or_backup_data(tmp_path):
+    rng = np.random.default_rng(21)
+    P = _car(rng, 1200)
+    cols = np.full((len(P), 3), 150, np.uint8)
+    root = _folder(str(tmp_path), P, cols, _half_orbit())
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "keep.txt").write_text("current output")
+    backup = tmp_path / ".out.backup"
+    backup.mkdir()
+    (backup / "keep.txt").write_text("previous output")
+    with np.testing.assert_raises_regex(FileExistsError, "Existing completion backup"):
+        fill_hidden_side(str(root), str(out))
+    assert (out / "keep.txt").read_text() == "current output"
+    assert (backup / "keep.txt").read_text() == "previous output"
+
+    shutil.rmtree(backup)
+    stage = tmp_path / ".out.staging"
+    stage.mkdir()
+    (stage / "keep.txt").write_text("staged user data")
+    with np.testing.assert_raises_regex(FileExistsError, "Existing completion staging"):
+        fill_hidden_side(str(root), str(out))
+    assert (stage / "keep.txt").read_text() == "staged user data"
