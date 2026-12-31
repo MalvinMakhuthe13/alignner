@@ -489,3 +489,52 @@ def test_capture_server_upload_ids_remain_idempotent_after_restart(tmp_path):
         assert len(resumed.session.shots) == 1
     finally:
         resumed.stop()
+
+
+def test_phone_app_keeps_previous_session_queue_separate_from_new_session():
+    """Unsent photos from an older capture stay local and are never uploaded to a new session."""
+    import functools
+    import http.server
+    import threading
+    from urllib.parse import quote
+    import pytest
+    pw = pytest.importorskip("playwright.sync_api")
+    import src.capture_server as cs
+
+    class Q(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+    root = str(Path(__file__).resolve().parents[1] / "docs" / "capture")
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=root))
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    origin = f"http://localhost:{web.server_address[1]}"
+    old = cs.APP_ORIGIN, cs.APP_URL
+    cs.APP_ORIGIN, cs.APP_URL = origin, origin + "/"
+    with tempfile.TemporaryDirectory() as td:
+        srv = cs.CaptureServer(LiveCapture(td + "/live"), host="127.0.0.1").start()
+        try:
+            link = f"{origin}/#s={quote(f'https://127.0.0.1:{srv.port}', safe='')}&t={srv.token}"
+            with pw.sync_playwright() as p:
+                try:
+                    browser = p.chromium.launch()
+                except Exception:
+                    pytest.skip("no browser installed")
+                context = browser.new_context(ignore_https_errors=True)
+                page = context.new_page()
+                page.goto(link)
+                page.evaluate("""async()=>{const r=indexedDB.open('alignner',1);await new Promise((ok,no)=>{r.onupgradeneeded=()=>r.result.createObjectStore('photos',{keyPath:'id'});r.onsuccess=ok;r.onerror=()=>no(r.error)});
+                    const db=r.result;await new Promise((ok,no)=>{const q=db.transaction('photos','readwrite').objectStore('photos').put({id:'old-session-photo',blob:new Blob(['old'],{type:'image/jpeg'}),mode:'outside',ts:1,sent:false,session:'old-session-token'});q.onsuccess=ok;q.onerror=()=>no(q.error)});db.close()}""")
+                page.reload()
+                assert page.wait_for_function("document.querySelector('#count').textContent.includes('previous-session photo(s) saved')")
+                assert len(srv.session.shots) == 0
+                page.click("#done")
+                assert page.wait_for_function("document.querySelector('#finTxt').textContent.includes('All photos are on the computer')")
+                assert len(srv.session.shots) == 0
+                saved = page.evaluate("""async()=>{const r=indexedDB.open('alignner',1);await new Promise((ok,no)=>{r.onsuccess=ok;r.onerror=()=>no(r.error)});const db=r.result;const a=await new Promise((ok,no)=>{const q=db.transaction('photos','readonly').objectStore('photos').getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error)});db.close();return a}""")
+                assert len(saved) == 1 and saved[0]["id"] == "old-session-photo"
+                browser.close()
+        finally:
+            srv.stop()
+            web.shutdown()
+            cs.APP_ORIGIN, cs.APP_URL = old
