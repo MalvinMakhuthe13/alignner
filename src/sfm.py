@@ -37,6 +37,7 @@ import struct
 import copy
 import os
 import threading
+import time
 from collections import OrderedDict
 from .cpu_threads import WorkerPool as ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -1900,7 +1901,7 @@ class IncrementalSfM:
                 "registration_accepted": reason == "accepted",
                 "reason": reason, "skip_reason": skip_reason,
                 "candidate_evaluated": bool(candidate_evaluated),
-                "elapsed_seconds": (float(__import__("time").perf_counter() - started)
+                "elapsed_seconds": (float(time.perf_counter() - started)
                                     if started is not None else 0.0),
             })
 
