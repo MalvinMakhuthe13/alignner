@@ -103,6 +103,8 @@ def test_object_first_bench_runs_cutouts_then_sfm(tmp_path, monkeypatch):
     )
     assert calls["object_first"][1]["use_3d"] is True
     assert calls["sfm_paths"] == FakeResult.paths
+    assert result["photos"] == 3
+    assert result["reconstruction"]["photos"] == 2
     assert result["setups"] == 2
     assert result["cutouts"] == 2
     assert result["failed_cutouts"] == 1
