@@ -526,6 +526,7 @@ def test_phone_app_keeps_previous_session_queue_separate_from_new_session():
                 page.evaluate("""async()=>{const r=indexedDB.open('alignner',1);await new Promise((ok,no)=>{r.onupgradeneeded=()=>r.result.createObjectStore('photos',{keyPath:'id'});r.onsuccess=ok;r.onerror=()=>no(r.error)});
                     const db=r.result;await new Promise((ok,no)=>{const q=db.transaction('photos','readwrite').objectStore('photos').put({id:'old-session-photo',blob:new Blob(['old'],{type:'image/jpeg'}),mode:'outside',ts:1,sent:false,session:'old-session-token'});q.onsuccess=ok;q.onerror=()=>no(q.error)});db.close()}""")
                 page.reload()
+                assert page.wait_for_function("document.querySelector('#conn').textContent.includes('connected to the computer')")
                 assert page.wait_for_function("document.querySelector('#count').textContent.includes('previous-session photo(s) saved')")
                 time.sleep(4)  # allow the background uploader to attempt any eligible records
                 assert len(srv.session.shots) == 0
