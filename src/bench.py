@@ -492,20 +492,23 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
             res["exports"]["verified_round_trip"] = False
             res["splats_error"] = f"{type(exc).__name__}: {exc}"
         else:
-            try:
-                sc = score(load_colmap(str(out)), {"alignner": str(ply)},
-                           width=int(sp_opts.get("width", 480)),
-                           save_dir=str(work / "pictures"))["alignner"]
-                res["splats"] = {
-                    "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
-                    "psnr_covered": round(sc["psnr_covered"], 2),
-                    "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
-                    "coverage": round(sc["coverage"], 4), "count": sc["splats"],
-                    "held_out": sc["views"], "seconds": round(time.time() - t0, 1),
-                }
-                res["splats_per_view"] = sc.get("per_view", [])
-            except Exception as exc:  # noqa: BLE001 — export remains valid even if scoring dependencies fail
-                res["splats_error"] = f"held-out scoring failed: {type(exc).__name__}: {exc}"
+            if not (res["exports"]["colmap"] and res["exports"]["gaussian_ply"]):
+                res["splats_error"] = "Held-out scoring skipped because a required export round-trip check failed."
+            else:
+                try:
+                    sc = score(load_colmap(str(out)), {"alignner": str(ply)},
+                               width=int(sp_opts.get("width", 480)),
+                               save_dir=str(work / "pictures"))["alignner"]
+                    res["splats"] = {
+                        "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
+                        "psnr_covered": round(sc["psnr_covered"], 2),
+                        "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
+                        "coverage": round(sc["coverage"], 4), "count": sc["splats"],
+                        "held_out": sc["views"], "seconds": round(time.time() - t0, 1),
+                    }
+                    res["splats_per_view"] = sc.get("per_view", [])
+                except Exception as exc:  # noqa: BLE001 — export remains valid even if scoring dependencies fail
+                    res["splats_error"] = f"held-out scoring failed: {type(exc).__name__}: {exc}"
         finally:
             ply.unlink(missing_ok=True)
 
