@@ -294,3 +294,27 @@ def test_mirror_fill_does_not_auto_restore_unmarked_backup_folder(tmp_path):
         fill_hidden_side(str(root), str(out))
     assert not out.exists()
     assert (backup / "keep.txt").read_text() == "unmarked data"
+
+
+def test_noop_mirror_fill_preserves_an_existing_output_folder():
+    rng = np.random.default_rng(17)
+    P = np.vstack([rng.normal([0.0, -0.5, 0.0], [1.2, 0.4, 0.6], (2500, 3)),
+                   rng.normal([1.4, -1.0, 0.8], [0.3, 0.3, 0.3], (1200, 3)),
+                   rng.normal([-0.9, -0.2, -0.4], [0.5, 0.2, 0.2], (800, 3))])
+    cols = np.full((len(P), 3), 150, np.uint8)
+    K = np.array([[500.0, 0, 320], [0, 500.0, 240], [0, 0, 1]])
+    views = []
+    for k, a in enumerate(np.radians(np.arange(0, 360, 10))):
+        R, t = _look(np.array([7 * np.sin(a), -1.6, 7 * np.cos(a)]), np.zeros(3))
+        views.append(View(f"full{k:02d}.png", K, R, t, 640, 480, 1))
+    with tempfile.TemporaryDirectory() as td:
+        root = _folder(td, P, cols, views)
+        out = Path(td) / "out"
+        out.mkdir()
+        sentinel = out / "previous-good-result.txt"
+        sentinel.write_text("keep this result")
+        result = fill_hidden_side(str(root), str(out))
+        assert result.mirrored == 0 and result.skipped
+        assert sentinel.read_text(encoding="utf-8") == "keep this result"
+        assert not list(Path(td).glob(".out.staging*"))
+        assert not list(Path(td).glob(".out.backup*"))
