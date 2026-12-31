@@ -1,8 +1,39 @@
 """Memory-budget regression tests for large-set rescue on low-RAM PCs."""
 from types import SimpleNamespace
 
+import numpy as np
+
 import src.rescue as rescue
 
+
+
+def test_wide_rescue_descriptors_use_disk_store_when_available(tmp_path):
+    from src.disk_store import DiskStore
+
+    class FakeSfM:
+        def __init__(self):
+            self._store = DiskStore(str(tmp_path))
+        def _features_one(self, path, **kwargs):
+            return {
+                "pts": np.arange(100, dtype=np.float64).reshape(50, 2),
+                "desc": np.full((50, 128), 0.25, np.float32),
+                "colors": np.full((50, 3), 120, np.uint8),
+                "w": 800, "h": 600,
+            }
+
+    sfm = FakeSfM()
+    stage = object.__new__(rescue.Rescue)
+    stage.s = sfm
+    stage.views = [SimpleNamespace(path="synthetic.jpg")]
+    stage.wide = {}
+    stage.LEVELS = ((800, 1.0, 50, 15), (800, 2.0, 50, 15), (1200, 1.0, 50, 30))
+    stage._wide_features([0])
+    wide = stage.wide[0]
+    assert wide is not None
+    assert wide.desc.dtype == np.uint8
+    assert not wide.desc.flags.writeable
+    assert wide.pts.dtype == np.float32
+    assert np.allclose(wide.floats(slice(0, 50)), 0.25, atol=1 / 255)
 
 def test_rescue_worker_count_scales_with_available_memory():
     assert rescue.Rescue._feature_workers(4.7, 4) == 1
