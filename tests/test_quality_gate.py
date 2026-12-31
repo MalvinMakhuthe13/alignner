@@ -260,3 +260,26 @@ def test_quality_gate_consumes_raw_benchmark_result_shapes():
     })
     assert live["checks"][3]["status"] == "pass"
     assert live["checks"][4]["status"] == "pass"
+
+
+def test_reconstruction_gate_warns_when_source_photo_quality_is_poor():
+    report = evaluate_evidence({"reconstruction": {
+        "photos": 12, "registered": 12, "reprojection_px": 0.7, "mean_track_length": 4.0,
+        "angular_coverage": 0.95, "confidence": 90, "pose_outliers": 0, "components": 1,
+        "poor_images": 3, "input_images_inspected": 12, "poor_image_fraction": 0.25,
+    }})
+    check = report["checks"][0]
+    assert check["status"] == "warn"
+    assert check["measurements"]["poor_image_fraction"] == 0.25
+    assert "source-photo quality is weak" in check["summary"]
+
+
+def test_reconstruction_gate_rejects_inconsistent_source_photo_quality_counts():
+    report = evaluate_evidence({"reconstruction": {
+        "photos": 12, "registered": 12, "poor_images": 13, "input_images_inspected": 12,
+        "poor_image_fraction": 1.1,
+    }})
+    check = report["checks"][0]
+    assert check["status"] == "fail"
+    assert "poor image count exceeds" in check["summary"]
+    assert "poor image fraction must be between 0 and 1" in check["summary"]
