@@ -33,7 +33,14 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
         Path(path).write_bytes(b"ply")
 
     def fake_load(folder):
-        return object()
+        class Scene:
+            names = ["a.jpg"] * 8
+            R = [np.eye(3)] * 8
+        return Scene()
+
+    def fake_load_splats(path):
+        return {"xyz": np.zeros((1, 3)), "scale": np.ones((1, 3)),
+                "rot": np.ones((1, 4)), "alpha": np.ones(1), "sh": np.zeros((1, 1, 3))}
 
     def fake_score(scene, paths, **kwargs):
         return {"alignner": {
@@ -48,6 +55,7 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
     monkeypatch.setattr(splat_make, "splats_from_export", fake_splats)
     monkeypatch.setattr(splat_make, "write_splat_ply", fake_write)
     monkeypatch.setattr(splat_make, "load_colmap", fake_load)
+    monkeypatch.setattr(splat_eval, "load_splats", fake_load_splats)
     monkeypatch.setattr(splat_eval, "score", fake_score)
     monkeypatch.setattr(bench, "_camera_picture", lambda *args, **kwargs: None)
 
@@ -61,3 +69,7 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
     assert result["splats"]["psnr_min"] == 17.8
     assert result["splats"]["ssim_min"] == 0.61
     assert result["splats_per_view"][0]["image"] == "view_00.jpg"
+    assert result["exports"]["colmap"] is True
+    assert result["exports"]["gaussian_ply"] is True
+    assert result["exports"]["verified_round_trip"] is True
+    assert "report" not in result["exports"]  # added by the complete bench runner

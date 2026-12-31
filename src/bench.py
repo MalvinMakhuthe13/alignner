@@ -136,6 +136,7 @@ def _alpha(path: str) -> Optional[np.ndarray]:
 
 def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
     from .sfm import IncrementalSfM, export_colmap
+    from .splat_make import load_colmap
     imgs = _images(root / spec["images"])
     t0 = time.time()
     sfm = IncrementalSfM(progress=lambda f, m: pr(0.6 * f, m), **spec.get("align", {}))
@@ -144,6 +145,14 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
     out = work / "colmap"
     shutil.rmtree(out, ignore_errors=True)
     export_colmap(rec, str(out))
+    # Re-open the actual export through Alignner's importer; file existence alone
+    # is not enough to call a COLMAP export interoperable.
+    colmap_ok = False
+    try:
+        exported_scene = load_colmap(str(out))
+        colmap_ok = bool(exported_scene.names) and len(exported_scene.names) == len(exported_scene.R)
+    except Exception:  # noqa: BLE001 — record failed export validation in the report
+        colmap_ok = False
     st = rec.stats()
     err = st.get("mean_reprojection_error_px")
     from .reconstruction_advisor import diagnose
@@ -159,7 +168,8 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
                               "mean_track_length": round(float(st["mean_track_length"] or 0), 2),
                               "angular_coverage": advisor["angular_coverage"],
                               "confidence": advisor["confidence"], "pose_outliers": advisor["pose_outliers"],
-                               "components": advisor["components"]}}
+                               "components": advisor["components"]},
+           "exports": {"colmap": colmap_ok, "verified_round_trip": colmap_ok}}
     ref = None
     if spec.get("reference"):
         ref = root / spec["reference"]
@@ -171,7 +181,7 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
         res["vs_baseline_per_photo"] = cmp_.get("per_photo", {})
     if spec.get("splats") is not None:
         from .splat_make import splats_from_export, write_splat_ply, load_colmap
-        from .splat_eval import score
+        from .splat_eval import load_splats, score
         sp_opts = dict(spec["splats"])
         t1 = time.time()
         sp, info = splats_from_export(str(out), polish_steps=int(sp_opts.get("polish", 0)),
@@ -179,6 +189,15 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
                                       progress=lambda f, m: pr(0.6 + 0.3 * f, m))
         ply = work / "splats.ply"
         write_splat_ply(str(ply), sp)
+        # Read the emitted Gaussian PLY back through the standard 3DGS loader.
+        # Validate finite geometry, opacity, scale and quaternion data before scoring.
+        loaded = load_splats(str(ply))
+        required = ("xyz", "scale", "rot", "alpha", "sh")
+        gaussian_ok = (all(k in loaded for k in required)
+                       and len(loaded["xyz"]) == len(sp["xyz"])
+                       and all(np.isfinite(np.asarray(loaded[k])).all() for k in required))
+        res["exports"]["gaussian_ply"] = bool(gaussian_ok)
+        res["exports"]["verified_round_trip"] = bool(res["exports"]["colmap"] and gaussian_ok)
         sc = score(load_colmap(str(out)), {"alignner": str(ply)}, width=int(sp_opts.get("width", 480)),
                    save_dir=str(work / "pictures"))["alignner"]
         res["splats"] = {
@@ -716,6 +735,15 @@ def run(bench_file: str, out_dir: str, *, baseline: Optional[str] = None, only: 
     if base is not None and (base / "results.json").exists():
         old = json.loads((base / "results.json").read_text())
     rows = compare(results, old)
-    (out / "results.json").write_text(json.dumps(results, indent=1, default=float))
-    (out / "results.md").write_text(_md(results, rows))
+    results_json, results_md = out / "results.json", out / "results.md"
+    results_json.write_text(json.dumps(results, indent=1, default=float))
+    results_md.write_text(_md(results, rows))
+    # Report evidence is true only after both machine-readable and human-readable
+    # artifacts have actually been written.
+    report_ok = results_json.is_file() and results_json.stat().st_size > 0 and results_md.is_file() and results_md.stat().st_size > 0
+    for result in results.values():
+        if isinstance(result, dict) and isinstance(result.get("exports"), dict):
+            result["exports"]["report"] = bool(report_ok)
+    results_json.write_text(json.dumps(results, indent=1, default=float))
+    results_md.write_text(_md(results, rows))
     return BenchRun(results, rows, str(out))
