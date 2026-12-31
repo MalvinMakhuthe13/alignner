@@ -106,6 +106,8 @@ def verify_license(token, *, feature: Optional[str] = None, now: Optional[float]
             or any(not isinstance(x, str) or not x.strip() for x in features)
             or len(set(features)) != len(features)):
         raise ValueError("Licence features are invalid.")
+    if isinstance(now, bool):
+        raise ValueError("Licence verification time must be finite.")
     current = time.time() if now is None else float(now)
     if not math.isfinite(current):
         raise ValueError("Licence verification time must be finite.")
