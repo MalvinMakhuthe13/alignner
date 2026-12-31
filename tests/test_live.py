@@ -472,7 +472,7 @@ def test_capture_server_upload_ids_remain_idempotent_after_restart(tmp_path):
         with urllib.request.urlopen(request) as response:
             first_result = json.loads(response.read())
         assert first_result["index"] == 0
-        assert (folder / "capture_upload_ids.json").is_file()
+        assert (folder / "capture_upload_ids.jsonl").is_file()
     finally:
         first.stop()
 
