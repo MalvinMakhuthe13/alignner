@@ -30,6 +30,8 @@ Set `ALIGNNER_REQUIRE_LICENSE=1` in a commercial build. Without enforcement, loc
 development remains usable without a licence. Do not ship the private key. Verification
 is offline and requires no FUMOCA account or licensing server.
 
-This implementation enforces feature entitlement and expiry. It does not yet provide
-online seat counting, device activation limits, subscriptions, payment processing, or
-revocation of already-issued offline licences.
+This implementation enforces feature entitlement and expiry in the application UI
+and again at the capture-server construction boundary, so direct Python callers cannot
+start the phone capture service while a required licence is missing or invalid. It does
+not yet provide online seat counting, device activation limits, subscriptions, payment
+processing, or revocation of already-issued offline licences.
