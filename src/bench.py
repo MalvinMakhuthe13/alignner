@@ -639,6 +639,13 @@ def run_live_capture(spec: dict, root: Path, work: Path, base: Optional[Path], p
         shots = status.get("shots") or []
         accepted = sum(1 for shot in shots if shot.get("ok") is True)
         parts = status.get("parts") or {}
+        part_coverage = {}
+        for part_name in ("outside", "inside", "underside"):
+            part = parts.get(part_name)
+            if isinstance(part, dict) and part.get("value") is not None:
+                value = float(part["value"])
+                if np.isfinite(value):
+                    part_coverage[part_name] = round(value, 4)
         stats = session.rec.stats() if session.rec is not None else {}
         solve_ok = session.rec is not None and not status.get("error")
         advisor = None
@@ -663,6 +670,8 @@ def run_live_capture(spec: dict, root: Path, work: Path, base: Optional[Path], p
             "solve_ok": solve_ok,
             "capture_score": int(status.get("score", 0)),
             "coverage": round(float((parts.get("coverage") or {}).get("value", 0.0)), 4),
+            "part_coverage": part_coverage,
+            "underside_coverage": part_coverage.get("underside"),
             "dome": status.get("dome", []),
             "next_instruction": status.get("next"),
             "solve_seconds": round(float(status.get("solve_seconds", elapsed)), 2),

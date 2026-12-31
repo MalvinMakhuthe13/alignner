@@ -38,7 +38,8 @@ def test_live_capture_bench_replays_photos_and_reports_coverage(tmp_path, monkey
             return {
                 "photos": 4, "placed": 4, "score": 92, "solve_seconds": 1.5,
                 "shots": [{"ok": True}, {"ok": True}, {"ok": False}, {"ok": True}],
-                "parts": {"coverage": {"value": 0.95}},
+                "parts": {"coverage": {"value": 0.95}, "outside": {"value": 1.0},
+                         "inside": {"value": 0.75}, "underside": {"value": 0.5}},
                 "dome": [{"sectors": [1] * 12}], "next": "Coverage complete.",
                 "error": None,
             }
@@ -65,6 +66,8 @@ def test_live_capture_bench_replays_photos_and_reports_coverage(tmp_path, monkey
     assert result["solve_ok"] is True
     assert result["capture_score"] == 92
     assert result["coverage"] == 0.95
+    assert result["part_coverage"] == {"outside": 1.0, "inside": 0.75, "underside": 0.5}
+    assert result["underside_coverage"] == 0.5
     assert result["reprojection_px"] == 0.72
     assert result["reconstruction"]["photos"] == 4
     assert result["reconstruction"]["mean_track_length"] == 3.4
