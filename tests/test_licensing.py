@@ -41,3 +41,49 @@ def test_local_mode_does_not_require_a_license(monkeypatch, tmp_path):
     monkeypatch.setenv("ALIGNNER_LICENSE_FILE", str(tmp_path / "missing.json"))
     status = license_status("live_capture")
     assert status["allowed"] and not status["licensed"] and not status["required"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("version", True),
+    ("issued_at", True),
+    ("expires_at", True),
+    ("not_before", True),
+    ("expires_at", float("inf")),
+    ("features", ["live_capture", ""]),
+    ("features", ["live_capture", "live_capture"]),
+])
+def test_signed_malformed_payloads_are_rejected(monkeypatch, tmp_path, field, value):
+    private = _keys(monkeypatch, tmp_path)
+    body = {
+        "version": 1,
+        "license_id": "test-license",
+        "customer": "Test Customer",
+        "issued_at": int(time.time()),
+        "expires_at": int(time.time()) + 3600,
+        "features": ["live_capture"],
+    }
+    body[field] = value
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    token = {
+        "payload": base64.urlsafe_b64encode(encoded).decode().rstrip("="),
+        "signature": base64.urlsafe_b64encode(private.sign(encoded)).decode().rstrip("="),
+    }
+    with pytest.raises(ValueError):
+        verify_license(token, feature="live_capture")
+
+
+@pytest.mark.parametrize("features", [[], [""], ["live_capture", "live_capture"], [1]])
+def test_issuer_rejects_invalid_feature_entitlements(features):
+    with pytest.raises(ValueError, match="feature"):
+        issue_license({"customer": "Test Customer", "features": features}, Ed25519PrivateKey.generate())
+
+
+def test_issuer_rejects_blank_customer():
+    with pytest.raises(ValueError, match="customer"):
+        issue_license({"customer": "  ", "features": ["live_capture"]}, Ed25519PrivateKey.generate())
+
+
+def test_issuer_rejects_boolean_timestamps():
+    with pytest.raises(ValueError, match="timestamp"):
+        issue_license({"customer": "Test Customer", "features": ["live_capture"], "issued_at": True},
+                      Ed25519PrivateKey.generate())
