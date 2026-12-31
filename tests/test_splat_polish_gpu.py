@@ -82,3 +82,12 @@ def test_gpu_backend_runs_one_step_on_tiny_scene(tmp_path):
     assert out["xyz"].shape == (1, 3)
     assert out["f_rest"].shape == (1, 9)
     assert np.isfinite(out["xyz"]).all()
+
+
+def test_quaternion_normal_matches_rotated_surface_axis():
+    from src.splat_polish_gpu import _quaternion_normals
+    identity = np.array([[1.0, 0.0, 0.0, 0.0]], np.float32)
+    np.testing.assert_allclose(_quaternion_normals(identity), [[0.0, 0.0, 1.0]], atol=1e-6)
+    half = np.sqrt(0.5)
+    rotate_x_90 = np.array([[half, half, 0.0, 0.0]], np.float32)
+    np.testing.assert_allclose(_quaternion_normals(rotate_x_90), [[0.0, -1.0, 0.0]], atol=1e-6)

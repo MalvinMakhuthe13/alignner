@@ -698,12 +698,25 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
     surface_count = len(sp["xyz"])
     info["surface_splats"] = surface_count
     info["view_colour"] = use_view_colour
+    if splat_budget and not surroundings and len(sp["xyz"]) > splat_budget:
+        sp = thin_splats(sp, splat_budget)
+        surface_count = len(sp["xyz"])
+        info["surface_splats"] = surface_count
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
         info["surroundings"] = binfo["added"]
         info["floor_replaced"] = binfo.get("floor_splats_replaced", 0)
         if splat_budget and len(sp["xyz"]) > splat_budget:
-            sp = cap_with_background(sp, len(sp["xyz"]) - binfo["added"], splat_budget)
+            before_cap = len(sp["xyz"])
+            n_bg = int(binfo["added"])
+            n_surface = before_cap - n_bg
+            if n_bg > 0 and n_surface > 0:
+                keep_bg = max(1, min(n_bg, int(round(splat_budget * n_bg / before_cap))))
+                surface_count = max(1, splat_budget - keep_bg)
+            else:
+                surface_count = min(n_surface, splat_budget)
+            sp = cap_with_background(sp, n_surface, splat_budget)
+            info["surface_splats"] = surface_count
     if polish_steps:
         if polish_backend == "gpu":
             from .splat_polish_gpu import polish_gpu
@@ -739,8 +752,8 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
         from .closeup_place import add_closeups
         sp, parts = add_closeups(folder, scene, sp, progress=lambda f, m: pr(0.96 + 0.03 * f, m))
         info["closeups"] = [p.__dict__ for p in parts]
-        if splat_budget:
-            sp = thin_splats(sp, splat_budget)
+    if splat_budget and len(sp["xyz"]) > splat_budget:
+        sp = thin_splats(sp, splat_budget)
     info["splats"] = len(sp["xyz"])
     pr(1.0, f"{len(sp['xyz']):,} splats")
     return sp, info

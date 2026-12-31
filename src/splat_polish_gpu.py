@@ -93,6 +93,18 @@ def _make_sh(sp: Dict[str, np.ndarray]) -> np.ndarray:
     return np.concatenate([dc, rest_k], axis=1)
 
 
+def _quaternion_normals(quaternions: np.ndarray) -> np.ndarray:
+    """Return the third rotation-matrix column for wxyz Gaussian quaternions."""
+    q = np.asarray(quaternions, dtype=np.float32)
+    if q.ndim != 2 or q.shape[1] != 4 or not np.isfinite(q).all():
+        raise ValueError("quaternions must be a finite N×4 array.")
+    q = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-8)
+    w, x, y, z = q.T
+    return np.column_stack((2 * (x * z + w * y),
+                            2 * (y * z - w * x),
+                            1 - 2 * (x * x + y * y))).astype(np.float32)
+
+
 def polish_gpu(
     scene,
     sp: Dict[str, np.ndarray],
@@ -328,6 +340,7 @@ def polish_gpu(
     result = dict(sp)
     result["xyz"] = means.detach().cpu().numpy().astype(np.float32)
     result["rot"] = F.normalize(quats.detach(), dim=-1).cpu().numpy().astype(np.float32)
+    result["normal"] = _quaternion_normals(result["rot"])
     result["scale"] = log_scales.detach().cpu().numpy().astype(np.float32)
     result["opacity"] = opacity_logits.detach().cpu().numpy().astype(np.float32)
     sh_np = sh.detach().cpu().numpy().astype(np.float32)
