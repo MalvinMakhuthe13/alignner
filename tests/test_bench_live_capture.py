@@ -12,6 +12,7 @@ def test_live_capture_bench_replays_photos_and_reports_coverage(tmp_path, monkey
     for name in ("a.jpg", "b.jpg", "c.jpg", "d.jpg"):
         (images / name).write_bytes(name.encode())
     calls = []
+    stopped = []
 
     class FakeRec:
         def stats(self):
@@ -29,6 +30,9 @@ def test_live_capture_bench_replays_photos_and_reports_coverage(tmp_path, monkey
 
         def solve(self):
             return None
+
+        def stop(self):
+            stopped.append(True)
 
         def status(self):
             return {
@@ -66,6 +70,7 @@ def test_live_capture_bench_replays_photos_and_reports_coverage(tmp_path, monkey
     assert result["reconstruction"]["mean_track_length"] == 3.4
     assert result["reconstruction"]["poor_images"] == 0
     assert result["advisor"]["diagnosis"] == "well_supported"
+    assert stopped == [True]
 
 
 def test_live_capture_bench_refuses_less_than_three_usable_photos(tmp_path, monkeypatch):
