@@ -17,7 +17,7 @@ def test_complete_healthy_evidence_passes_all_workstreams_and_export_checks():
         "splat": {"psnr": 24.1, "psnr_min": 21.0, "psnr_covered": 25.4,
                  "ssim": 0.81, "ssim_min": 0.74, "coverage": 0.98,
                  "held_out_views": 12, "count": 250000},
-        "object_centric": {"setups": 3, "cutouts": 100, "failed_cutouts": 0,
+        "object_centric": {"photos": 100, "setups": 3, "cutouts": 100, "failed_cutouts": 0,
                            "registration_rate": 0.98, "mask_iou": 0.91},
         "live_capture": {"score": 91, "photos": 80, "placed": 79, "coverage": 0.94,
                         "capture_quality_rate": 0.98, "solve_ok": True},
@@ -96,7 +96,7 @@ def test_quality_gate_uses_reconstruction_advisor_evidence():
 def test_quality_gate_rejects_out_of_range_image_metrics():
     report = evaluate_evidence({
         "splat": {"psnr": 20, "ssim": 1.2, "coverage": 1.1, "held_out_views": 4},
-        "object_centric": {"setups": 2, "cutouts": 5, "failed_cutouts": 0,
+        "object_centric": {"photos": 5, "setups": 2, "cutouts": 5, "failed_cutouts": 0,
                            "registration_rate": 1.4, "mask_iou": 1.1},
     })
     assert report["checks"][1]["status"] == "fail"
