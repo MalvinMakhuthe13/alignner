@@ -248,3 +248,43 @@ def test_make_splats_rejects_missing_training_views_and_invalid_inputs():
     scene.xyz[0, 0] = np.nan
     with pytest.raises(ValueError, match="non-finite coordinates"):
         make_splats(scene, [0])
+
+
+def test_make_splats_rejects_malformed_geometry_and_camera_calibration(tmp_path):
+    import pytest
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError, match="N×3"):
+        make_splats(SimpleNamespace(xyz=np.zeros((120, 2)), names=["photo.jpg"]), [0])
+    points = np.random.default_rng(12).normal(size=(120, 3))
+    with pytest.raises(ValueError, match="smaller than the point count"):
+        make_splats(SimpleNamespace(xyz=points, names=["photo.jpg"]), [0], k=120)
+
+    scene = SimpleNamespace(
+        xyz=points, names=["photo.jpg"], paths=[str(tmp_path / "missing.jpg")],
+        size=[(640, 480)], R=[np.eye(2)], t=[np.zeros(3)],
+        K=[np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])],
+    )
+    with pytest.raises(ValueError, match="invalid camera pose"):
+        make_splats(scene, [0])
+
+
+def test_make_splats_rejects_training_views_that_produce_no_usable_pixels(tmp_path):
+    import pytest
+    from types import SimpleNamespace
+
+    class Scene:
+        xyz = np.random.default_rng(13).normal(size=(120, 3))
+        names = ["missing.jpg"]
+        paths = [str(tmp_path / "missing.jpg")]
+        size = [(640, 480)]
+        R = [np.eye(3)]
+        t = [np.array([0.0, 0.0, 5.0])]
+        K = [np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])]
+
+        @staticmethod
+        def centre(index):
+            return np.array([0.0, 0.0, -5.0])
+
+    with pytest.raises(ValueError, match="No usable pixels"):
+        make_splats(Scene(), [0])
