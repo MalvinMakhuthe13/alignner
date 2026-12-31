@@ -609,7 +609,7 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
                        splat_budget: Optional[int] = None, sh_degree: Optional[int] = None,
                        threads: Optional[int] = None, seed_share: float = 0.8, use_normals: bool = True,
                        view_colour: Optional[bool] = None, guard: Optional[Callable[..., Optional[str]]] = None,
-                        polish_backend: str = "cpu") -> Tuple[Dict[str, np.ndarray], dict]:
+                       polish_backend: str = "cpu") -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
     (splats, info); info["warning"] says when there are too few points to

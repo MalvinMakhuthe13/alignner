@@ -3339,16 +3339,17 @@ with t_splat:
                 "Maximum": (1800, 560, 280, 1.8),
             }
             steps, polish_width, polish_crop, max_growth = profiles[quality]
-        with st.expander("CPU performance and quality controls"):
-            polish_width = st.select_slider("Refinement image width", [320, 400, 480, 560, 640],
-                                            value=polish_width,
-                                            help="Lower widths are faster and use less RAM. Keep this identical when comparing refinement settings.")
-            polish_crop = st.select_slider("Random training crop", [160, 200, 240, 280, 320],
-                                           value=polish_crop,
-                                           help="Smaller crops reduce CPU work per step. Larger crops give each step more scene context.")
-            max_growth = st.select_slider("Maximum splat growth", [1.0, 1.2, 1.4, 1.6, 1.8],
-                                          value=max_growth,
-                                          help="Caps CPU densification relative to the initial splat count. Higher values use more RAM.")
+        if polish_backend == "cpu":
+            with st.expander("CPU performance and quality controls"):
+                polish_width = st.select_slider("Refinement image width", [320, 400, 480, 560, 640],
+                                                value=polish_width,
+                                                help="Lower widths are faster and use less RAM. Keep this identical when comparing refinement settings.")
+                polish_crop = st.select_slider("Random training crop", [160, 200, 240, 280, 320],
+                                               value=polish_crop,
+                                               help="Smaller crops reduce CPU work per step. Larger crops give each step more scene context.")
+                max_growth = st.select_slider("Maximum splat growth", [1.0, 1.2, 1.4, 1.6, 1.8],
+                                              value=max_growth,
+                                              help="Caps CPU densification relative to the initial splat count. Higher values use more RAM.")
         by_angle_exp = (exp_dir / "shot_angles.json").exists()
         hold = c2.toggle("Score on unseen photos", not by_angle_exp, disabled=by_angle_exp,
                          help="Every 8th photo is kept out of splat making and used to score the result "
