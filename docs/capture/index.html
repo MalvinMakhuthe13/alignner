@@ -122,8 +122,9 @@ const tx=(m)=>db.transaction('photos',m).objectStore('photos');
 const put=o=>new Promise((resolve,reject)=>{const q=tx('readwrite').put(o);q.onsuccess=()=>resolve();q.onerror=()=>reject(q.error||new Error('Photo storage write failed'))});
 const all=()=>new Promise((resolve,reject)=>{const q=tx('readonly').getAll();q.onsuccess=()=>resolve(q.result);q.onerror=()=>reject(q.error||new Error('Photo storage read failed'))});
 const del=id=>new Promise((resolve,reject)=>{const q=tx('readwrite').delete(id);q.onsuccess=()=>resolve();q.onerror=()=>reject(q.error||new Error('Photo storage delete failed'))});
-async function counts(){const a=await all();taken=a.length;const w=a.filter(p=>!p.sent).length;
- $('count').innerHTML=`${taken}<small>taken · ${w} waiting</small>`;return a}
+async function counts(){const a=await all(),current=a.filter(p=>p.session===TOKEN),previous=a.filter(p=>p.session!==TOKEN&&!p.sent);
+ taken=current.length;const w=current.filter(p=>!p.sent).length;const f=current.filter(p=>p.failed&&!p.sent).length;
+ $('count').innerHTML=`${taken}<small>taken · ${w} waiting${f?' · '+f+' failed':''}${previous.length?' · '+previous.length+' previous-session photo(s) saved':''}</small>`;return a}
 // ───────────── motion sensors: rough coverage when the computer can't be reached
 let heading=null,tilt=null,head0=null;
 function onOri(e){if(e.webkitCompassHeading!=null)heading=e.webkitCompassHeading;else if(e.alpha!=null)heading=360-e.alpha;
@@ -143,7 +144,7 @@ function localDome(a){const bands=[[-10,25,12],[25,55,12],[55,90.1,6]].map(([lo,
 // ───────────── sending: oldest first, retries forever, the computer ignores duplicates
 let sending=false;
 async function pump(){if(sending||!SERVER||!sessionOk)return;sending=true;
- try{const a=(await all()).filter(p=>!p.sent&&!p.failed).sort((x,y)=>x.ts-y.ts);
+ try{const a=(await all()).filter(p=>p.session===TOKEN&&!p.sent&&!p.failed).sort((x,y)=>x.ts-y.ts);
   for(const p of a){const r=await fetch(`${SERVER}/upload?t=${TOKEN}&mode=${p.mode}&id=${p.id}`,{method:'POST',body:p.blob});
    if(r.status===403){sessionOk=false;msg('That session has ended — scan a new QR code to send the waiting photos','bad');break}
    const j=await r.json();if(!r.ok){msg(j.error||'Upload failed — photo kept on this phone','bad');p.failed=true;p.error=j.error||'Upload failed';await put(p);break}
@@ -270,7 +271,7 @@ $('mSession').onclick=async()=>{const a=await all();const w=a.filter(p=>!p.sent)
  $('sInfo').textContent=(SERVER?`Connected to ${SERVER.replace(/^https?:\/\//,'')}${sessionOk?'':' (session ended)'}.`:'Not connected to a computer.')+` ${w} photo(s) waiting on this phone, ${a.length-w} sent.`;
  $('sheet').style.display='block'};
 $('sClose').onclick=()=>$('sheet').style.display='none';
-$('sRetry').onclick=async()=>{try{sessionOk=!!SERVER;for(const p of await all())if(!p.sent){p.failed=false;p.error=null;await put(p)}pump()}
+$('sRetry').onclick=async()=>{try{sessionOk=!!SERVER;for(const p of await all())if(p.session===TOKEN&&!p.sent){p.failed=false;p.error=null;await put(p)}pump()}
  catch(e){msg('Could not read the saved photo queue. Do not clear browser data; try reopening this capture page.','bad')}};
 $('sClear').onclick=async()=>{try{for(const p of await all())if(p.sent)await del(p.id);counts();$('mSession').onclick()}
  catch(e){msg('Could not update phone photo storage.','bad')}};
@@ -318,13 +319,13 @@ async function finish(){if(finishing)return;finishing=true;auto=false;
  while(Date.now()<deadline){let a;try{a=await all()}catch(e){
   document.getElementById('finTxt').textContent='Could not read the saved photo queue. Do not clear browser data; reopen this capture page and try again.';
   finishing=false;return}
-  const waiting=a.filter(p=>!p.sent);
+  const waiting=a.filter(p=>p.session===TOKEN&&!p.sent);
   document.getElementById('finTxt').textContent=waiting.length?`Sending the last ${waiting.length} photo(s)…`:'All photos are on the computer.';
   if(!waiting.length&&!sending)break;
   if(waiting.some(p=>p.failed)||!SERVER||!sessionOk)break;
   if(!sending)pump();
   await new Promise(r=>setTimeout(r,500))}
- try{const a=await all(),waiting=a.filter(p=>!p.sent);
+ try{const a=await all(),waiting=a.filter(p=>p.session===TOKEN&&!p.sent);
   if(!SERVER||!sessionOk)throw new Error('no active computer session');
   if(waiting.length||sending){const failed=waiting.filter(p=>p.failed).length;
    document.getElementById('finTxt').textContent=failed?`${failed} photo(s) could not be uploaded. They are still saved on this phone. Open Session to retry or save/share them.`:`${waiting.length} photo(s) are still waiting for the computer. Keep this app open and try Done again when connected.`;
