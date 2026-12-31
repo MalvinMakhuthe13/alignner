@@ -117,3 +117,18 @@ def test_verifier_rejects_non_finite_clock(monkeypatch, tmp_path):
     token = issue_license({"customer": "Test", "features": ["live_capture"]}, private)
     with pytest.raises(ValueError, match="finite"):
         verify_license(token, now=float("nan"))
+
+
+
+def test_verifier_rejects_boolean_clock(monkeypatch, tmp_path):
+    private = _keys(monkeypatch, tmp_path)
+    token = issue_license({"customer": "Test", "features": ["live_capture"]}, private)
+    with pytest.raises(ValueError, match="finite"):
+        verify_license(token, now=True)
+
+
+def test_activation_rejects_invalid_json_without_writing_license(monkeypatch, tmp_path):
+    _keys(monkeypatch, tmp_path)
+    with pytest.raises(ValueError, match="JSON"):
+        activate_license(b"{")
+    assert not (tmp_path / "license.json").exists()
