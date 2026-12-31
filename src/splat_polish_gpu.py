@@ -10,7 +10,7 @@ reconstruct cameras or replace COLMAP/dense stereo.
 """
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Union
 from collections import OrderedDict
 
 import cv2
@@ -118,7 +118,7 @@ def polish_gpu(
     distortion_weight: float = 0.01,
     progress: Optional[Callable[[float, str], None]] = None,
     return_stats: bool = False,
-) -> Dict[str, np.ndarray]:
+) -> Union[Dict[str, np.ndarray], tuple[Dict[str, np.ndarray], dict]]:
     """Refine an existing Alignner splat set on CUDA with gsplat 2DGS."""
     try:
         import torch
@@ -355,7 +355,8 @@ def polish_gpu(
         "steps": int(steps),
         "effective_width": int(effective_width),
         "peak_vram_gb": round(float(peak_gb), 3),
-        "vram_budget_gb": round(float(total_bytes / 1024**3), 3),
+        "vram_budget_gb": round(float(free_bytes / 1024**3), 3),
+        "device_vram_gb": round(float(total_bytes / 1024**3), 3),
     }
-    pr(1.0, f"GPU refinement complete · peak VRAM {peak_gb:.2f} GB / {total_bytes / 1024**3:.2f} GB")
+    pr(1.0, f"GPU refinement complete · peak VRAM {peak_gb:.2f} GB / {free_bytes / 1024**3:.2f} GB available at start")
     return (result, stats) if return_stats else result
