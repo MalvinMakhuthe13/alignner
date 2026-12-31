@@ -217,3 +217,16 @@ def test_advanced_pillar_warns_on_poor_measured_coverage_and_scale():
     assert check["status"] == "warn"
     assert "scale uncertainty exceeds 5%" in check["summary"]
     assert "underside coverage is below 50%" in check["summary"]
+
+
+def test_quality_gate_accepts_the_benchmarks_emitted_live_and_held_out_field_names():
+    report = evaluate_evidence({
+        "splat": {"psnr": 24.0, "psnr_min": 20.0, "ssim": 0.8, "ssim_min": 0.7,
+                  "coverage": 0.95, "held_out": 4, "count": 1000},
+        "live_capture": {"capture_score": 85, "photos": 10, "placed": 10,
+                         "coverage": 0.9, "capture_quality_rate": 1.0, "solve_ok": True},
+    })
+    assert report["checks"][1]["status"] == "pass"
+    assert report["checks"][1]["measurements"]["held_out_views"] == 4
+    assert report["checks"][3]["status"] == "pass"
+    assert report["checks"][3]["measurements"]["capture_score"] == 85
