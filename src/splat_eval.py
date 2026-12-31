@@ -153,13 +153,13 @@ def render(sp: Dict[str, np.ndarray], K: np.ndarray, R: np.ndarray, t: np.ndarra
 
 
 def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: int = 640,
-          save_dir: Optional[str] = None, progress=None) -> Dict[str, Dict[str, float]]:
+          save_dir: Optional[str] = None, progress=None) -> Dict[str, dict]:
     """PSNR / SSIM of each splat file on the held-out photos."""
     from skimage.metrics import structural_similarity
     _, test = split_views(len(scene.names), every)
     if not test:
         raise ValueError("No held-out photos are available for scoring; add more views or disable held-out scoring.")
-    res: Dict[str, Dict[str, float]] = {}
+    res: Dict[str, dict] = {}
     rows = []
     for name, path in splat_paths.items():
         sp = load_splats(path)
@@ -173,9 +173,16 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
             ren, alpha = render(sp, K, scene.R[i], scene.t[i], w, h, with_alpha=True)
             gt = cv2.resize(cv2.imread(scene.paths[i]), (w, h), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0
             keep = export_keep(scene.paths[i], (w, h))
+            row.append((ren * 255).astype(np.uint8)[:, :, ::-1])
+            if keep is not None and not bool(keep.any()):
+                # An empty mask is not a perfect score. Record it as skipped and
+                # exclude it from all aggregate quality measurements.
+                per_view.append({"image": scene.names[i], "skipped": True,
+                                 "reason": "held-out evaluation mask contains no valid pixels"})
+                continue
             if keep is not None:                                    # left out: neither side is judged there
                 gt = np.where(keep[..., None], gt, ren)
-            mse = float(np.mean((ren - gt) ** 2)) if keep is None else float(np.mean((ren[keep] - gt[keep]) ** 2)) if keep.any() else 0.0
+            mse = float(np.mean((ren - gt) ** 2)) if keep is None else float(np.mean((ren[keep] - gt[keep]) ** 2))
             ps.append(10 * np.log10(1.0 / max(mse, 1e-10)))
             ss.append(float(structural_similarity(gt, ren, channel_axis=2, data_range=1.0)))
             m = alpha > 0.5                                         # where the splats actually draw
@@ -185,12 +192,13 @@ def score(scene: Scene, splat_paths: Dict[str, str], *, every: int = 8, width: i
             pcv = 10 * np.log10(1.0 / max(float(np.mean((ren[m] - gt[m]) ** 2)), 1e-10)) if m.any() else 0.0
             if m.any():
                 pc.append(pcv)
-            row.append((ren * 255).astype(np.uint8)[:, :, ::-1])
             per_view.append({"image": scene.names[i], "psnr": ps[-1], "ssim": ss[-1], "psnr_covered": pcv,
-                             "coverage": cov[-1]})
+                             "coverage": cov[-1], "skipped": False})
             if progress:
                 progress(f"{name}: view {n + 1}/{len(test)}")
-        res[name] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "psnr_min": float(np.min(ps)), "ssim_min": float(np.min(ss)), "views": len(test), "splats": len(sp["xyz"]),
+        if not ps:
+            raise ValueError(f"No held-out photos with valid evaluation masks were available for {name}.")
+        res[name] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "psnr_min": float(np.min(ps)), "ssim_min": float(np.min(ss)), "views": len(ps), "held_out_candidates": len(test), "skipped_views": len(test) - len(ps), "splats": len(sp["xyz"]),
                      "psnr_covered": float(np.mean(pc)) if pc else 0.0, "coverage": float(np.mean(cov)),
                      "per_view": per_view}
         rows.append(row)

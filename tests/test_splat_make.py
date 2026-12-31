@@ -318,3 +318,25 @@ def test_single_photo_is_kept_for_training_and_cannot_be_scored_as_held_out():
     scene = SimpleNamespace(names=["only.jpg"])
     with pytest.raises(ValueError, match="No held-out photos"):
         score(scene, {}, width=320)
+
+
+def test_empty_held_out_masks_are_skipped_not_reported_as_perfect_scores(monkeypatch):
+    from types import SimpleNamespace
+    from src import splat_eval
+
+    image = np.zeros((32, 32, 3), np.uint8)
+    scene = SimpleNamespace(
+        names=[f"view_{i}.jpg" for i in range(16)],
+        paths=[f"view_{i}.jpg" for i in range(16)],
+        size=[(32, 32)] * 16,
+        K=[np.array([[20., 0, 16], [0, 20., 16], [0, 0, 1.]])] * 16,
+        R=[np.eye(3)] * 16,
+        t=[np.zeros(3)] * 16,
+    )
+    monkeypatch.setattr(splat_eval, "load_splats", lambda _path: {"xyz": np.zeros((1, 3))})
+    monkeypatch.setattr(splat_eval, "render", lambda _sp, _K, _R, _t, w, h, with_alpha=False:
+                        (np.zeros((h, w, 3), np.float32), np.zeros((h, w), np.float32)))
+    monkeypatch.setattr(splat_eval.cv2, "imread", lambda _path: image)
+    monkeypatch.setattr(splat_eval, "export_keep", lambda _path, _size: np.zeros((32, 32), bool))
+    with pytest.raises(ValueError, match="No held-out photos with valid evaluation masks"):
+        splat_eval.score(scene, {"empty-mask": "unused.ply"}, width=32)
