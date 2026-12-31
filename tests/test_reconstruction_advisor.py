@@ -103,3 +103,29 @@ def test_advisor_rejects_a_non_positive_track_sample_limit():
     rec = _reconstruction([0, 90, 180, 270])
     with pytest.raises(ValueError, match="positive integer"):
         diagnose(rec, max_tracks_per_view=0)
+
+
+def test_advisor_separates_blurry_dark_and_glared_inputs_from_geometry_gaps(tmp_path):
+    rec = _reconstruction(list(range(0, 360, 30)))
+    rng = np.random.default_rng(4)
+    for i, view in enumerate(rec.views):
+        if i == 0:
+            image = np.zeros((480, 640, 3), np.uint8)
+        elif i == 1:
+            image = np.full((480, 640, 3), 128, np.uint8)
+        elif i == 2:
+            image = np.full((480, 640, 3), 255, np.uint8)
+        else:
+            image = rng.integers(0, 256, (480, 640, 3), dtype=np.uint8)
+        path = tmp_path / f"input_{i:02d}.jpg"
+        assert cv2.imwrite(str(path), image)
+        view.path = str(path)
+
+    result = diagnose(rec)
+
+    assert result["image_quality"]["inspected"] == 12
+    assert result["image_quality"]["poor"] == 3
+    assert result["diagnosis"] == "poor_input_images"
+    assert result["evidence_gap"] == "poor_input_images"
+    assert any("Retake or exclude 3 low-quality source photo(s)" in x for x in result["recommendations"])
+    assert all(result["per_view"][i]["input_quality"]["issues"] for i in range(3))
