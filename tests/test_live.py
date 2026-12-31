@@ -361,3 +361,91 @@ def test_live_cached_feature_mode_switch_back_invalidates_pair_matches(monkeypat
     assert sfm._active_feature_mode["a.jpg"] is False
     assert calls == [("a.jpg", False), ("b.jpg", False), ("a.jpg", True)]
 
+
+
+def test_capture_server_rejects_malformed_content_length_without_crashing():
+    import socket
+    with tempfile.TemporaryDirectory() as td:
+        srv = CaptureServer(LiveCapture(td + "/live"), host="127.0.0.1", https=False).start()
+        try:
+            with socket.create_connection(("127.0.0.1", srv.port), timeout=3) as sock:
+                request = (f"POST /upload?t={srv.token} HTTP/1.1\\r\\n"
+                           f"Host: 127.0.0.1\\r\\nContent-Length: invalid\\r\\n"
+                           "Connection: close\\r\\n\\r\\n").encode()
+                sock.sendall(request)
+                response = sock.recv(4096)
+            assert b"400" in response.split(b"\\r\\n", 1)[0]
+            assert b"invalid Content-Length" in response
+        finally:
+            srv.stop()
+
+
+def test_phone_app_keeps_rejected_uploads_and_will_not_finish_early(monkeypatch, tmp_path):
+    """A rejected HTTP upload remains on-device; Done cannot finalize a partial session."""
+    import functools
+    import http.server
+    import threading
+    import pytest
+    pw = pytest.importorskip("playwright.sync_api")
+    import src.capture_server as cs
+
+    class Q(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+    root = str(Path(__file__).resolve().parents[1] / "docs" / "capture")
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=root))
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    origin = f"http://localhost:{web.server_address[1]}"
+    old_origin, old_url, old_limit = cs.APP_ORIGIN, cs.APP_URL, cs.MAX_UPLOAD
+    cs.APP_ORIGIN, cs.APP_URL, cs.MAX_UPLOAD = origin, origin + "/", 1
+    with tempfile.TemporaryDirectory() as td:
+        srv = cs.CaptureServer(LiveCapture(td + "/live"), host="127.0.0.1").start()
+        try:
+            from urllib.parse import quote
+            link = f"{origin}/#s={quote(f'http://127.0.0.1:{srv.port}', safe='')}&t={srv.token}"
+            with pw.sync_playwright() as p:
+                try:
+                    browser = p.chromium.launch(args=["--use-fake-device-for-media-stream",
+                                                      "--use-fake-ui-for-media-stream"])
+                except Exception:
+                    pytest.skip("no browser installed")
+                ctx = browser.new_context(permissions=["camera"])
+                page = ctx.new_page()
+                page.goto(link)
+                page.click("#go")
+
+                deadline = time.time() + 25
+                while time.time() < deadline and "photo too large" not in page.inner_text("#msg"):
+                    time.sleep(0.3)
+                assert "photo too large" in page.inner_text("#msg")
+                assert len(srv.session.shots) == 0
+
+                page.click("#done")
+                deadline = time.time() + 10
+                while time.time() < deadline and "could not be uploaded" not in page.inner_text("#finTxt"):
+                    time.sleep(0.2)
+                assert "could not be uploaded" in page.inner_text("#finTxt")
+                assert not srv.session.finished
+
+                cs.MAX_UPLOAD = old_limit
+                page.click("#mSession")
+                page.click("#sRetry")
+                deadline = time.time() + 25
+                while time.time() < deadline and len(srv.session.shots) == 0:
+                    time.sleep(0.3)
+                assert len(srv.session.shots) >= 1
+                deadline = time.time() + 10
+                while time.time() < deadline and "0 waiting" not in page.inner_text("#count"):
+                    time.sleep(0.2)
+                assert "0 waiting" in page.inner_text("#count")
+                page.click("#done")
+                deadline = time.time() + 15
+                while time.time() < deadline and not srv.session.finished:
+                    time.sleep(0.3)
+                assert srv.session.finished
+                browser.close()
+        finally:
+            srv.stop()
+            web.shutdown()
+            cs.APP_ORIGIN, cs.APP_URL, cs.MAX_UPLOAD = old_origin, old_url, old_limit
