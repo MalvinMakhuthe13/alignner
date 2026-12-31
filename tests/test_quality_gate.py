@@ -344,3 +344,13 @@ def test_performance_gate_rejects_gpu_vram_over_budget():
     assert check["status"] == "fail"
     assert check["measurements"]["peak_vram_gb"] == 5.5
     assert "measured peak VRAM exceeds" in check["summary"]
+
+
+def test_performance_gate_reads_gpu_vram_metrics_from_benchmark_root():
+    report = evaluate_evidence({
+        "elapsed_seconds": 30, "peak_ram_gb": 4.0, "ram_budget_gb": 8.0,
+        "peak_vram_gb": 5.5, "vram_budget_gb": 4.0,
+    })
+    check = report["checks"][4]
+    assert check["status"] == "fail"
+    assert "measured peak VRAM exceeds" in check["summary"]

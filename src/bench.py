@@ -524,10 +524,19 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
         sp_opts = dict(spec["splats"])
         ply = work / "splats.ply"
         try:
-            sp, info = splats_from_export(str(out), polish_steps=int(sp_opts.get("polish", 0)),
-                                          view_colour=sp_opts.get("view_colour"),
-                                          progress=lambda f, m: pr(0.9 + 0.1 * f, m))
+            sp, info = splats_from_export(
+                str(out), polish_steps=int(sp_opts.get("polish", 0)),
+                polish_backend=str(sp_opts.get("polish_backend", "cpu")),
+                polish_width=int(sp_opts.get("width", 480)),
+                structure=float(sp_opts.get("structure", 0.2)),
+                view_colour=sp_opts.get("view_colour"),
+                progress=lambda f, m: pr(0.9 + 0.1 * f, m))
             res["splat_build_info"] = info
+            gpu_metrics = info.get("gpu_refinement") if isinstance(info, dict) else None
+            if isinstance(gpu_metrics, dict):
+                res["peak_vram_gb"] = gpu_metrics.get("peak_vram_gb")
+                res["vram_budget_gb"] = gpu_metrics.get("vram_budget_gb")
+                res["gpu_backend"] = gpu_metrics.get("backend")
             write_splat_ply(str(ply), sp)
             loaded = load_splats(str(ply))
             required = ("xyz", "scale", "rot", "alpha", "sh")
