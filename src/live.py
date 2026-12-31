@@ -8,6 +8,7 @@ does the work the new photos add.
 """
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -76,6 +77,108 @@ class CachedSfM(IncrementalSfM):
             out = self._loop_check(out, cameras, views)
         return out
 
+    def extend(self, previous: Reconstruction, paths: List[str], *, final: bool = False) -> Reconstruction:
+        """Extend a solved session without rebuilding its established geometry.
+
+        Existing camera poses and triangulated tracks are carried forward by their
+        (view, keypoint) observations. Only newly registered views receive PnP and
+        local bundle adjustment; a global refinement is run periodically and at finish.
+        If the old geometry cannot be mapped safely, fall back to a clean full solve.
+        """
+        paths = [str(p) for p in paths]
+        old_paths = {v.path for v in previous.views}
+        if not old_paths or not old_paths.issubset(set(paths)) or not getattr(self, "_gauge", None):
+            return self.run(paths)
+
+        new_paths = set(paths) - old_paths
+        if not new_paths:
+            if not final:
+                return previous
+            self.log = list(previous.log)
+            self._refine_all(previous.cameras, previous.views, previous.tracks)
+            self.colorize(previous.views, previous.tracks)
+            self._note("Final live-capture refinement completed.")
+            return Reconstruction(previous.cameras, previous.views, previous.tracks,
+                                  previous.pairs, self.log, previous.extra)
+
+        cams, views = self.extract(paths)
+        by_path = {v.path: v for v in views}
+        if not old_paths.issubset(by_path):
+            return self.run(paths)
+
+        # Preserve the optimized intrinsics from the previous solve. New camera IDs
+        # are still taken from extract(); existing IDs must retain their old lens.
+        for cid, old_cam in previous.cameras.items():
+            cam = cams.get(cid)
+            if cam is not None and (cam.width, cam.height) == (old_cam.width, old_cam.height):
+                cam.f, cam.cx, cam.cy = old_cam.f, old_cam.cx, old_cam.cy
+                cam.k, cam.k2, cam.f_prior = old_cam.k, old_cam.k2, old_cam.f_prior
+
+        for old in previous.views:
+            current = by_path[old.path]
+            current.rvec = None if old.rvec is None else old.rvec.copy()
+            current.tvec = None if old.tvec is None else old.tvec.copy()
+
+        pairs = self.match(cams, views)
+        tracks = self.build_tracks(views, pairs)
+
+        # Re-associate old 3D points to the rebuilt tracks through exact feature
+        # observations. Conflicting old points are rejected rather than averaged
+        # into a false surface.
+        track_for_observation = {
+            (vid, kp): ti
+            for ti, track in enumerate(tracks)
+            for vid, kp in track.obs.items()
+        }
+        votes = [[] for _ in tracks]
+        old_xyz = [np.asarray(t.xyz, dtype=np.float64) for t in previous.tracks if t.xyz is not None]
+        for old in previous.tracks:
+            if old.xyz is None:
+                continue
+            mapped = {track_for_observation.get((vid, kp)) for vid, kp in old.obs.items()}
+            if len(mapped) == 1 and None not in mapped:
+                votes[next(iter(mapped))].append(np.asarray(old.xyz, dtype=np.float64))
+
+        extent = 1.0
+        if old_xyz:
+            extent = max(float(np.linalg.norm(np.ptp(np.asarray(old_xyz), axis=0))), 1e-3)
+        carried = 0
+        for track, points in zip(tracks, votes):
+            if not points:
+                continue
+            values = np.asarray(points)
+            centre = np.median(values, axis=0)
+            if float(np.max(np.linalg.norm(values - centre, axis=1))) <= max(1e-4, extent * 0.02):
+                track.xyz = centre
+                carried += 1
+
+        minimum = max(5, min(20, int(0.10 * max(1, len(previous.points)))))
+        if carried < minimum:
+            self.log = list(previous.log)
+            self._note(f"Incremental geometry mapping was insufficient ({carried}/{minimum} tracks); using a full solve.")
+            return self.run(paths)
+
+        self.log = list(previous.log)
+        self._pnp_tried = {}
+        self._scope = self._index = None
+        before = sum(v.registered for v in views)
+        added = self.register_ready(cams, views, tracks)
+        self.triangulate(cams, views, tracks)
+
+        self._incremental_since_global = getattr(self, "_incremental_since_global", 0) + added
+        if final or self._incremental_since_global >= 5:
+            self._refine_all(cams, views, tracks)
+            self._incremental_since_global = 0
+        self.colorize(views, tracks)
+        after = sum(v.registered for v in views)
+        self._note(
+            f"Incremental update: retained {carried:,} established 3D tracks; "
+            f"registered {max(0, after - before):,} additional photo(s)."
+        )
+        if final:
+            self._note("Final live-capture refinement completed.")
+        return Reconstruction(cams, views, tracks, pairs, self.log, previous.extra)
+
     def candidate_pairs(self, n, views=None):
         # called by IncrementalSfM.match: only the pairs not matched before
         return getattr(self, "_todo", None) if getattr(self, "_todo", None) is not None \
@@ -119,19 +222,52 @@ class Shot:
 class LiveCapture:
     """One capture session. Thread-safe: add() from any thread, a worker re-solves."""
 
-    def __init__(self, folder: str, *, has_inside: bool = False, has_under: bool = False, span: float = 360,
-                 max_features: int = 6000, feature_max_side: int = 1600, min_new: int = 1):
+    def __init__(self, folder: str, *, has_inside: Optional[bool] = None, has_under: Optional[bool] = None,
+                 span: Optional[float] = None, max_features: int = 6000,
+                 feature_max_side: int = 1600, min_new: int = 1):
         self.folder = Path(folder); self.folder.mkdir(parents=True, exist_ok=True)
-        self.has_inside = has_inside
-        self.has_under = has_under
-        self.span = span
+        self._manifest = self.folder / "session.json"
+        try:
+            saved = json.loads(self._manifest.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                saved = {}
+        except (OSError, ValueError, TypeError):
+            saved = {}
+        self.has_inside = bool(saved.get("has_inside", False) if has_inside is None else has_inside)
+        self.has_under = bool(saved.get("has_under", False) if has_under is None else has_under)
+        self.span = float(saved.get("span", 360) if span is None else span)
+        if self.span not in (90.0, 180.0, 360.0):
+            self.span = 360.0
         self.shots: List[Shot] = []
+        self._next_index = 0
+        # A session directory is its durable queue: restore every complete photo and
+        # its mode after a process restart. Descriptors and poses are rebuilt safely.
+        for photo in sorted(self.folder.glob("live_*")):
+            parts = photo.stem.split("_")
+            if len(parts) < 3 or parts[0] != "live":
+                continue
+            try:
+                index = int(parts[1])
+            except ValueError:
+                continue
+            mode = parts[2] if parts[2] in MODES else "outside"
+            try:
+                raw = photo.read_bytes()
+                img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            except OSError:
+                img = None
+            if img is None:
+                continue
+            self.shots.append(Shot(str(photo), mode, photo_check(img)))
+            self._next_index = max(self._next_index, index + 1)
+        self.has_inside = self.has_inside or any(s.mode == "inside" for s in self.shots)
+        self.has_under = self.has_under or any(s.mode == "under" for s in self.shots)
         self.rec: Optional[Reconstruction] = None
         self.solving = False
         self.solves = 0
         self.last_solve_s = 0.0
         self.error: Optional[str] = None
-        self.min_new = min_new
+        self.min_new = max(1, int(min_new))
         self._solved_count = 0
         self._lock = threading.RLock()
         self._wake = threading.Event()
@@ -140,8 +276,25 @@ class LiveCapture:
                               affine=False, guided=False, complete=False, rescue=False, local_contrast=False)
         self._status: dict = {}
         self.preview: dict = {"state": "none"}
-        self.finished = False          # the phone said "Done": the computer takes over
+        self.finished = bool(saved.get("finished", False))
+        self._finalized = False
         self._worker: Optional[threading.Thread] = None
+        self._save_manifest()
+
+    def _save_manifest(self) -> None:
+        """Persist capture settings and completion state atomically beside the photos."""
+        data = {"version": 1, "has_inside": self.has_inside, "has_under": self.has_under,
+                "span": self.span, "finished": self.finished}
+        temp = self._manifest.with_suffix(".json.tmp")
+        try:
+            temp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+            temp.replace(self._manifest)
+        except OSError:
+            # The photos remain recoverable even if settings cannot be persisted.
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # -- photos in
     def add(self, data: bytes, mode: str = "outside", name: Optional[str] = None) -> dict:
@@ -154,16 +307,22 @@ class LiveCapture:
             raise ValueError("not an image")
         ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg"
         with self._lock:
-            n = len(self.shots)
+            n = self._next_index
+            self._next_index += 1
             p = self.folder / f"live_{n:04d}_{mode}{ext}"
-            p.write_bytes(data)
+            temp = p.with_name(p.name + ".tmp")
+            temp.write_bytes(data)
+            temp.replace(p)
             chk = photo_check(img)
             # quick link test against the latest photos (before any solve)
             chk["links_recent"] = self._quick_links(img, n)
-            if n and chk["links_recent"] < 25:
+            if self.shots and chk["links_recent"] < 25:
                 chk["issues"].append("doesn't overlap the last photos — take smaller steps")
                 chk["ok"] = False
             self.shots.append(Shot(str(p), mode, chk))
+            self.finished = False
+            self._finalized = False
+            self._save_manifest()
         self._wake.set()
         return {"index": n, **chk}
 
@@ -198,6 +357,8 @@ class LiveCapture:
         if self._worker is None:
             self._worker = threading.Thread(target=self._loop, daemon=True)
             self._worker.start()
+            if len(self.shots) >= 3 and (self.rec is None or self._solved_count < len(self.shots) or self.finished):
+                self._wake.set()
 
     def stop(self):
         self._stop.set(); self._wake.set()
@@ -209,16 +370,16 @@ class LiveCapture:
                 break
             with self._lock:
                 n = len(self.shots)
-            if n >= 3 and n - self._solved_count >= self.min_new:
-                self.solve()
+            if n >= 3 and (n - self._solved_count >= self.min_new or (self.finished and not self._finalized)):
+                self.solve(final=self.finished)
 
-    def solve(self):
+    def solve(self, *, final: bool = False):
         with self._lock:
             paths = [s.path for s in self.shots]
             self.solving = True
         t = time.time()
         try:
-            rec = self._sfm.run(paths)
+            rec = self._sfm.run(paths) if self.rec is None else self._sfm.extend(self.rec, paths, final=final)
             with self._lock:
                 self.rec = rec
                 self.error = None
@@ -242,6 +403,7 @@ class LiveCapture:
             with self._lock:
                 self.solving = False
                 self._solved_count = len(paths)
+                self._finalized = bool(final and len(paths) == len(self.shots))
                 self.solves += 1
                 self.last_solve_s = time.time() - t
 
