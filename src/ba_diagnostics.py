@@ -92,22 +92,33 @@ class BundleAdjustmentTrace:
               view_ids, refine_intrinsics):
         lengths = np.asarray([len(t.obs) for t in points], dtype=np.int64)
         grids = {}
-        by_view = {}
+        grid_counts = {}
+        observation_counts = {}
+        # Accumulate directly into 4×4 bins. Do not retain a Python list of
+        # every 2D observation: on large captures that duplicates millions of
+        # keypoint references and can defeat the memory cap this trace audits.
         for track in points:
             for vid, kp in track.obs.items():
-                if views[vid].registered:
-                    by_view.setdefault(int(vid), []).append(views[vid].keypoints[kp])
-        for vid, xy in by_view.items():
+                v = views[vid]
+                if not v.registered:
+                    continue
+                vid = int(vid)
+                w = max(1.0, float(cams[v.camera_id].width))
+                h = max(1.0, float(cams[v.camera_id].height))
+                if vid not in grid_counts:
+                    grid_counts[vid] = np.zeros((4, 4), dtype=np.int64)
+                    observation_counts[vid] = 0
+                x, y = v.keypoints[kp]
+                ix = int(np.clip(x * 4 / w, 0, 3))
+                iy = int(np.clip(y * 4 / h, 0, 3))
+                grid_counts[vid][iy, ix] += 1
+                observation_counts[vid] += 1
+        for vid, grid in grid_counts.items():
             v = views[vid]
-            pts = np.asarray(xy, dtype=np.float64)
             w, h = max(1.0, float(cams[v.camera_id].width)), max(1.0, float(cams[v.camera_id].height))
-            ix = np.clip((pts[:, 0] * 4 / w).astype(int), 0, 3)
-            iy = np.clip((pts[:, 1] * 4 / h).astype(int), 0, 3)
-            grid = np.zeros((4, 4), dtype=np.int64)
-            np.add.at(grid, (iy, ix), 1)
             grids[str(vid)] = {
                 "image": Path(v.path).name, "width": int(w), "height": int(h),
-                "counts_4x4": grid.tolist(), "observations": int(len(pts)),
+                "counts_4x4": grid.tolist(), "observations": int(observation_counts[vid]),
             }
         free_ids = {v.id for v in free_views}
         fixed_obs = sum(1 for t in points for vid in t.obs if views[vid].registered and vid not in free_ids)
