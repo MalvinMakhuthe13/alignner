@@ -510,7 +510,6 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
 
     acc.fill(0)
     wsum2 = np.zeros(len(P), dtype=np.float32)
-    view_samples = [] if view_colour else None
     for n, (idx, col, weight, centre, cosv) in enumerate(
             _iter_visible_colour_samples(scene, P, N, spacing, train, max_side=max_side,
                                          map_side=map_side, sharpness=sharpness)):
@@ -521,16 +520,22 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
             good_weight = weight[keep_colour]
             acc[good_idx] += good_colour * good_weight[:, None]
             wsum2[good_idx] += good_weight
-            if view_samples is not None:
-                view_samples.append((good_idx, good_colour, good_weight, centre, cosv[keep_colour]))
         pr(0.40 + 0.40 * (n + 1) / max(1, len(train)), f"Robust colour pass · photo {n + 1}/{len(train)}")
     good = wsum2 > 0
     colour = mean.copy()
     np.divide(acc, np.maximum(wsum2, 1e-9)[:, None], out=colour, where=good[:, None])
     rest = None
     if view_colour:
-        pr(0.85, "How each point looks from each photo")
-        colour, rest = _fit_view_colour(P, view_samples, colour)
+        pr(0.82, "Fitting directional colour from streamed photo samples")
+        def consistent_samples():
+            for idx, col, weight, centre, cosv in _iter_visible_colour_samples(
+                    scene, P, N, spacing, train, max_side=max_side,
+                    map_side=map_side, sharpness=sharpness):
+                keep_colour = np.abs(col - mean[idx]).sum(axis=1) < 60
+                if keep_colour.any():
+                    yield (idx[keep_colour], col[keep_colour], weight[keep_colour],
+                           centre, cosv[keep_colour])
+        colour, rest = _fit_view_colour(P, consistent_samples(), colour)
 
     # orient normals towards the cameras that see them, build disc frames
     near = cams[cKDTree(cams).query(P)[1]]
