@@ -2627,9 +2627,9 @@ class IncrementalSfM:
 
     def _run_sets(self, paths: List[str]) -> Reconstruction:
         """Align the photos. With affine="auto", small sets (≤ 10 photos, usually
-        far apart) use wide-angle (affine-simulated) features from the start;
-        larger sets, edited-video frames included, retry with them only if more
-        than 5 % of photos weren't placed."""
+        far apart) use wide-angle (affine-simulated) features from the start.
+        Other small captures retry below 95 % registration; larger sets retain
+        the rescue-aware 50 % threshold to avoid an expensive second full pass."""
         if self.affine_mode != "auto" or self.detector_name == "orb":
             return self._run(paths)
         if len(paths) <= 10:
@@ -2658,7 +2658,11 @@ class IncrementalSfM:
         first, err = None, None
         try:
             first = self._run(paths)
-            if len(first.registered_views) >= (0.5 if self.rescue else 0.95) * len(first.views) or len(paths) > retry_max:
+            # Small object/product captures are cheap enough to retry, and a partial
+            # 70 % solution (e.g. 14/20 cameras) is not a satisfactory final alignment.
+            # Large sets keep the lower rescue threshold because a second full pass is costly.
+            retry_fraction = 0.95 if (not self.rescue or len(paths) <= 60) else 0.5
+            if len(first.registered_views) >= retry_fraction * len(first.views) or len(paths) > retry_max:
                 if report and first_end:
                     report(*first_end[-1])
                 return first

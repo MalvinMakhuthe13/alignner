@@ -60,3 +60,29 @@ def test_two_sessions_are_kept_joined_or_as_separate_components(tmp_path):
         err = _umeyama_err(np.array([camera_center(v) for v in rec.registered_views]),
                            np.array([truth[Path(v.path).name] for v in rec.registered_views]))
         assert np.median(err) < 0.25, err
+
+
+
+def test_auto_affine_retries_partial_small_rescue_capture(monkeypatch):
+    """A 14/20 first pass must get the wide-angle retry on a small capture."""
+    from types import SimpleNamespace
+
+    sfm = IncrementalSfM(affine="auto", rescue=True)
+    first = SimpleNamespace(views=[object() for _ in range(20)],
+                            registered_views=[object() for _ in range(14)], log=[])
+    second = SimpleNamespace(views=[object() for _ in range(20)],
+                             registered_views=[object() for _ in range(19)], log=[])
+    attempts = []
+
+    def fake_run(paths):
+        attempts.append(len(paths))
+        return (first, second)[len(attempts) - 1]
+
+    monkeypatch.setattr(sfm, "_run", fake_run)
+    monkeypatch.setattr(sfm, "_retry_plan", lambda paths, rec: (set(), set(), set()))
+
+    result = sfm._run_sets([f"photo_{i:02d}.jpg" for i in range(20)])
+
+    assert attempts == [20, 20]
+    assert result is second
+    assert any("retried with wide-angle features" in line for line in result.log)
