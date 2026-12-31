@@ -1544,6 +1544,7 @@ class IncrementalSfM:
 
     # -- 5 initial pair --------------------------------------------------------
     def initialize(self, cams, views, pairs, tracks) -> bool:
+        self._ba_stage = "initialization"
         ranked = sorted(pairs, key=lambda p: p.inliers * (1.0 - min(0.95, p.h_ratio)), reverse=True)
         start_in = getattr(self, "_start_in", None)
         if start_in:
@@ -1613,6 +1614,7 @@ class IncrementalSfM:
         return True
 
     def _partial_fit(self, cams, views, pairs, tracks, max_views: int) -> Tuple[int, float, Dict[int, float]]:
+        self._ba_stage = "partial_fit"
         """Initialise and register up to `max_views` photos, then refine with
         free intrinsics. Returns (registered, median reprojection px, focal per camera)."""
         if not self.initialize(cams, views, pairs, tracks):
@@ -3023,6 +3025,7 @@ class IncrementalSfM:
         if self._diagnostics is not None:
             self._diagnostics.stage_snapshot('after_initialization', tracks, views, cams)
         self._pnp_tried, self._bar = {}, None
+        self._ba_stage = "incremental_growth"
         self._grow(cams, views, tracks)
         placed = len([v for v in views if v.registered])
         if self.rescue and placed < len(views) and self.detector_name != "orb":
@@ -3096,6 +3099,7 @@ class IncrementalSfM:
         if getattr(self, "_split_lenses", False):
             self._split_cameras(cams, views)
         self._p(0.96, "Final refinement of all cameras and points…")
+        self._ba_stage = "final_refinement"
         for _ in range(1):                          # was 2
             self.bundle_adjust(cams, views, tracks, max_nfev=40, tol=1e-4)  # was 80 / 1e-5
             self.filter_points(cams, views, tracks)
@@ -3111,6 +3115,7 @@ class IncrementalSfM:
         self.filter_points(cams, views, tracks)
         self.colorize(views, tracks)
         for extra in extras:
+            self._ba_stage = "extra_component_refinement"
             self.bundle_adjust(extra.cameras, extra.views, extra.tracks, max_nfev=40, tol=1e-4)
             self.filter_points(extra.cameras, extra.views, extra.tracks)
             self.colorize(extra.views, extra.tracks)

@@ -209,6 +209,25 @@ class BundleAdjustmentTrace:
         if accepted:
             counts["last_rms"] = rms
 
+    def skip(self, invocation_id, *, stage, reason, registered_views, free_views,
+             view_ids, refine_intrinsics):
+        self._write(self._jsonable({
+            "record": "summary", "invocation_id": int(invocation_id), "stage": str(stage),
+            "outcome": "skipped", "reason": str(reason),
+            "registered_views": int(registered_views), "free_views": int(free_views),
+            "view_ids_restricted": view_ids is not None,
+            "refine_intrinsics": bool(refine_intrinsics),
+            "accepted_iterations": 0, "rejected_iterations": 0,
+        }))
+
+    def sparse_finish(self, invocation_id, *, stage, rms, points, observations, remaining_points):
+        self._write(self._jsonable({
+            "record": "summary", "invocation_id": int(invocation_id), "stage": str(stage),
+            "backend": "sparse_bundle_adjust", "outcome": "completed",
+            "final_ordinary_rms_px": float(rms), "optimized_points": int(points),
+            "observations": int(observations), "remaining_points": int(remaining_points),
+        }))
+
     def finish(self, invocation_id, residual, robust_cost, intr, cams, cam_ids, before, after):
         counts = self._counts.get(int(invocation_id), {"accepted": 0, "rejected": 0})
         self._write(self._jsonable({
