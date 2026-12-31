@@ -11,11 +11,11 @@ from src import bench, sfm, splat_make, splat_eval
 def test_photo_benchmark_preserves_metrics_only_with_genuine_held_out_views(tmp_path, monkeypatch, held_out_available):
     images = tmp_path / "photos"
     images.mkdir()
-    for i in range(8):
+    for i in range(16):
         (images / f"view_{i:02d}.jpg").write_bytes(b"not decoded by the fake pipeline")
 
     class FakeRec:
-        registered_views = [object() for _ in range(8)]
+        registered_views = [object() for _ in range(16)]
 
         def stats(self):
             return {"registered": 8, "points": 5000, "mean_reprojection_error_px": 0.7,
@@ -26,7 +26,7 @@ def test_photo_benchmark_preserves_metrics_only_with_genuine_held_out_views(tmp_
             pass
 
         def run(self, paths):
-            assert len(paths) == 8
+            assert len(paths) == 16
             return FakeRec()
 
     def fake_export(rec, folder):
@@ -37,15 +37,15 @@ def test_photo_benchmark_preserves_metrics_only_with_genuine_held_out_views(tmp_
         return {"components": 1}
 
     def fake_splats(folder, **kwargs):
-        return {"xyz": [[0, 0, 0]]}, {"train": 8 - held_out_available, "test": held_out_available}
+        return {"xyz": [[0, 0, 0]]}, {"train": 16 - held_out_available, "test": held_out_available}
 
     def fake_write(path, splats):
         Path(path).write_bytes(b"ply")
 
     def fake_load(folder):
         class Scene:
-            names = ["a.jpg"] * 8
-            R = [np.eye(3)] * 8
+            names = ["a.jpg"] * 16
+            R = [np.eye(3)] * 16
         return Scene()
 
     def fake_load_splats(path):
@@ -68,7 +68,7 @@ def test_photo_benchmark_preserves_metrics_only_with_genuine_held_out_views(tmp_
         "diagnosis": "well_supported", "evidence_gap": "no_obvious_gap", "confidence": 90.0,
         "angular_coverage": 0.9, "pose_outliers": 0, "components": 1,
         "next_photo_direction": None, "recommendations": [],
-        "image_quality": {"inspected": 8, "poor": 0, "poor_fraction": 0.0, "poor_images": []},
+        "image_quality": {"inspected": 16, "poor": 0, "poor_fraction": 0.0, "poor_images": []},
     })
     monkeypatch.setattr(splat_make, "splats_from_export", fake_splats)
     monkeypatch.setattr(splat_make, "write_splat_ply", fake_write)
