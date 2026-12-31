@@ -110,3 +110,17 @@ def test_enabling_ba_trace_does_not_change_optimizer_results(tmp_path):
     assert summary["rejected_steps"] == sum(
         not row["accepted"] for row in iteration_records
     )
+
+
+def test_ba_trace_records_skipped_and_sparse_backend_summaries(tmp_path):
+    trace = BundleAdjustmentTrace(tmp_path / "ba.jsonl")
+    trace.skip(1, stage="initialization", reason="no_optimizable_points",
+               registered_views=2, free_views=1, view_ids=None, refine_intrinsics=False)
+    trace.sparse_finish(2, stage="incremental_growth", rms=0.72, points=1200,
+                        observations=4600, remaining_points=35)
+    rows = [json.loads(line) for line in (tmp_path / "ba.jsonl").read_text().splitlines()]
+    skipped, sparse = [row for row in rows if row["record"] == "summary"]
+    assert skipped["outcome"] == "skipped"
+    assert skipped["reason"] == "no_optimizable_points"
+    assert sparse["backend"] == "sparse_bundle_adjust"
+    assert sparse["final_ordinary_rms_px"] == 0.72
