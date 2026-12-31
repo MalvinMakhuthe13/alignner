@@ -45,6 +45,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from . import cpu_threads
 from .track_diagnostics import TrackDiagnostics
+from .registration_diagnostics import RegistrationTrace
 from .track_index import TrackIndex, kps_of, xyz_of
 from . import ignore
 from .mem_trim import trim_memory
@@ -367,6 +368,10 @@ class IncrementalSfM:
         self.ba_tr_options = {}
         self.diagnostics_dir = diagnostics_dir
         self._diagnostics = None
+        self._registration_trace = None
+        self._registration_invocation_count = 0
+        self._registration_run_count = 0
+        self._registration_last_termination_reason = None
         # photos from different cameras / crops / zooms (web images, video frames from
         # several sources): every photo gets its own lens instead of sharing one by size
         self.per_image_lens = per_image_lens
@@ -1806,24 +1811,101 @@ class IncrementalSfM:
 
     # -- 7 triangulation -----------------------------------------------------
     def register_next(self, cams, views, tracks) -> Optional[int]:
-        """Place the next photo. Order: how much of the photo its 3D points cover, not just how
-        many there are. A photo that doesn't fit yet is passed over, not the end of the run,
-        and is tried again once it has clearly more points to hold on to."""
+        """Place the next photo. Registration tracing is observational only."""
+        self._registration_invocation_count += 1
+        invocation_id = self._registration_invocation_count
+        run_pass = max(1, self._registration_run_count)
+        trace = self._registration_trace
+        unregistered = [v for v in views if not v.registered]
+        threshold = 10
+
         if not self.rescue:
-            return self._register_plain(cams, views, tracks)
+            if trace is not None:
+                trace.begin_invocation(
+                    invocation_id=invocation_id, run_pass=run_pass,
+                    unregistered_count=len(unregistered), candidates_with_correspondences=0,
+                    zero_correspondence_count=len(unregistered), minimum_correspondences=threshold)
+            result = self._register_plain(cams, views, tracks)
+            reason = "camera_registered" if result is not None else "plain_registration_failed"
+            self._registration_last_termination_reason = reason
+            if trace is not None:
+                for offset, v in enumerate(unregistered):
+                    trace.record_candidate({
+                        "invocation_id": invocation_id, "run_pass": run_pass,
+                        "candidate_order": offset, "view_id": int(v.id),
+                        "image": Path(v.path).name, "correspondence_count": 0,
+                        "minimum_correspondences": threshold, "pnp_attempted": False,
+                        "solver_success": None, "inlier_count": 0, "inlier_ratio": None,
+                        "registration_accepted": False, "reason": "plain_registration_path",
+                        "skip_reason": "handled_by_plain_registration", "candidate_evaluated": False,
+                        "elapsed_seconds": 0.0,
+                    })
+                trace.end_invocation(invocation_id, outcome=reason, termination_reason=reason,
+                                     registered_view_id=result)
+            return result
+
         corr = self._correspondences(views, tracks)
         tried = self.__dict__.setdefault("_pnp_tried", {})
+        ordered = sorted(corr.items(), key=lambda kv: -cells(
+            views[kv[0]].keypoints[kps_of(kv[1])],
+            cams[views[kv[0]].camera_id].width,
+            cams[views[kv[0]].camera_id].height) * min(len(kv[1]), 200))
+        candidate_ids = {int(vid) for vid, _ in ordered}
+        zero_candidates = [v for v in unregistered if v.id not in candidate_ids]
+        if trace is not None:
+            trace.begin_invocation(
+                invocation_id=invocation_id, run_pass=run_pass,
+                unregistered_count=len(unregistered),
+                candidates_with_correspondences=len(ordered),
+                zero_correspondence_count=len(zero_candidates),
+                minimum_correspondences=threshold)
 
         check = None
 
-        def rank(kv):
-            v, cam = views[kv[0]], cams[views[kv[0]].camera_id]
-            return -cells(v.keypoints[kps_of(kv[1])], cam.width, cam.height) * min(len(kv[1]), 200)
-        may = getattr(self, "_may_place", None)       # set while a part is built (src/rescue_parts.py)
-        for vid, items in sorted(corr.items(), key=rank):
+        def record_candidate(order, vid, items, *, reason, candidate_evaluated,
+                             pnp_attempted=False, solver_success=None, inlier_count=0,
+                             fit_count=0, fit_ratio=None, cell_count=0, skip_reason=None,
+                             fallback_to_solver_pose=False, started=None):
+            if trace is None:
+                return
+            trace.record_candidate({
+                "invocation_id": invocation_id, "run_pass": run_pass,
+                "candidate_order": int(order), "view_id": int(vid),
+                "image": Path(views[vid].path).name,
+                "correspondence_count": int(len(items)),
+                "minimum_correspondences": threshold,
+                "pnp_attempted": bool(pnp_attempted),
+                "solver_success": solver_success,
+                "inlier_count": int(inlier_count),
+                "inlier_ratio": (float(inlier_count / len(items)) if items else None),
+                "fit_count": int(fit_count), "fit_ratio": fit_ratio,
+                "spatial_cells": int(cell_count),
+                "fallback_to_solver_pose": bool(fallback_to_solver_pose),
+                "registration_accepted": reason == "accepted",
+                "reason": reason, "skip_reason": skip_reason,
+                "candidate_evaluated": bool(candidate_evaluated),
+                "elapsed_seconds": (float(__import__("time").perf_counter() - started)
+                                    if started is not None else 0.0),
+            })
+
+        for candidate_order, (vid, items) in enumerate(ordered):
+            candidate_started = __import__("time").perf_counter()
+            v, cam = views[vid], cams[views[vid].camera_id]
+            may = getattr(self, "_may_place", None)
             if may is not None and not may(views, vid):
+                record_candidate(candidate_order, vid, items, reason="not_allowed_by_build_policy",
+                                 candidate_evaluated=False, skip_reason="may_place_rejected",
+                                 started=candidate_started)
                 continue
-            if len(items) < 10 or len(items) < 1.1 * tried.get(vid, 0):
+            if len(items) < 10:
+                record_candidate(candidate_order, vid, items, reason="below_min_correspondences",
+                                 candidate_evaluated=False, skip_reason="fewer_than_10_correspondences",
+                                 started=candidate_started)
+                continue
+            if len(items) < 1.1 * tried.get(vid, 0):
+                record_candidate(candidate_order, vid, items, reason="insufficient_growth",
+                                 candidate_evaluated=False, skip_reason="not_enough_new_correspondences",
+                                 started=candidate_started)
                 continue
             self._borrow_lens(cams, views, vid)
             v, cam = views[vid], cams[views[vid].camera_id]
@@ -1835,38 +1917,109 @@ class IncrementalSfM:
                 cv2.setRNGSeed(1 + vid)
                 got = pose_from_points(obj, img, self.max_reproj_px / cam.f)
                 if got is None or len(got[2]) < 10:
+                    record_candidate(candidate_order, vid, items,
+                                     reason="pnp_failed" if got is None else "insufficient_inliers",
+                                     candidate_evaluated=True, pnp_attempted=True,
+                                     solver_success=got is not None,
+                                     inlier_count=0 if got is None else len(got[2]),
+                                     started=candidate_started)
                     logger.debug(f"photo {vid}: {len(items)} points, no fit")
                     continue
-                rvec, tvec, _, own = got
+                rvec, tvec, inliers, own = got
             except cv2.error:
-                continue                         # this photo can't be placed from these points yet
+                record_candidate(candidate_order, vid, items, reason="pnp_exception",
+                                 candidate_evaluated=True, pnp_attempted=True,
+                                 solver_success=False, started=candidate_started)
+                continue
+            inlier_count = len(inliers)
             if not np.all(np.isfinite(rvec)) or not np.all(np.isfinite(tvec)):
+                record_candidate(candidate_order, vid, items, reason="nonfinite_pose",
+                                 candidate_evaluated=True, pnp_attempted=True,
+                                 solver_success=True, inlier_count=inlier_count,
+                                 started=candidate_started)
                 continue
             px, z = project(cam, rvec, tvec, obj)
             fit = (z > 0) & (np.linalg.norm(px - kps, axis=1) <= self.max_reproj_px)
+            fallback = False
             if fit.mean() < 0.5:
-                # Most of its points say no. It can still be right (hard photos have many false matches),
-                # but then the solver's own position must hold as well: where the two differ, the points
-                # don't pin the camera down, and a photo placed wrong keeps out every good one after it.
                 rvec, tvec = own
+                fallback = True
                 if not np.all(np.isfinite(rvec)) or not np.all(np.isfinite(tvec)):
+                    record_candidate(candidate_order, vid, items, reason="nonfinite_solver_pose",
+                                     candidate_evaluated=True, pnp_attempted=True,
+                                     solver_success=True, inlier_count=inlier_count,
+                                     fit_count=int(fit.sum()), fit_ratio=float(fit.mean()),
+                                     fallback_to_solver_pose=True, started=candidate_started)
                     continue
                 px, z = project(cam, rvec, tvec, obj)
                 fit = (z > 0) & (np.linalg.norm(px - kps, axis=1) <= self.max_reproj_px)
-            if (not pose_is_real(len(items), int(fit.sum()), self.max_reproj_px, cam.width, cam.height)
-                    or cells(kps[fit], cam.width, cam.height) < 5):
-                logger.debug(f"photo {vid}: {int(fit.sum())} of {len(items)} points fit, "
-                             f"{cells(kps[fit], cam.width, cam.height)} cells: not enough")
-                continue                         # could be luck, or one small patch
+            fit_count = int(fit.sum())
+            fit_ratio = float(fit.mean()) if len(fit) else 0.0
+            cell_count = cells(kps[fit], cam.width, cam.height)
+            if (not pose_is_real(len(items), fit_count, self.max_reproj_px, cam.width, cam.height)
+                    or cell_count < 5):
+                record_candidate(candidate_order, vid, items, reason="pose_validation_failed",
+                                 candidate_evaluated=True, pnp_attempted=True,
+                                 solver_success=True, inlier_count=inlier_count,
+                                 fit_count=fit_count, fit_ratio=fit_ratio, cell_count=cell_count,
+                                 fallback_to_solver_pose=fallback, started=candidate_started)
+                logger.debug(f"photo {vid}: {fit_count} of {len(items)} points fit, "
+                             f"{cell_count} cells: not enough")
+                continue
             if self.rescue:
                 check = check or self.cross_check(cams, views, tracks)
                 if check.contradicts(vid, rvec, tvec):
-                    logger.debug(f"photo {vid}: {int(fit.sum())} of {len(items)} points fit, but it should see "
+                    record_candidate(candidate_order, vid, items, reason="cross_check_contradiction",
+                                     candidate_evaluated=True, pnp_attempted=True,
+                                     solver_success=True, inlier_count=inlier_count,
+                                     fit_count=fit_count, fit_ratio=fit_ratio, cell_count=cell_count,
+                                     fallback_to_solver_pose=fallback, started=candidate_started)
+                    logger.debug(f"photo {vid}: {fit_count} of {len(items)} points fit, but it should see "
                                  "%d nearby points and sees %d" % check.share_seen(vid, rvec, tvec))
-                    continue                     # it would stand next to photos that see something else
+                    continue
             v.rvec, v.tvec = rvec.reshape(3), tvec.reshape(3)
             tried.pop(vid, None)
+            record_candidate(candidate_order, vid, items, reason="accepted",
+                             candidate_evaluated=True, pnp_attempted=True,
+                             solver_success=True, inlier_count=inlier_count,
+                             fit_count=fit_count, fit_ratio=fit_ratio, cell_count=cell_count,
+                             fallback_to_solver_pose=fallback, started=candidate_started)
+            for offset, candidate_view in enumerate(zero_candidates, start=len(ordered)):
+                if trace is not None:
+                    trace.record_candidate({
+                        "invocation_id": invocation_id, "run_pass": run_pass,
+                        "candidate_order": offset, "view_id": int(candidate_view.id),
+                        "image": Path(candidate_view.path).name, "correspondence_count": 0,
+                        "minimum_correspondences": threshold, "pnp_attempted": False,
+                        "solver_success": None, "inlier_count": 0, "inlier_ratio": None,
+                        "registration_accepted": False, "reason": "zero_correspondences",
+                        "skip_reason": "zero_correspondences", "candidate_evaluated": False,
+                        "elapsed_seconds": 0.0,
+                    })
+            self._registration_last_termination_reason = "camera_registered"
+            if trace is not None:
+                trace.end_invocation(invocation_id, outcome="camera_registered",
+                                     termination_reason="camera_registered", registered_view_id=vid)
             return vid
+
+        for offset, candidate_view in enumerate(zero_candidates, start=len(ordered)):
+            if trace is not None:
+                trace.record_candidate({
+                    "invocation_id": invocation_id, "run_pass": run_pass,
+                    "candidate_order": offset, "view_id": int(candidate_view.id),
+                    "image": Path(candidate_view.path).name, "correspondence_count": 0,
+                    "minimum_correspondences": threshold, "pnp_attempted": False,
+                    "solver_success": None, "inlier_count": 0, "inlier_ratio": None,
+                    "registration_accepted": False, "reason": "zero_correspondences",
+                    "skip_reason": "zero_correspondences", "candidate_evaluated": False,
+                    "elapsed_seconds": 0.0,
+                })
+        reason = "all_cameras_registered" if not unregistered else (
+            "no_candidates_with_correspondences" if not ordered else "no_candidate_passed_pose_checks")
+        self._registration_last_termination_reason = reason
+        if trace is not None:
+            trace.end_invocation(invocation_id, outcome="no_camera_registered",
+                                 termination_reason=reason)
         return None
 
     def cross_check(self, cams, views, tracks) -> CrossCheck:
@@ -2779,13 +2932,22 @@ class IncrementalSfM:
         cv2.setRNGSeed(0)
         self.log = []
         self._gauge = None
+        self._registration_run_count += 1
+        self._registration_last_termination_reason = None
         from src.versions import library_versions
         self._note(library_versions())
         self._said_ba_cap = False
         if self.diagnostics_dir:
-            self._diagnostics = TrackDiagnostics(self.diagnostics_dir, paths, self)
+            diagnostics_path = Path(self.diagnostics_dir)
+            if self._registration_run_count > 1:
+                diagnostics_path = diagnostics_path / f"run_{self._registration_run_count:02d}"
+            self._diagnostics = TrackDiagnostics(diagnostics_path, paths, self)
+            self._registration_trace = RegistrationTrace(
+                diagnostics_path / "registration_attempts.jsonl",
+                run_pass=self._registration_run_count)
         else:
             self._diagnostics = None
+            self._registration_trace = None
         cams, views = self.extract(paths)
         trim_memory()                            # freed decode and SIFT buffers back to the OS
         if len(views) < 2:
@@ -2923,6 +3085,9 @@ class IncrementalSfM:
         self._p(1.0, self._done_message(rec))
         if self._diagnostics is not None:
             self._diagnostics.finalize(tracks, views, cams, pairs, self.log)
+        if self._registration_trace is not None:
+            self._registration_trace.finalize(
+                views=views, termination_reason=self._registration_last_termination_reason or "run_completed")
         return rec
 
     def _groups_among(self, ids, pairs) -> List[List[int]]:
