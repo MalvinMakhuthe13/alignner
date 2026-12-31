@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
-from .live import LiveCapture, MODES
+from .live import LiveCapture, MODES, _upload_id_tag
 
 MAX_UPLOAD = 40 * 1024 * 1024
 # the installable phone app (works offline, keeps photos until they're sent)
@@ -154,6 +154,30 @@ class CaptureServer:
             stream.write(json.dumps({"id": pid, "result": feedback}, separators=(",", ":")) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
+
+    def _recover_seen(self, pid: str) -> Optional[dict]:
+        """Recover a photo whose durable image rename preceded a crash before receipt append."""
+        tag = _upload_id_tag(pid)
+        if not tag:
+            return None
+        for shot in self.session.shots:
+            path = Path(shot.path)
+            if not path.stem.endswith("_" + tag):
+                continue
+            try:
+                index = int(path.stem.split("_", 2)[1])
+            except (IndexError, ValueError):
+                continue
+            feedback = {"index": index, **{
+                key: value for key, value in shot.check.items() if not key.startswith("_")
+            }}
+            self.seen[pid] = feedback
+            try:
+                self._save_seen(pid, feedback)
+            except OSError:
+                pass
+            return feedback
+        return None
 
     @property
     def local_url(self) -> str:
@@ -309,10 +333,14 @@ def _make_handler(server: CaptureServer):
             # the phone app retries after a dropped connection: the same photo id is stored once
             pid = (q.get("id") or [""])[0][:64]
             with server.lock:
-                if pid and pid in server.seen:
-                    return self._json(200, {**server.seen[pid], "duplicate": True})
+                if pid:
+                    prior = server.seen.get(pid)
+                    if prior is None:
+                        prior = server._recover_seen(pid)
+                    if prior is not None:
+                        return self._json(200, {**prior, "duplicate": True})
                 try:
-                    fb = server.session.add(data, mode)
+                    fb = server.session.add(data, mode, name=pid or None)
                 except ValueError:
                     return self._json(400, {"error": "that file is not a photo"})
                 if pid:

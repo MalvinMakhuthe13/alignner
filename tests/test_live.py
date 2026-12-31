@@ -477,6 +477,10 @@ def test_capture_server_upload_ids_remain_idempotent_after_restart(tmp_path):
     finally:
         first.stop()
 
+    # Simulate a process crash after the photo's atomic rename but before its
+    # idempotency receipt reached disk. The upload ID embedded in the photo name
+    # must still prevent the phone's retry from adding a second copy.
+    (folder / "capture_upload_ids.jsonl").unlink()
     resumed = CaptureServer(LiveCapture(str(folder)), host="127.0.0.1", https=False).start()
     try:
         assert resumed.token == original_token
@@ -578,3 +582,26 @@ def test_capture_server_accepts_valid_signed_live_capture_license(monkeypatch, t
 
     server = CaptureServer(LiveCapture(str(tmp_path / "live")), host="127.0.0.1", https=False)
     server.httpd.server_close()
+
+
+
+def test_live_session_ignores_malformed_manifest_values(tmp_path):
+    folder = tmp_path / "live"
+    folder.mkdir()
+    (folder / "session.json").write_text(json.dumps({
+        "has_inside": "false",
+        "has_under": [],
+        "span": "not-a-number",
+        "finished": "false",
+    }), encoding="utf-8")
+
+    session = LiveCapture(str(folder))
+    assert session.has_inside is False
+    assert session.has_under is False
+    assert session.span == 360.0
+    assert session.finished is False
+    saved = json.loads((folder / "session.json").read_text(encoding="utf-8"))
+    assert saved["has_inside"] is False
+    assert saved["has_under"] is False
+    assert saved["finished"] is False
+    assert saved["span"] == 360.0
