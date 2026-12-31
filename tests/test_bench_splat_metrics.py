@@ -26,7 +26,10 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
             return FakeRec()
 
     def fake_export(rec, folder):
-        Path(folder).mkdir(parents=True, exist_ok=True)
+        model = Path(folder) / "sparse" / "0"
+        model.mkdir(parents=True, exist_ok=True)
+        for name in ("cameras.bin", "images.bin", "points3D.bin"):
+            (model / name).write_bytes(b"fake")
         return {"components": 1}
 
     def fake_splats(folder, **kwargs):
