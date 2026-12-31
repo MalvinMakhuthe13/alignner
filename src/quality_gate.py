@@ -199,22 +199,26 @@ def evaluate_evidence(evidence: dict) -> dict:
     o = _section(e, "object_centric")
     if not o and "setups" in e and "cutouts" in e:
         o = e
-    setups, cutouts, failed = (_number(o, k) for k in ("setups", "cutouts", "failed_cutouts"))
+    source_photos, setups, cutouts, failed = (_number(o, k) for k in ("photos", "setups", "cutouts", "failed_cutouts"))
     rate_o, mask_iou = (_number(o, k) for k in ("registration_rate", "mask_iou"))
     om = {k: v for k, v in {
-        "setups": setups, "cutouts": cutouts, "failed_cutouts": failed,
+        "photos": source_photos, "setups": setups, "cutouts": cutouts, "failed_cutouts": failed,
         "registration_rate": rate_o, "mask_iou": mask_iou,
     }.items() if v is not None}
     of = ([] if "object_centric" not in e or isinstance(e.get("object_centric"), dict) else ["object_centric evidence must be an object"])
-    of += _numeric_issues(o, ("setups", "cutouts", "failed_cutouts", "registration_rate", "mask_iou"))
+    of += _numeric_issues(o, ("photos", "setups", "cutouts", "failed_cutouts", "registration_rate", "mask_iou"))
     ow = []
-    of += _count_issues(o, ("setups", "cutouts", "failed_cutouts"))
+    of += _count_issues(o, ("photos", "setups", "cutouts", "failed_cutouts"))
     if setups is not None and setups <= 0:
         of.append("at least one setup is required")
     if cutouts is not None and cutouts <= 0:
         of.append("at least one object cut-out is required")
-    if failed is not None and cutouts is not None and failed > cutouts:
-        of.append("failed cut-out count exceeds generated cut-outs")
+    if source_photos is not None and cutouts is not None and failed is not None:
+        accounted = cutouts + failed
+        if accounted > source_photos:
+            of.append("generated and failed cut-outs exceed the source-photo count")
+        elif accounted < source_photos:
+            ow.append("some source photos are not accounted for by generated or failed cut-outs")
     if rate_o is not None and not 0 <= rate_o <= 1:
         of.append("object-centric registration rate must be between 0 and 1")
     if setups is not None and setups > 1 and rate_o is not None and 0 <= rate_o < 0.90:
