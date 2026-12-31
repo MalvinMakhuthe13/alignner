@@ -114,7 +114,10 @@ const autoTxt=t=>{const e=document.getElementById('autoTxt');if(e&&e.textContent
 const msg=(t,c)=>{$('msg').textContent=t;$('msg').className=c||''};
 // ───────────── photo store (IndexedDB): every photo is saved here first, then sent
 let db;const open=()=>new Promise((res,rej)=>{const r=indexedDB.open('alignner',1);
- r.onupgradeneeded=()=>r.result.createObjectStore('photos',{keyPath:'id'});r.onsuccess=()=>res(db=r.result);r.onerror=()=>rej(r.error)});
+ r.onupgradeneeded=()=>r.result.createObjectStore('photos',{keyPath:'id'});
+ r.onsuccess=()=>{db=r.result;db.onversionchange=()=>db.close();res(db)};
+ r.onerror=()=>rej(r.error||new Error('IndexedDB open failed'));
+ r.onblocked=()=>rej(new Error('Photo storage upgrade is blocked by another capture tab'))});
 const tx=(m)=>db.transaction('photos',m).objectStore('photos');
 const put=o=>new Promise((resolve,reject)=>{const q=tx('readwrite').put(o);q.onsuccess=()=>resolve();q.onerror=()=>reject(q.error||new Error('Photo storage write failed'))});
 const all=()=>new Promise((resolve,reject)=>{const q=tx('readonly').getAll();q.onsuccess=()=>resolve(q.result);q.onerror=()=>reject(q.error||new Error('Photo storage read failed'))});
