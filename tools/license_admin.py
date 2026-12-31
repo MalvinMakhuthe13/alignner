@@ -1,6 +1,6 @@
 """Generate publisher keys and issue signed Alignner licences. Keep the private key offline."""
 from __future__ import annotations
-import argparse, json, sys, time, uuid
+import argparse, json, os, sys, time, uuid
 from datetime import date, datetime, time as day_time, timezone
 from pathlib import Path
 from cryptography.hazmat.primitives import serialization
@@ -55,7 +55,18 @@ def issue(args):
                "issued_at": int(time.time()), "expires_at": int(expiry),
                "features": [x.strip() for x in args.features.split(",") if x.strip()]}
     token = issue_license(payload, private); out = Path(args.output).expanduser()
-    out.parent.mkdir(parents=True, exist_ok=True); out.write_text(json.dumps(token, indent=2), encoding="utf-8")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    created = False
+    try:
+        with out.open("x", encoding="utf-8") as stream:
+            created = True
+            stream.write(json.dumps(token, indent=2))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        if created:
+            out.unlink(missing_ok=True)
+        raise
     print(f"Issued {payload['license_id']} for {args.customer}; expires {args.expires}; features {', '.join(payload['features'])}")
     print(f"Licence file: {out}")
 

@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
-from .live import LiveCapture, MODES, _upload_id_tag
+from .live import LiveCapture, MODES, _fsync_directory, _upload_id_tag
 
 MAX_UPLOAD = 40 * 1024 * 1024
 # the installable phone app (works offline, keeps photos until they're sent)
@@ -111,8 +111,19 @@ class CaptureServer:
             self.token = secrets.token_urlsafe(24)
             self.token_path.parent.mkdir(parents=True, exist_ok=True)
             temporary_token = self.token_path.with_suffix(".tmp")
-            temporary_token.write_text(self.token, encoding="utf-8")
-            temporary_token.replace(self.token_path)
+            try:
+                with temporary_token.open("w", encoding="utf-8") as stream:
+                    stream.write(self.token)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary_token, self.token_path)
+                _fsync_directory(self.token_path.parent)
+            except OSError:
+                try:
+                    temporary_token.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
         try:
             self.token_path.chmod(0o600)
         except OSError:
@@ -155,6 +166,7 @@ class CaptureServer:
             stream.write(json.dumps({"id": pid, "result": feedback}, separators=(",", ":")) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
+        _fsync_directory(self.seen_path.parent)
 
     def _recover_seen(self, pid: str) -> Optional[dict]:
         """Recover a photo whose durable image rename preceded a crash before receipt append."""

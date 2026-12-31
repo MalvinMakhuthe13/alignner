@@ -187,3 +187,35 @@ def test_license_keygen_never_overwrites_an_existing_private_key(tmp_path):
         keygen(Namespace(private_key=str(private_path), public_key=str(public_path)))
     assert private_path.read_text(encoding="utf-8") == "existing private key"
     assert not public_path.exists()
+
+
+def test_capture_server_enforces_live_capture_entitlement_at_service_boundary(monkeypatch, tmp_path):
+    from src import licensing
+    from src.capture_server import CaptureServer
+    from src.live import LiveCapture
+
+    def deny(feature):
+        assert feature == "live_capture"
+        raise PermissionError("licence required")
+
+    monkeypatch.setattr(licensing, "require_feature", deny)
+    with pytest.raises(PermissionError, match="licence required"):
+        CaptureServer(LiveCapture(str(tmp_path / "capture")), https=False)
+
+
+def test_license_issue_never_overwrites_an_existing_customer_file(tmp_path):
+    from types import SimpleNamespace
+    from tools.license_admin import issue
+
+    private = Ed25519PrivateKey.generate()
+    private_path = tmp_path / "publisher.pem"
+    private_path.write_bytes(private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    output = tmp_path / "customer.json"
+    output.write_text("previous customer licence", encoding="utf-8")
+    args = SimpleNamespace(private_key=str(private_path), expires="2035-01-01",
+                           customer="New Customer", features="live_capture", output=str(output))
+    with pytest.raises(FileExistsError):
+        issue(args)
+    assert output.read_text(encoding="utf-8") == "previous customer licence"
