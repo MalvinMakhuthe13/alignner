@@ -23,8 +23,8 @@ def test_complete_healthy_evidence_passes_all_seven_pillars():
                         "capture_quality_rate": 0.98, "solve_ok": True},
         "performance": {"elapsed_seconds": 420, "peak_ram_gb": 7.2, "ram_budget_gb": 8.0},
         "exports": {"colmap": True, "gaussian_ply": True, "report": True, "verified_round_trip": True},
-        "advanced": {"scale_uncertainty": 0.01, "multi_session": True,
-                     "underside_coverage": 0.9, "held_out_validation": True},
+        "advanced": {"scale_uncertainty": 0.01, "session_count": 3,
+                     "underside_coverage": 0.9, "held_out_views": 12},
     }
     report = evaluate_evidence(evidence)
     assert report["overall"] == "pass"
@@ -116,7 +116,7 @@ def test_quality_gate_rejects_string_booleans_and_impossible_counts():
         "reconstruction": {"photos": 0, "registered": 4, "reprojection_px": -0.2},
         "exports": {"colmap": "false", "gaussian_ply": True, "report": True,
                     "verified_round_trip": True},
-        "advanced": {"multi_session": "yes", "held_out_validation": True},
+        "advanced": {"session_count": "three", "held_out_views": 2},
     })
     assert report["checks"][0]["status"] == "fail"
     assert report["checks"][5]["status"] == "fail"
@@ -182,24 +182,38 @@ def test_low_pixel_occupancy_is_a_warning_not_a_universal_splat_failure():
 def test_advanced_pillar_does_not_pass_when_capabilities_are_unavailable():
     report = evaluate_evidence({"advanced": {
         "scale_uncertainty": 0.02,
-        "multi_session": False,
+        "session_count": 1,
         "underside_coverage": 0.6,
-        "held_out_validation": False,
+        "held_out_views": 0,
     }})
     check = report["checks"][6]
     assert check["status"] == "warn"
-    assert "multi-session reconstruction has not been demonstrated" in check["summary"]
-    assert "held-out reconstruction validation has not been demonstrated" in check["summary"]
+    assert "at least two measured capture sessions" in check["summary"]
+    assert "at least two held-out views" in check["summary"]
 
 
 def test_advanced_pillar_remains_unknown_when_coverage_evidence_is_missing():
     report = evaluate_evidence({"advanced": {
         "scale_uncertainty": 0.02,
-        "multi_session": True,
-        "held_out_validation": True,
+        "session_count": 2,
+        "held_out_views": 2,
     }})
     check = report["checks"][6]
     assert check["status"] == "unknown"
     assert "underside_coverage" in check["summary"]
+    assert "held_out_views" in check["summary"]
     assert report["overall"] == "incomplete"
 
+
+
+def test_advanced_pillar_warns_on_poor_measured_coverage_and_scale():
+    report = evaluate_evidence({"advanced": {
+        "scale_uncertainty": 0.12,
+        "session_count": 3,
+        "underside_coverage": 0.0,
+        "held_out_views": 8,
+    }})
+    check = report["checks"][6]
+    assert check["status"] == "warn"
+    assert "scale uncertainty exceeds 5%" in check["summary"]
+    assert "underside coverage is below 50%" in check["summary"]
