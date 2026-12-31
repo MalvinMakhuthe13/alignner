@@ -62,6 +62,8 @@ def _component_count(rec, registered):
 
 def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     """Return camera/track evidence, likely evidence gap, and a useful next photo direction."""
+    if not isinstance(max_tracks_per_view, int) or isinstance(max_tracks_per_view, bool) or max_tracks_per_view < 1:
+        raise ValueError("max_tracks_per_view must be a positive integer.")
     views = list(rec.views)
     registered = [v for v in views if v.registered]
     points = list(rec.points)
@@ -123,6 +125,10 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     # observation in a 700+ photo reconstruction can itself consume hundreds of MB.
     track_counts = {v.id: 0 for v in views}
     samples = {v.id: [] for v in views}
+    # Reservoir sampling keeps the bounded sample representative of the whole track
+    # set. Taking the first N tracks biases residuals toward early SfM tracks, which
+    # are often the strongest/oldest tracks and can hide weak late-added geometry.
+    sample_rng = {v.id: np.random.default_rng(7919 + int(v.id)) for v in views}
     for track in points:
         for vid, kp in track.obs.items():
             if vid not in samples:
@@ -131,6 +137,10 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
             sample = samples[vid]
             if len(sample) < max_tracks_per_view:
                 sample.append((track.xyz, int(kp)))
+            else:
+                slot = int(sample_rng[vid].integers(0, track_counts[vid]))
+                if slot < max_tracks_per_view:
+                    sample[slot] = (track.xyz, int(kp))
 
     per_view, all_errors, pose_suspects = [], [], []
     frame_coverages = []
