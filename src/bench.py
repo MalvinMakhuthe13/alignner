@@ -731,7 +731,7 @@ def _md(results: dict, rows: List[dict]) -> str:
         if isinstance(gate, dict):
             lines.append(f"- Quality gate: {gate.get('overall', 'unknown')}")
             for check in gate.get("checks", []):
-                lines.append(f"  - {check.get('name', 'check')}: {check.get('status', 'unknown')} — {check.get('summary', '')}")
+                lines.append(f"  - {check.get('pillar', 'check')}: {check.get('status', 'unknown')} — {check.get('summary', '')}")
         lines.append("")
     if rows:
         lines += ["## Against the baseline", "", "| Set | Metric | Before | After | |", "|---|---|---|---|---|"]
