@@ -409,14 +409,15 @@ def test_phone_app_keeps_rejected_uploads_and_will_not_finish_early(monkeypatch,
         srv = cs.CaptureServer(LiveCapture(td + "/live"), host="127.0.0.1").start()
         try:
             from urllib.parse import quote
-            link = f"{origin}/#s={quote(f'http://127.0.0.1:{srv.port}', safe='')}&t={srv.token}"
+            server_scheme = "https" if srv.https else "http"
+            link = f"{origin}/#s={quote(f'{server_scheme}://127.0.0.1:{srv.port}', safe='')}&t={srv.token}"
             with pw.sync_playwright() as p:
                 try:
                     browser = p.chromium.launch(args=["--use-fake-device-for-media-stream",
                                                       "--use-fake-ui-for-media-stream"])
                 except Exception:
                     pytest.skip("no browser installed")
-                ctx = browser.new_context(permissions=["camera"])
+                ctx = browser.new_context(ignore_https_errors=True, permissions=["camera"])
                 page = ctx.new_page()
                 page.goto(link)
                 page.click("#go")
