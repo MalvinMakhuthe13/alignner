@@ -552,3 +552,29 @@ def test_capture_server_enforces_commercial_license_at_service_boundary(monkeypa
 
     with pytest.raises(PermissionError, match="not licensed"):
         CaptureServer(LiveCapture(str(tmp_path / "live")), host="127.0.0.1", https=False)
+
+
+
+def test_capture_server_accepts_valid_signed_live_capture_license(monkeypatch, tmp_path):
+    import base64
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from src.licensing import issue_license
+    from src.live import LiveCapture
+    from src.capture_server import CaptureServer
+
+    private = Ed25519PrivateKey.generate()
+    public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    monkeypatch.setenv("ALIGNNER_REQUIRE_LICENSE", "1")
+    monkeypatch.setenv("ALIGNNER_LICENSE_PUBLIC_KEY", base64.urlsafe_b64encode(public).decode().rstrip("="))
+    monkeypatch.setenv("ALIGNNER_LICENSE_FILE", str(tmp_path / "license.json"))
+    token = issue_license({
+        "customer": "Capture Service Test",
+        "features": ["live_capture"],
+        "issued_at": int(time.time()),
+        "expires_at": int(time.time()) + 3600,
+    }, private)
+    (tmp_path / "license.json").write_text(json.dumps(token), encoding="utf-8")
+
+    server = CaptureServer(LiveCapture(str(tmp_path / "live")), host="127.0.0.1", https=False)
+    server.httpd.server_close()
