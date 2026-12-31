@@ -52,6 +52,11 @@ def test_photo_benchmark_preserves_coverage_and_worst_view_splat_metrics(tmp_pat
 
     monkeypatch.setattr(sfm, "IncrementalSfM", FakeSfM)
     monkeypatch.setattr(sfm, "export_colmap", fake_export)
+    monkeypatch.setattr("src.reconstruction_advisor.diagnose", lambda rec: {
+        "diagnosis": "well_supported", "evidence_gap": "no_obvious_gap", "confidence": 90.0,
+        "angular_coverage": 0.9, "pose_outliers": 0, "components": 1,
+        "next_photo_direction": None, "recommendations": [],
+    })
     monkeypatch.setattr(splat_make, "splats_from_export", fake_splats)
     monkeypatch.setattr(splat_make, "write_splat_ply", fake_write)
     monkeypatch.setattr(splat_make, "load_colmap", fake_load)
