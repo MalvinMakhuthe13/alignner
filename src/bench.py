@@ -171,13 +171,16 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
            "track_length": round(float(st["mean_track_length"] or 0), 2),
            "advisor": {k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
                                                 "angular_coverage", "pose_outliers", "components",
-                                                "next_photo_direction", "recommendations")},
+                                                "next_photo_direction", "recommendations", "image_quality")},
            "reconstruction": {"photos": len(imgs), "registered": st["registered"],
                               "reprojection_px": round(float(err), 3) if err is not None else None,
                               "mean_track_length": round(float(st["mean_track_length"] or 0), 2),
                               "angular_coverage": advisor["angular_coverage"],
                               "confidence": advisor["confidence"], "pose_outliers": advisor["pose_outliers"],
-                               "components": advisor["components"]},
+                              "components": advisor["components"],
+                              "poor_images": advisor["image_quality"]["poor"],
+                              "input_images_inspected": advisor["image_quality"]["inspected"],
+                              "poor_image_fraction": advisor["image_quality"]["poor_fraction"]},
            "exports": {"colmap": colmap_ok, "verified_round_trip": colmap_ok}}
     ref = None
     if spec.get("reference"):
@@ -368,6 +371,7 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
     """Benchmark object-first multi-setup masking followed by a real SfM solve."""
     from .object_first import object_first
     from .sfm import IncrementalSfM, export_colmap
+    from .reconstruction_advisor import diagnose
 
     imgs = _images(root / spec["images"])
     if len(imgs) < 2:
@@ -391,8 +395,25 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
     rec = sfm.run(result.paths)
     out = work / "colmap"
     shutil.rmtree(out, ignore_errors=True)
-    export_colmap(rec, str(out))
+    export_info = export_colmap(rec, str(out)) or {}
     stats = rec.stats()
+    advisor = diagnose(rec)
+    colmap_ok = False
+    try:
+        from .splat_make import load_colmap
+        exported_scene = load_colmap(str(out))
+        expected_primary = len(rec.registered_views)
+        components = int(export_info.get("components", 1))
+        component_files = all(
+            all((out / "sparse" / str(i) / name).is_file()
+                for name in ("cameras.bin", "images.bin", "points3D.bin"))
+            for i in range(components)
+        )
+        colmap_ok = (bool(exported_scene.names)
+                     and len(exported_scene.names) == len(exported_scene.R) == expected_primary
+                     and component_files)
+    except Exception:  # noqa: BLE001 — record failed export validation in the report
+        colmap_ok = False
     truth_dir = root / spec["truth"] if spec.get("truth") else None
     mask_scores = []
     if truth_dir is not None:
@@ -425,6 +446,21 @@ def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], p
         "points": int(stats.get("points", 0)),
         "seconds": round(elapsed, 1),
         "summary": result.summary(),
+        "advisor": {k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
+                                             "angular_coverage", "pose_outliers", "components",
+                                             "next_photo_direction", "recommendations", "image_quality")},
+        "reconstruction": {
+            "photos": len(imgs), "registered": placed,
+            "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
+                if stats.get("mean_reprojection_error_px") is not None else None,
+            "mean_track_length": round(float(stats.get("mean_track_length") or 0), 2),
+            "angular_coverage": advisor["angular_coverage"], "confidence": advisor["confidence"],
+            "pose_outliers": advisor["pose_outliers"], "components": advisor["components"],
+            "poor_images": advisor["image_quality"]["poor"],
+            "input_images_inspected": advisor["image_quality"]["inspected"],
+            "poor_image_fraction": advisor["image_quality"]["poor_fraction"],
+        },
+        "exports": {"colmap": bool(colmap_ok), "verified_round_trip": bool(colmap_ok)},
     }
 
 
