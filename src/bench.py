@@ -152,13 +152,14 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
            "reprojection_px": round(float(err), 3) if err is not None else None,
            "track_length": round(float(st["mean_track_length"] or 0), 2),
            "advisor": {k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
-                                                "angular_coverage", "pose_outliers",
+                                                "angular_coverage", "pose_outliers", "components",
                                                 "next_photo_direction", "recommendations")},
            "reconstruction": {"photos": len(imgs), "registered": st["registered"],
                               "reprojection_px": round(float(err), 3) if err is not None else None,
                               "mean_track_length": round(float(st["mean_track_length"] or 0), 2),
                               "angular_coverage": advisor["angular_coverage"],
-                              "confidence": advisor["confidence"], "pose_outliers": advisor["pose_outliers"]}}
+                              "confidence": advisor["confidence"], "pose_outliers": advisor["pose_outliers"],
+                               "components": advisor["components"]}}
     ref = None
     if spec.get("reference"):
         ref = root / spec["reference"]

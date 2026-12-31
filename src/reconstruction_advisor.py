@@ -39,6 +39,27 @@ def _largest_azimuth_gap(occupied, counts):
     return float((middle + 0.5) * 30.0 % 360.0)
 
 
+def _component_count(rec, registered):
+    """Count disconnected registered-view groups using shared feature tracks."""
+    ids = {v.id for v in registered}
+    parent = {vid: vid for vid in ids}
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+    for track in rec.tracks:
+        members = [vid for vid in track.obs if vid in ids]
+        if len(members) > 1:
+            for vid in members[1:]:
+                union(members[0], vid)
+    return len({find(vid) for vid in ids}) + len(getattr(rec, "extra", []) or [])
+
+
 def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     """Return camera/track evidence, likely evidence gap, and a useful next photo direction."""
     views = list(rec.views)
@@ -47,6 +68,7 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     point_count = len(points)
     n_images = len(views)
     n_registered = len(registered)
+    components = _component_count(rec, registered)
     unregistered = [Path(v.path).name for v in views if not v.registered]
     if points:
         stride = max(1, point_count // 20000)
@@ -159,6 +181,9 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
     if n_registered < 3 or point_count < 20:
         diagnosis = "insufficient_evidence"
         evidence_gap = "insufficient_evidence"
+    elif components > 1:
+        diagnosis = "disconnected_components"
+        evidence_gap = "disconnected_components"
     elif coverage_score < 0.48:
         diagnosis = "missing_visual_information"
         evidence_gap = "visual_information_missing"
@@ -178,10 +203,16 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
         track_term = min(1.0, mean_track_length / 4.0)
         density_term = min(1.0, points_per_view / 100.0)
         sample_term = min(1.0, n_registered / 8.0)
+        component_term = 1.0 if components <= 1 else max(0.35, 1.0 / components)
         confidence = 100.0 * (0.35 * coverage_term + 0.25 * track_term
-                              + 0.20 * density_term + 0.20 * sample_term)
+                              + 0.20 * density_term + 0.20 * sample_term) * component_term
 
     recommendations = []
+    if components > 1:
+        recommendations.append(
+            f"The registered views form {components} disconnected component(s). Capture bridging views "
+            "that overlap both groups; do not force-merge components based on appearance alone."
+        )
     if next_direction is not None and coverage_score < 0.85:
         recommendations.append(
             f"Capture another overlapping view near azimuth {next_direction['azimuth_deg']:.0f}° "
@@ -205,6 +236,7 @@ def diagnose(rec, *, max_tracks_per_view: int = 600) -> dict:
         "confidence": round(float(confidence), 1),
         "confidence_note": "Heuristic evidence score, not a probability or a guarantee of geometric accuracy.",
         "registered": n_registered, "images": n_images, "unregistered": len(unregistered),
+        "components": components,
         "unregistered_images": unregistered, "points": point_count,
         "mean_track_length": round(mean_track_length, 3),
         "median_reprojection_px": None if median_reprojection is None else round(median_reprojection, 3),

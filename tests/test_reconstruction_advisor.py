@@ -59,6 +59,19 @@ def test_full_coverage_flags_a_camera_with_inconsistent_reprojection():
     assert any(x["image"] == "view_00.jpg" for x in result["pose_suspects"])
 
 
+def test_disconnected_camera_groups_are_reported_without_forcing_a_merge():
+    rec = _reconstruction(list(range(0, 360, 45)))
+    xyz = [t.xyz.copy() for t in rec.tracks]
+    rec.tracks = []
+    for group in (range(4), range(4, 8)):
+        for k, point in enumerate(xyz):
+            rec.tracks.append(Track(obs={i: k for i in group}, xyz=point))
+    result = diagnose(rec)
+    assert result["components"] == 2
+    assert result["diagnosis"] == "disconnected_components"
+    assert any("bridging views" in x for x in result["recommendations"])
+
+
 def test_empty_reconstruction_reports_insufficient_evidence():
     result = diagnose(Reconstruction(cameras={}, views=[], tracks=[], pairs=[], log=[]))
     assert result["diagnosis"] == "insufficient_evidence"

@@ -73,6 +73,15 @@ def test_quality_gate_cli_writes_json_report(tmp_path):
     assert len(report["checks"]) == 7
 
 
+def test_quality_gate_warns_when_reconstruction_components_remain_disconnected():
+    report = evaluate_evidence({"reconstruction": {
+        "photos": 20, "registered": 20, "reprojection_px": 0.6, "mean_track_length": 4.2,
+        "components": 2}})
+    check = next(x for x in report["checks"] if x["pillar"] == "reconstruction")
+    assert check["status"] == "warn"
+    assert "disconnected reconstruction components" in check["summary"]
+
+
 def test_quality_gate_uses_reconstruction_advisor_evidence():
     report = evaluate_evidence({"reconstruction": {
         "photos": 20, "registered": 20, "reprojection_px": 0.6, "mean_track_length": 4.2,

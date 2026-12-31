@@ -117,6 +117,9 @@ def evaluate_evidence(evidence: dict) -> dict:
         rw.append("reprojection error is elevated; inspect residuals and camera geometry")
     if tracks is not None and tracks < 2.0:
         rw.append("short average tracks may indicate weak multi-view support")
+    components = _number(r, "components")
+    if components is not None and components > 1:
+        rw.append("multiple disconnected reconstruction components remain; inspect or capture bridging views")
     if angular is not None and not 0 <= angular <= 1:
         rf.append("angular coverage must be between 0 and 1")
     elif angular is not None and angular < 0.50:
