@@ -34,6 +34,11 @@ def test_live_session_places_photos_and_score_grows():
         for p in paths[:6]:
             assert lc.add(Path(p).read_bytes())["ok"]
         lc.solve(); s1 = lc.status()
+        # The second batch must extend the existing reconstruction, not call run()
+        # and rebuild the complete scene from scratch.
+        def unexpected_full_rebuild(_paths):
+            raise AssertionError("live capture performed a full reconstruction instead of extending it")
+        lc._sfm.run = unexpected_full_rebuild
         for p in paths[6:]:
             lc.add(Path(p).read_bytes())
         lc.solve(); s2 = lc.status(points=500)
@@ -43,6 +48,28 @@ def test_live_session_places_photos_and_score_grows():
         assert s2["next"] and len(s2["points"]) == 500
         assert lc._sfm.focal_override is not None          # focal search done once, then kept
 
+
+
+def test_live_session_resumes_saved_photos_and_settings():
+    with tempfile.TemporaryDirectory() as td:
+        paths, _, _ = make_scene(td + "/img", n=5)
+        folder = Path(td) / "live"
+        first = LiveCapture(str(folder), has_inside=True, span=180)
+        for p in paths[:4]:
+            first.add(Path(p).read_bytes(), mode="inside")
+        assert len(first.shots) == 4
+
+        resumed = LiveCapture(str(folder))
+        assert len(resumed.shots) == 4
+        assert resumed.has_inside
+        assert resumed.span == 180
+        assert all(s.mode == "inside" for s in resumed.shots)
+
+        # New photos continue the durable sequence instead of overwriting a prior shot.
+        result = resumed.add(Path(paths[4]).read_bytes(), mode="outside")
+        assert result["index"] == 4
+        assert (folder / "live_0004_outside.jpg").exists()
+        assert len(list(folder.glob("live_*.jpg"))) == 5
 
 def test_capture_server_needs_token_and_takes_only_images():
     with tempfile.TemporaryDirectory() as td:
@@ -69,8 +96,9 @@ def test_capture_server_needs_token_and_takes_only_images():
             assert code == 200 and json.loads(body)["index"] == 0
             st = json.loads(req("/status?t=" + srv.token)[1])
             assert st["photos"] == 1 and st["shots"][0]["mode"] == "detail"
-            names = [p.name for p in Path(td, "live").iterdir()]
+            names = sorted(p.name for p in Path(td, "live").iterdir() if p.name.startswith("live_"))
             assert names == ["live_0000_detail.jpg"]
+            assert (Path(td, "live") / "session.json").exists()
         finally:
             srv.stop()
 
