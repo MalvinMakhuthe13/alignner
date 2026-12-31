@@ -19,10 +19,14 @@ def test_object_first_bench_runs_cutouts_sfm_and_held_out_splats(tmp_path, monke
         originals.append(str(path))
     calls = {}
 
+    cutout_paths = [str(tmp_path / "cutouts" / f"cutout_{i:02d}.png") for i in range(16)]
+    cutout_map = {original: cutout for original, cutout in zip(originals, cutout_paths)}
+    setup_map = {original: ("day1" if i < 8 else "day2") for i, original in enumerate(originals)}
+
     class FakeResult:
-        paths = [str(tmp_path / "cutouts" / f"cutout_{i:02d}.png") for i in range(16)]
-        cutout_of = {original: cutout for original, cutout in zip(originals, paths)}
-        setups = {original: ("day1" if i < 8 else "day2") for i, original in enumerate(originals)}
+        paths = cutout_paths
+        cutout_of = cutout_map
+        setups = setup_map
         seeds = [originals[0], originals[8]]
         missing = []
         how = "test masks"
