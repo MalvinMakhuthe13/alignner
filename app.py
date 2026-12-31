@@ -3434,7 +3434,7 @@ with t_splat:
                                  "SSIM": round(view["ssim"], 3),
                                  "PSNR where it draws": round(view.get("psnr_covered", 0), 2),
                                  "Coverage": f"{view['coverage']:.0%}"}
-                                for name, result in res["score"].items() for view in result.get("per_view", [])]
+                                for name, result in res["score"].items() for view in result.get("per_view", []) if not view.get("skipped")]
                     if per_rows:
                         st.dataframe(per_rows, hide_index=True, **FULL)
                     report_file = Path(res["cmp_dir"]) / "score_report.json"

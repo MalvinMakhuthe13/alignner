@@ -321,6 +321,7 @@ def test_single_photo_is_kept_for_training_and_cannot_be_scored_as_held_out():
 
 
 def test_empty_held_out_masks_are_skipped_not_reported_as_perfect_scores(monkeypatch):
+    import pytest
     from types import SimpleNamespace
     from src import splat_eval
 
