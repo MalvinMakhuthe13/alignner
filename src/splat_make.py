@@ -352,9 +352,27 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     from scipy.spatial import cKDTree
     from .dense import estimate_normals
     pr = progress or (lambda f, m: None)
-    P = scene.xyz
+    P = np.asarray(scene.xyz)
     if len(P) < 100:
         raise ValueError("Too few points — export with the dense cloud (Everything / Brush-ready).")
+    if not isinstance(k, (int, np.integer)) or isinstance(k, (bool, np.bool_)) or k < 2:
+        raise ValueError("Neighbour count k must be an integer of at least 2.")
+    if not np.isfinite(P).all():
+        raise ValueError("The point cloud contains non-finite coordinates; rebuild or validate the dense export.")
+    if train is None or len(train) == 0:
+        raise ValueError("No training views are available for splat creation. Include at least one registered photo.")
+    train_ids = []
+    for value in train:
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+            raise ValueError("Training view indices must be integers.")
+        index = int(value)
+        if index < 0 or index >= len(scene.names):
+            raise ValueError(f"Training view index {index} is outside the exported image range.")
+        if index not in train_ids:
+            train_ids.append(index)
+    if not train_ids:
+        raise ValueError("No usable training views are available for splat creation.")
+    train = train_ids
     pr(0.02, "Surface normals")
     workers = int(threads) if threads else -1
     N = _given_normals(P, normals if normals is not None else getattr(scene, "normals", None), workers)
