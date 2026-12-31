@@ -373,7 +373,13 @@ def test_capture_server_rejects_malformed_content_length_without_crashing():
                            f"Host: 127.0.0.1\\r\\nContent-Length: invalid\\r\\n"
                            "Connection: close\\r\\n\\r\\n").encode()
                 sock.sendall(request)
-                response = sock.recv(4096)
+                chunks = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                response = b"".join(chunks)
             assert b"400" in response.split(b"\\r\\n", 1)[0]
             assert b"invalid Content-Length" in response
         finally:
