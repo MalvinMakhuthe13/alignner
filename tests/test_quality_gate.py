@@ -230,3 +230,33 @@ def test_quality_gate_accepts_the_benchmarks_emitted_live_and_held_out_field_nam
     assert report["checks"][1]["measurements"]["held_out_views"] == 4
     assert report["checks"][3]["status"] == "pass"
     assert report["checks"][3]["measurements"]["capture_score"] == 85
+
+
+def test_quality_gate_consumes_raw_benchmark_result_shapes():
+    photos = evaluate_evidence({
+        "reconstruction": {"photos": 100, "registered": 100, "reprojection_px": 0.7,
+                           "mean_track_length": 3.5, "components": 1,
+                           "angular_coverage": 0.9, "confidence": 90, "pose_outliers": 0},
+        "splats": {"psnr": 24, "psnr_min": 20, "ssim": 0.8, "ssim_min": 0.7,
+                   "coverage": 0.95, "held_out": 8, "count": 10000},
+        "exports": {"colmap": True, "gaussian_ply": True, "report": True, "verified_round_trip": True},
+        "elapsed_seconds": 20, "peak_ram_gb": 3.0, "ram_budget_gb": 4.0,
+    })
+    assert photos["checks"][1]["status"] == "pass"
+    assert photos["checks"][4]["status"] == "pass"
+
+    object_first = evaluate_evidence({
+        "setups": 2, "cutouts": 12, "failed_cutouts": 0,
+        "registration_rate": 1.0, "mask_iou": 0.92,
+        "elapsed_seconds": 30, "peak_ram_gb": 2.5, "ram_budget_gb": 4.0,
+    })
+    assert object_first["checks"][2]["status"] == "pass"
+    assert object_first["checks"][4]["status"] == "pass"
+
+    live = evaluate_evidence({
+        "photos": 12, "placed": 12, "capture_score": 91, "coverage": 0.95,
+        "capture_quality_rate": 1.0, "solve_ok": True,
+        "elapsed_seconds": 40, "peak_ram_gb": 3.5, "ram_budget_gb": 4.0,
+    })
+    assert live["checks"][3]["status"] == "pass"
+    assert live["checks"][4]["status"] == "pass"
