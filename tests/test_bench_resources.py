@@ -46,7 +46,7 @@ def test_peak_memory_sampler_returns_a_positive_measurement():
 
 def test_compare_includes_elapsed_time_and_skips_failed_live_solves():
     rows = bench.compare(
-        {"ok": {"elapsed_seconds": 7.5, "peak_ram_gb": 2.0},
+        {"ok": {"elapsed_seconds": 8.0, "peak_ram_gb": 2.0},
          "failed": {"solve_ok": False, "elapsed_seconds": 1.0, "peak_ram_gb": 1.0}},
         {"ok": {"elapsed_seconds": 10.0, "peak_ram_gb": 2.5},
          "failed": {"elapsed_seconds": 2.0, "peak_ram_gb": 2.0}},

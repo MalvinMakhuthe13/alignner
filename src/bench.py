@@ -671,7 +671,7 @@ def compare(new: dict, old: dict) -> List[dict]:
             if a is None or b is None:
                 continue
             if tol is None:                         # time: reported, never a failure
-                verdict = "slower" if a > 1.25 * b + 2 else ("faster" if a < 0.8 * b else "same")
+                verdict = "slower" if a >= 1.25 * b + 2 else ("faster" if a <= 0.8 * b else "same")
             else:
                 d = (a - b) if higher else (b - a)
                 verdict = "better" if d > tol else ("worse" if d < -tol else "same")
