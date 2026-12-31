@@ -105,9 +105,13 @@ view-dependent colour fit without changing the default production behaviour:
 
 Compare this against the same set with `view_colour: false`. The report retains mean and
 worst-view PSNR/SSIM, covered-region PSNR, render coverage, splat count and per-view results.
-This is an opt-in experiment: view-dependent colour can help reflections and appearance
-changes, but it must earn its place on held-out views and should not be assumed to improve
-every object or material.
+A GPU run can set `"polish_backend": "gpu"` and a `"polish"` step count; it requires a
+compatible CUDA-enabled PyTorch environment and gsplat 1.5.3 or newer. The benchmark records
+peak allocated VRAM and the free-VRAM budget observed at the start. CPU remains the default.
+GPU results are experimental until validated on the target NVIDIA hardware. This is an
+opt-in experiment: view-dependent colour can help reflections and appearance changes, but it
+must earn its place on held-out views and should not be assumed to improve every object or
+material.
 
 ## Six-workstream evidence gate and cross-cutting export check
 

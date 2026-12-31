@@ -200,7 +200,8 @@ Malvin Makhuthe
 ## Reconstruction engine quality and live capture benchmarks
 
 Alignner's creation pipeline is evaluated separately from FUMOCA editing. The repeatable
-benchmark runner supports `kind: "object_first"` for multi-setup object reconstruction and
-`kind: "live_capture"` for replaying original photos through the phone capture path. For the six-workstream evidence
+benchmark runner supports `kind: "object_first"` for multi-setup object reconstruction,
+`kind: "live_capture"` for replaying original photos through the phone capture path, and
+`kind: "photos"` with optional CPU or experimental CUDA splat refinement. For the six-workstream evidence
 model, CLI usage, guardrails and the explicit creation/editing boundary, see
 [Six-workstream reconstruction QA](docs/SEVEN_PILLAR_RECONSTRUCTION_QA.md).
