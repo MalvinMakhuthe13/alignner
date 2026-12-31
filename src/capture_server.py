@@ -108,10 +108,10 @@ class CaptureServer:
             temporary_token = self.token_path.with_suffix(".tmp")
             temporary_token.write_text(self.token, encoding="utf-8")
             temporary_token.replace(self.token_path)
-            try:
-                self.token_path.chmod(0o600)
-            except OSError:
-                pass
+        try:
+            self.token_path.chmod(0o600)
+        except OSError:
+            pass
         handler = _make_handler(self)
         self.httpd = _Server((host, port), handler)
         self.httpd.daemon_threads = True
