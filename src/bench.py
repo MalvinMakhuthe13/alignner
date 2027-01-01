@@ -220,6 +220,36 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
         t1 = time.time()
         ply = work / "splats.ply"
         try:
+            # A photos benchmark must exercise the same dense-reconstruction stage as
+            # the application (④ Scene → ⑤ Export → ⑥ Make splats). Previously it
+            # exported sparse COLMAP points directly, silently benchmarking the
+            # known low-density fallback instead of Alignner's actual pipeline.
+            dense_opt = sp_opts.get("dense", True)
+            if dense_opt:
+                from .dense import densify, write_ply
+                dense_opts = {} if dense_opt is True else dict(dense_opt)
+                dense_opts.setdefault("max_side", 1000)
+                dense_opts.setdefault("per_image", 3)
+                dense_opts.setdefault("step", 1)
+                dense_opts.setdefault("voxels_across", 1000)
+                dense_opts.setdefault("refine", True)
+                dense_opts.setdefault("min_views", 2)
+                dense = densify(
+                    rec, **dense_opts,
+                    progress=lambda f, m: pr(0.6 + 0.2 * f, m),
+                )
+                if len(dense) == 0:
+                    raise ValueError("Dense reconstruction returned an empty cloud.")
+                dense_path = out / "dense_points.ply"
+                write_ply(str(dense_path), dense, rec=rec)
+                res["dense_cloud"] = {
+                    "status": "built", "points": len(dense),
+                    "pairs_used": int(dense.pairs_used),
+                    "support_median": float(np.median(dense.support)) if len(dense.support) else 0.0,
+                    "exported": dense_path.is_file(),
+                }
+            else:
+                res["dense_cloud"] = {"status": "disabled", "reason": "splats.dense=false"}
             sp, info = splats_from_export(
                 str(out),
                 polish_steps=int(sp_opts.get("polish", 0)),
@@ -228,7 +258,8 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
                 structure=float(sp_opts.get("structure", 0.2)),
                 view_colour=sp_opts.get("view_colour"),
                 exposure_balance=sp_opts.get("exposure_balance"),
-                progress=lambda f, m: pr(0.6 + 0.3 * f, m),
+                surroundings=bool(sp_opts.get("surroundings", False)),
+                progress=lambda f, m: pr(0.8 + 0.15 * f, m),
             )
             res["splat_build_info"] = info
             write_splat_ply(str(ply), sp)
