@@ -80,7 +80,7 @@ def test_photo_benchmark_preserves_metrics_only_with_genuine_held_out_views(tmp_
     work = tmp_path / "run"
     work.mkdir()
     result = bench.run_photos(
-        {"name": "sample", "images": "photos", "splats": {"polish": 0}},
+        {"name": "sample", "images": "photos", "splats": {"polish": 0, "dense": false}},
         tmp_path, work, None, lambda *_: None,
     )
     assert result["exports"]["colmap"] is True
