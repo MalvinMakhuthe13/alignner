@@ -311,7 +311,8 @@ def polish_gpu(
             absgrad=False,
             distloss=True,
             render_mode="RGB+ED",  # gsplat rejects distloss without depth
-            backgrounds=torch.zeros((1, 3), device=device, dtype=torch.float32),
+            # Packed rasterization has no batch dimensions; gsplat appends the ED depth channel.
+            backgrounds=torch.zeros((3,), device=device, dtype=torch.float32),
         )
         # Transparent object-first backgrounds and export exclusion masks must
         # not train the splats towards black or transient foreground pixels.
