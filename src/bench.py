@@ -220,9 +220,16 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
         t1 = time.time()
         ply = work / "splats.ply"
         try:
-            sp, info = splats_from_export(str(out), polish_steps=int(sp_opts.get("polish", 0)),
-                                          view_colour=sp_opts.get("view_colour"),
-                                          progress=lambda f, m: pr(0.6 + 0.3 * f, m))
+            sp, info = splats_from_export(
+                str(out),
+                polish_steps=int(sp_opts.get("polish", 0)),
+                polish_backend=str(sp_opts.get("polish_backend", "cpu")),
+                polish_width=int(sp_opts.get("polish_width", 480)),
+                structure=float(sp_opts.get("structure", 0.2)),
+                view_colour=sp_opts.get("view_colour"),
+                exposure_balance=sp_opts.get("exposure_balance"),
+                progress=lambda f, m: pr(0.6 + 0.3 * f, m),
+            )
             res["splat_build_info"] = info
             write_splat_ply(str(ply), sp)
             # Read the emitted Gaussian PLY back through the standard 3DGS loader.
