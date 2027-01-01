@@ -220,11 +220,12 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
         t1 = time.time()
         ply = work / "splats.ply"
         try:
-            # A photos benchmark must exercise the same dense-reconstruction stage as
-            # the application (④ Scene → ⑤ Export → ⑥ Make splats). Previously it
-            # exported sparse COLMAP points directly, silently benchmarking the
-            # known low-density fallback instead of Alignner's actual pipeline.
-            dense_opt = sp_opts.get("dense", True)
+            # Preserve the historical benchmark path unless dense reconstruction is
+            # explicitly requested. Dense stereo is an expensive, materially different
+            # input to splat generation; enabling it implicitly changes old benchmark
+            # configurations and makes before/after results incomparable.
+            # Use "dense": true (or a dense-options object) to measure that path.
+            dense_opt = sp_opts.get("dense", False)
             if dense_opt:
                 from .dense import densify, write_ply
                 dense_opts = {} if dense_opt is True else dict(dense_opt)
