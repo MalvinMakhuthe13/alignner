@@ -124,6 +124,9 @@ def polish_gpu(
         import torch
         import torch.nn.functional as F
         from gsplat import rasterization_2dgs
+        # gsplat 1.5.3 packed 2DGS does not gather SH coefficients before
+        # spherical_harmonics; pre-evaluate this view's SH colours instead.
+        from gsplat.cuda._wrapper import spherical_harmonics
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
             "GPU refinement requires a CUDA-enabled PyTorch install and gsplat. "
@@ -285,17 +288,24 @@ def polish_gpu(
         optimizer.zero_grad(set_to_none=True)
         scales = torch.exp(log_scales).clamp(1e-6, extent * 0.25)
         opacities = torch.sigmoid(opacity_logits)
+        # Evaluate view-dependent colour before packed rasterization. This
+        # keeps SH gradients while avoiding gsplat 1.5.3's packed 2DGS SH
+        # shape mismatch ([nnz,3] directions vs [C,N,K,3] coefficients).
+        camera_center = torch.linalg.inv(viewmat)[0, :3, 3]
+        view_dirs = means - camera_center[None, :]
+        view_colors = spherical_harmonics(1, view_dirs, sh)
+        view_colors = torch.clamp_min(view_colors + 0.5, 0.0)
         render, alpha, render_normals, surface_normals, distort, _median, _meta = rasterization_2dgs(
             means=means,
             quats=F.normalize(quats, dim=-1),
             scales=scales,
             opacities=opacities,
-            colors=sh,
+            colors=view_colors,
             viewmats=viewmat,
             Ks=K,
             width=w,
             height=h,
-            sh_degree=1,
+            sh_degree=None,
             packed=True,
             sparse_grad=False,
             absgrad=False,
