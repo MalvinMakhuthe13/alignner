@@ -129,6 +129,17 @@ def test_phone_page_shoots_by_itself_with_live_camera():
                 while time.time() < deadline and not srv.session.shots:
                     time.sleep(0.5)
                 assert srv.session.shots, "auto shoot took no photo"
+                # Verify auto capture first, then stop it so an automatic frame
+                # cannot race the manual shutter's exact +1 assertion.
+                pg.click("#auto")
+                deadline = time.time() + 3
+                last = len(srv.session.shots)
+                quiet_since = time.time()
+                while time.time() < deadline and time.time() - quiet_since < 1.0:
+                    current = len(srv.session.shots)
+                    if current != last:
+                        last, quiet_since = current, time.time()
+                    time.sleep(0.1)
                 n = len(srv.session.shots)
                 pg.click("#shutter")
                 deadline = time.time() + 10
@@ -181,6 +192,10 @@ def test_phone_app_keeps_photos_offline_and_sends_them_once():
                         time.sleep(0.4)
                     return cond()
                 assert wait(lambda: len(srv.session.shots) >= 1)
+                # The first auto-shot proves camera capture works. Disable auto
+                # before testing the manual offline queue to avoid extra frames.
+                pg.click("#auto")
+                time.sleep(1.2)  # allow any in-flight canvas.toBlob upload to settle
                 n = len(srv.session.shots)
                 ctx.set_offline(True)
                 for _ in range(3):

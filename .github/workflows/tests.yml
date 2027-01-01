@@ -21,6 +21,13 @@ jobs:
         run: python -m pytest -q tests/test_src_imports.py
       - name: SfM, scene tools, dense and Brush-ready cloud
         run: python -m pytest -q tests
+      - name: Install Chromium for live-capture browser regressions
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Live-capture phone browser regressions
+        run: |
+          python -m pytest -q tests/test_live.py -k "test_phone_page_shoots_by_itself_with_live_camera or test_phone_app_keeps_photos_offline_and_sends_them_once"
       - name: Desktop launcher starts and stops a server
         run: |
           ALIGNNER_HOME=$RUNNER_TEMP/al ALIGNNER_NO_UPDATE=1 python desktop/alignner_desktop.py \
