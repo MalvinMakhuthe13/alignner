@@ -300,10 +300,12 @@ def polish_gpu(
             sparse_grad=False,
             absgrad=False,
             distloss=True,
+            render_mode="RGB+ED",  # gsplat rejects distloss without depth
             backgrounds=torch.zeros((1, 3), device=device, dtype=torch.float32),
         )
         # Transparent object-first backgrounds and export exclusion masks must
         # not train the splats towards black or transient foreground pixels.
+        render = render[..., :3]  # drop the depth channel
         render_masked = render * valid_mask + gt * (1.0 - valid_mask)
         l1 = F.l1_loss(render_masked, gt)
         dssim = _ssim_loss(torch, render_masked, gt)

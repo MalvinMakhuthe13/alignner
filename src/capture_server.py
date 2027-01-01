@@ -312,6 +312,7 @@ def _make_handler(server: CaptureServer):
             if urlparse(self.path).path == "/finish":
                 server.session.finished = True
                 server.session._finalized = False
+                server.session._final_tries = 0
                 server.session._save_manifest()
                 server.session._wake.set()
                 return self._json(200, {"finished": True, "photos": len(server.session.shots)})
@@ -448,7 +449,8 @@ const msg=(t,c)=>{$('msg').textContent=t;$('msg').className=c||''};
 function counts(){$('count').innerHTML=`${shots}<small>photos · ${queue.length+(sending?1:0)} sending</small>`}
 async function pump(){if(sending||!queue.length)return;sending=true;const it=queue.shift();counts();let blocked=false;
  try{const r=await fetch('/upload?t='+T+'&mode='+it.mode+'&id='+it.id,{method:'POST',body:it.blob});const j=await r.json();
-  if(!r.ok){queue.unshift(it);blocked=true;msg(j.error||'Upload failed — photo kept in the queue','bad')}
+  if(r.status===400||r.status===413){msg((j.error||'Photo rejected')+' — skipped, please retake it','bad')}
+  else if(!r.ok){queue.unshift(it);blocked=true;msg(j.error||'Upload failed — photo kept in the queue','bad')}
   else msg(j.issues.length?('Photo '+(j.index+1)+': '+j.issues[0]):('Photo '+(j.index+1)+' ✓'),j.issues.length?'bad':'good');
  }catch(e){queue.unshift(it);msg('Laptop not reachable — retrying…','bad');await new Promise(r=>setTimeout(r,1500))}
  sending=false;counts();if(!blocked)pump()}

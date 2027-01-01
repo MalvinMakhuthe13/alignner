@@ -368,6 +368,7 @@ class LiveCapture:
         self.preview: dict = {"state": "none"}
         self.finished = saved.get("finished") is True
         self._finalized = False
+        self._final_tries = 0
         self._worker: Optional[threading.Thread] = None
         self._save_manifest()
 
@@ -431,6 +432,7 @@ class LiveCapture:
             self.shots.append(Shot(str(p), mode, chk))
             self.finished = False
             self._finalized = False
+            self._final_tries = 0
             self._save_manifest()
         self._wake.set()
         return {"index": n, **chk}
@@ -487,6 +489,7 @@ class LiveCapture:
             paths = [s.path for s in self.shots]
             self.solving = True
         t = time.time()
+        ok = False
         try:
             rec = self._sfm.run(paths) if self.rec is None else self._sfm.extend(self.rec, paths, final=final)
             with self._lock:
@@ -505,6 +508,7 @@ class LiveCapture:
                 if (self._sfm.focal_override is None and len(placed) >= 8
                         and not any(c.f_prior for c in rec.cameras.values())):
                     self._sfm.focal_override = float(np.median([c.f for c in rec.cameras.values()]))
+            ok = True
         except Exception as e:                     # too few overlaps yet, etc.
             with self._lock:
                 self.error = str(e)
@@ -512,7 +516,11 @@ class LiveCapture:
             with self._lock:
                 self.solving = False
                 self._solved_count = len(paths)
-                self._finalized = bool(final and len(paths) == len(self.shots))
+                if final:
+                    self._final_tries = 0 if ok else self._final_tries + 1
+                # a failed final solve is retried, but not for ever
+                self._finalized = bool(final and len(paths) == len(self.shots)
+                                       and (ok or self._final_tries >= 3))
                 self.solves += 1
                 self.last_solve_s = time.time() - t
 

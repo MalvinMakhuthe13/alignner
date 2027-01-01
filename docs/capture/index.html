@@ -341,7 +341,9 @@ function maybePause(s){if(autoPaused||!auto||!s)return;
  if(s.score>=85||s.photos>=150){autoPaused=true;auto=false;const tog=document.getElementById('auto');if(tog)tog.classList.remove('on');
   msg(s.score>=85?'Coverage complete ✓ Tap Done to finish (or turn Auto shoot back on).':'That is plenty of photos. Tap Done to finish.','good')}}
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
-open().then(async()=>{try{await counts();poll();setInterval(poll,2000);linkText()}
+// photos taken before this phone was paired belong to the first computer it pairs with
+async function adopt(){if(!TOKEN)return;for(const p of await all())if(!p.session&&!p.sent){p.session=TOKEN;await put(p)}}
+open().then(async()=>{try{await adopt();await counts();poll();setInterval(poll,2000);linkText()}
  catch(e){msg('This browser could not read local photo storage. Check browser storage permissions and do not clear site data.','bad')}})
  .catch(e=>msg('This browser could not open local photo storage. Check browser storage permissions and try again.','bad'));
 </script></body></html>

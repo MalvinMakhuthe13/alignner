@@ -661,15 +661,15 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
         with thread_limit(threads):
             return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width,
                                        polish_crop, max_growth, structure, sharpness, progress, splat_budget,
-                                       sh_degree, threads, seed_share, use_normals, view_colour, guard, exposure_balance)
+                                       sh_degree, threads, seed_share, use_normals, view_colour, guard, exposure_balance, polish_backend)
     return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
                                max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
-                               seed_share, use_normals, view_colour, guard, exposure_balance)
+                               seed_share, use_normals, view_colour, guard, exposure_balance, polish_backend)
 
 
 def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
                         max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
-                        seed_share, use_normals, view_colour, guard, exposure_balance):
+                        seed_share, use_normals, view_colour, guard, exposure_balance, polish_backend):
     pr = progress or (lambda f, m: None)
     scene = load_colmap(folder)
     info: dict = {"source": "points3D"}
@@ -736,6 +736,8 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
         info["surface_splats"] = surface_count
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
+        surface_count = max(0, len(sp["xyz"]) - int(binfo["added"]))  # floor splats may have been replaced
+        info["surface_splats"] = surface_count
         info["surroundings"] = binfo["added"]
         info["floor_replaced"] = binfo.get("floor_splats_replaced", 0)
         if splat_budget and len(sp["xyz"]) > splat_budget:

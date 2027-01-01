@@ -482,65 +482,65 @@ def fill_hidden_side(colmap_dir: str, out_dir: str, *, min_gap_deg: float = 20.0
     if stage.exists():
         raise FileExistsError(f"Existing completion staging folder needs inspection: {stage}")
     (stage / "images").mkdir(parents=True)
-    up = scene_up(views)
-    pr(0.02, "Finding the object")
-    masks = _alpha_masks(root, views)
-    if masks is not None:
-        obj = _points_in_masks(P, views, masks)
-        how = "your cut-outs"
-    else:
-        obj, masks = auto_object(root, views, P, progress=lambda f, m: pr(0.02 + 0.55 * f, m))
-        how = "found automatically"
-    if len(obj) < 60:
-        raise ValueError("Couldn't find the object in 3D — mask it in the app (draw a box) and try again.")
-    obj = obj[object_core(P[obj])]
-    O, Ocol = P[obj], col[obj]
-    centre = np.median(O, axis=0)
-    if plane is not None:
-        n_ = np.asarray(plane[0], float); n_ = n_ / np.linalg.norm(n_)
-        mir = Mirror(n=n_, d=float(plane[1]), score=1.0, matched=len(O), contrast=99.0)
-    else:
-        mir = find_mirror_plane(O, up, progress=lambda f, m: pr(0.6 + 0.2 * f, m))
-    cov0 = azimuth_coverage(views, centre, up)
-    new_views: List[View] = []
-    for v in views:
-        name = Path(v.name).stem + ".png"
-        _write_rgba(_image_path(root, v.name), masks[v.name], stage / "images" / name)
-        new_views.append(View(name, v.K, v.R, v.t, v.w, v.h, v.cam_id))
-    Pout, Cout = O, Ocol
-    added: List[View] = []
-    skipped = ""
-    if cov0 >= max_coverage:
-        skipped = (f"Every side was already filmed ({cov0 * 100:.0f}% of the way round) — nothing to fill, "
-                   "and mirroring would only blur real detail.")
-    elif mir is None or not _clear(mir, min_score, min_contrast):
-        skipped = ("No clear mirror line on this object (it may not be symmetric) — left as it was."
-                   if mir is not None else "Too few object points to look for a mirror line.")
-    else:
-        real_dirs = _dirs(views, centre)
-        cos_gap = np.cos(np.radians(min_gap_deg))
-        for k, v in enumerate(views):
-            mv = mirror_view(v, mir.n, mir.d, "mirror_" + Path(v.name).stem + ".png")
-            dvec = mv.C - centre; dvec /= np.linalg.norm(dvec) + 1e-12
-            if np.max(real_dirs @ dvec) > cos_gap:
-                continue                        # a real camera already sees this side: real pixels win
-            _write_rgba(_image_path(root, v.name), masks[v.name], stage / "images" / mv.name, flip=True)
-            added.append(mv)
-            pr(0.8 + 0.18 * (k + 1) / len(views), f"Mirrored view {len(added)}")
-        if added and add_points:
-            M = reflect_points(O, mir.n, mir.d)
-            Pout = np.vstack([O, M]); Cout = np.vstack([Ocol, Ocol])
-    if not added:
-        shutil.rmtree(stage, ignore_errors=True)
-        pr(1.0, "Nothing filled")
-        return FillResult(out="", mirrored=0, real=len(views), coverage_before=cov0, coverage_after=cov0,
-                          mirror_score=float(mir.score) if mir else 0.0, object_points=int(len(obj)),
-                          skipped=skipped or "No mirrored view was needed.",
-                          info={"object_from": how, "mirror_contrast": float(mir.contrast) if mir else 0.0})
-    allv = new_views + added
     try:
+        up = scene_up(views)
+        pr(0.02, "Finding the object")
+        masks = _alpha_masks(root, views)
+        if masks is not None:
+            obj = _points_in_masks(P, views, masks)
+            how = "your cut-outs"
+        else:
+            obj, masks = auto_object(root, views, P, progress=lambda f, m: pr(0.02 + 0.55 * f, m))
+            how = "found automatically"
+        if len(obj) < 60:
+            raise ValueError("Couldn't find the object in 3D — mask it in the app (draw a box) and try again.")
+        obj = obj[object_core(P[obj])]
+        O, Ocol = P[obj], col[obj]
+        centre = np.median(O, axis=0)
+        if plane is not None:
+            n_ = np.asarray(plane[0], float); n_ = n_ / np.linalg.norm(n_)
+            mir = Mirror(n=n_, d=float(plane[1]), score=1.0, matched=len(O), contrast=99.0)
+        else:
+            mir = find_mirror_plane(O, up, progress=lambda f, m: pr(0.6 + 0.2 * f, m))
+        cov0 = azimuth_coverage(views, centre, up)
+        new_views: List[View] = []
+        for v in views:
+            name = Path(v.name).stem + ".png"
+            _write_rgba(_image_path(root, v.name), masks[v.name], stage / "images" / name)
+            new_views.append(View(name, v.K, v.R, v.t, v.w, v.h, v.cam_id))
+        Pout, Cout = O, Ocol
+        added: List[View] = []
+        skipped = ""
+        if cov0 >= max_coverage:
+            skipped = (f"Every side was already filmed ({cov0 * 100:.0f}% of the way round) — nothing to fill, "
+                       "and mirroring would only blur real detail.")
+        elif mir is None or not _clear(mir, min_score, min_contrast):
+            skipped = ("No clear mirror line on this object (it may not be symmetric) — left as it was."
+                       if mir is not None else "Too few object points to look for a mirror line.")
+        else:
+            real_dirs = _dirs(views, centre)
+            cos_gap = np.cos(np.radians(min_gap_deg))
+            for k, v in enumerate(views):
+                mv = mirror_view(v, mir.n, mir.d, "mirror_" + Path(v.name).stem + ".png")
+                dvec = mv.C - centre; dvec /= np.linalg.norm(dvec) + 1e-12
+                if np.max(real_dirs @ dvec) > cos_gap:
+                    continue                        # a real camera already sees this side: real pixels win
+                _write_rgba(_image_path(root, v.name), masks[v.name], stage / "images" / mv.name, flip=True)
+                added.append(mv)
+                pr(0.8 + 0.18 * (k + 1) / len(views), f"Mirrored view {len(added)}")
+            if added and add_points:
+                M = reflect_points(O, mir.n, mir.d)
+                Pout = np.vstack([O, M]); Cout = np.vstack([Ocol, Ocol])
+        if not added:
+            shutil.rmtree(stage, ignore_errors=True)
+            pr(1.0, "Nothing filled")
+            return FillResult(out="", mirrored=0, real=len(views), coverage_before=cov0, coverage_after=cov0,
+                              mirror_score=float(mir.score) if mir else 0.0, object_points=int(len(obj)),
+                              skipped=skipped or "No mirrored view was needed.",
+                              info={"object_from": how, "mirror_contrast": float(mir.contrast) if mir else 0.0})
+        allv = new_views + added
         write_model(stage, allv, Pout, Cout)
-    except Exception:
+    except BaseException:  # any failure or Stop: our own half-made folder must not block the next run
         shutil.rmtree(stage, ignore_errors=True)
         raise
     # Keep the previous good result until the replacement is complete, then
