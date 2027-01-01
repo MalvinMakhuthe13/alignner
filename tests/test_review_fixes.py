@@ -12,12 +12,14 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_gpu_distortion_loss_asks_gsplat_for_depth():
     """Static contract check (gsplat needs CUDA): distloss=True needs a depth render_mode."""
     src = (ROOT / "src/splat_polish_gpu.py").read_text()
-    call = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)
-                and getattr(n.func, "id", "") == "rasterization_2dgs")
-    kw = {k.arg: k.value for k in call.keywords}
-    assert kw["distloss"].value is True
-    assert kw["render_mode"].value == "RGB+ED"
-    assert "render = render[..., :3]" in src
+    calls = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)
+             and getattr(n.func, "id", "") == "rasterization_2dgs"]
+    assert len(calls) == 2  # separate RGB and ED passes avoid gsplat 1.5.3 packed-layout failure
+    options = [{k.arg: k.value for k in call.keywords} for call in calls]
+    rgb = next(kw for kw in options if kw["render_mode"].value == "RGB")
+    ed = next(kw for kw in options if kw["render_mode"].value == "ED")
+    assert rgb["distloss"].value is False
+    assert ed["distloss"].value is True
 
 
 def _node(code):
