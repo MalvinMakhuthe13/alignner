@@ -288,9 +288,10 @@ def polish_gpu(
         optimizer.zero_grad(set_to_none=True)
         scales = torch.exp(log_scales).clamp(1e-6, extent * 0.25)
         opacities = torch.sigmoid(opacity_logits)
-        # Evaluate view-dependent colour before packed rasterization. This
-        # keeps SH gradients while avoiding gsplat 1.5.3's packed 2DGS SH
-        # shape mismatch ([nnz,3] directions vs [C,N,K,3] coefficients).
+        # Evaluate view-dependent colour before rasterization so SH remains
+        # differentiable. gsplat 1.5.3's packed 2DGS path does not gather
+        # pre-evaluated RGB colours by gaussian_ids: RGB stays [N,3] while
+        # packed depth is [nnz,1]. Dense mode keeps both on the [C,N] layout.
         camera_center = torch.linalg.inv(viewmat)[0, :3, 3]
         view_dirs = means - camera_center[None, :]
         view_colors = spherical_harmonics(1, view_dirs, sh)
@@ -300,19 +301,18 @@ def polish_gpu(
             quats=F.normalize(quats, dim=-1),
             scales=scales,
             opacities=opacities,
-            colors=view_colors,
+            colors=view_colors.unsqueeze(0),  # [C=1,N,3] for dense rasterization
             viewmats=viewmat,
             Ks=K,
             width=w,
             height=h,
             sh_degree=None,
-            packed=True,
+            packed=False,
             sparse_grad=False,
             absgrad=False,
             distloss=True,
             render_mode="RGB+ED",  # gsplat rejects distloss without depth
-            # Packed rasterization has no batch dimensions; gsplat appends the ED depth channel.
-            backgrounds=torch.zeros((3,), device=device, dtype=torch.float32),
+            backgrounds=torch.zeros((1, 3), device=device, dtype=torch.float32),
         )
         # Transparent object-first backgrounds and export exclusion masks must
         # not train the splats towards black or transient foreground pixels.
