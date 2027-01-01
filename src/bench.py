@@ -234,20 +234,29 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
                 dense_opts.setdefault("voxels_across", 1000)
                 dense_opts.setdefault("refine", True)
                 dense_opts.setdefault("min_views", 2)
-                dense = densify(
-                    rec, **dense_opts,
-                    progress=lambda f, m: pr(0.6 + 0.2 * f, m),
-                )
-                if len(dense) == 0:
-                    raise ValueError("Dense reconstruction returned an empty cloud.")
-                dense_path = out / "dense_points.ply"
-                write_ply(str(dense_path), dense, rec=rec)
-                res["dense_cloud"] = {
-                    "status": "built", "points": len(dense),
-                    "pairs_used": int(dense.pairs_used),
-                    "support_median": float(np.median(dense.support)) if len(dense.support) else 0.0,
-                    "exported": dense_path.is_file(),
-                }
+                try:
+                    dense = densify(
+                        rec, **dense_opts,
+                        progress=lambda f, m: pr(0.6 + 0.2 * f, m),
+                    )
+                    if len(dense) == 0:
+                        raise ValueError("Dense reconstruction returned an empty cloud.")
+                    dense_path = out / "dense_points.ply"
+                    write_ply(str(dense_path), dense, rec=rec)
+                    if not dense_path.is_file() or dense_path.stat().st_size <= 0:
+                        raise IOError("Dense cloud PLY was not written.")
+                    res["dense_cloud"] = {
+                        "status": "built", "points": len(dense),
+                        "pairs_used": int(dense.pairs_used),
+                        "support_median": float(np.median(dense.support)) if len(dense.support) else 0.0,
+                        "exported": True,
+                    }
+                except Exception as exc:
+                    res["dense_cloud"] = {
+                        "status": "failed",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                    raise
             else:
                 res["dense_cloud"] = {"status": "disabled", "reason": "splats.dense=false"}
             sp, info = splats_from_export(
