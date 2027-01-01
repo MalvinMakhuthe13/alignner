@@ -289,19 +289,39 @@ def polish_gpu(
         scales = torch.exp(log_scales).clamp(1e-6, extent * 0.25)
         opacities = torch.sigmoid(opacity_logits)
         # Evaluate view-dependent colour before rasterization so SH remains
-        # differentiable. gsplat 1.5.3's packed 2DGS path does not gather
-        # pre-evaluated RGB colours by gaussian_ids: RGB stays [N,3] while
-        # packed depth is [nnz,1]. Dense mode keeps both on the [C,N] layout.
+        # differentiable. Keep photometric and geometry rendering separate:
+        # gsplat 1.5.3's combined RGB+ED path concatenates colour and depth
+        # tensors with different visibility layouts for this 2DGS scene.
         camera_center = torch.linalg.inv(viewmat)[0, :3, 3]
         view_dirs = means - camera_center[None, :]
         view_colors = spherical_harmonics(1, view_dirs, sh)
         view_colors = torch.clamp_min(view_colors + 0.5, 0.0)
-        render, alpha, render_normals, surface_normals, distort, _median, _meta = rasterization_2dgs(
+        render_rgb, alpha, _rgb_normals, _rgb_surface_normals, _rgb_distort, _rgb_median, _rgb_meta = rasterization_2dgs(
             means=means,
             quats=F.normalize(quats, dim=-1),
             scales=scales,
             opacities=opacities,
-            colors=view_colors.unsqueeze(0),  # [C=1,N,3] for dense rasterization
+            colors=view_colors.unsqueeze(0),
+            viewmats=viewmat,
+            Ks=K,
+            width=w,
+            height=h,
+            sh_degree=None,
+            packed=False,
+            sparse_grad=False,
+            absgrad=False,
+            distloss=False,
+            render_mode="RGB",
+            backgrounds=torch.zeros((1, 3), device=device, dtype=torch.float32),
+        )
+        # The ED-only pass avoids the broken RGB+ED concatenation while
+        # retaining the 2DGS surface-normal and distortion regularizers.
+        _depth, alpha, render_normals, surface_normals, distort, _median, _meta = rasterization_2dgs(
+            means=means,
+            quats=F.normalize(quats, dim=-1),
+            scales=scales,
+            opacities=opacities,
+            colors=view_colors.unsqueeze(0),
             viewmats=viewmat,
             Ks=K,
             width=w,
@@ -311,12 +331,12 @@ def polish_gpu(
             sparse_grad=False,
             absgrad=False,
             distloss=True,
-            render_mode="RGB+ED",  # gsplat rejects distloss without depth
-            backgrounds=torch.zeros((1, 3), device=device, dtype=torch.float32),
+            render_mode="ED",
+            backgrounds=None,
         )
         # Transparent object-first backgrounds and export exclusion masks must
         # not train the splats towards black or transient foreground pixels.
-        render = render[..., :3]  # drop the depth channel
+        render = render_rgb
         render_masked = render * valid_mask + gt * (1.0 - valid_mask)
         l1 = F.l1_loss(render_masked, gt)
         dssim = _ssim_loss(torch, render_masked, gt)
