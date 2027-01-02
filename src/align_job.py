@@ -72,7 +72,7 @@ def child_main(job_dir: str) -> int:
                                progress=lambda f, m: prog(0.5 * f, "Finding the object: " + m))
             contact_sheet(res, str(cut_dir / "_cutouts.jpg"))
             info["object_first"] = {"summary": res.summary(), "sheet": str(cut_dir / "_cutouts.jpg"),
-                                    "missing": list(res.missing)}
+                                    "missing": list(res.missing), "diagnostics": list(res.diagnostics)}
             paths = list(res.paths)
             sfm._progress = lambda f, m: prog(0.5 + 0.5 * f, m)
         if not paths:

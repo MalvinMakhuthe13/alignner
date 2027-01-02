@@ -23,6 +23,27 @@ def test_render_single_splat_lands_where_expected():
     assert img[0, 0].sum() == 0
 
 
+
+def test_surface_splat_frames_follow_anisotropic_local_neighbourhoods():
+    from scipy.spatial import cKDTree
+    from src.splat_make import _surface_frames
+
+    x, y = np.meshgrid(np.linspace(-2.0, 2.0, 60), np.linspace(-0.5, 0.5, 30))
+    P = np.column_stack([x.ravel(), y.ravel(), np.zeros(x.size)])
+    N = np.tile(np.array([0.0, 0.0, 1.0]), (len(P), 1))
+    distances, indices = cKDTree(P).query(P, k=9)
+    spacing = np.median(distances[:, 1:], axis=1)
+    t1, t2, scale = _surface_frames(P, N, indices[:, 1:], spacing, 0.65, 0.2)
+
+    assert np.median(scale[:, 0] / scale[:, 1]) > 1.2
+    assert np.mean(np.abs(t1[:, 0])) > 0.8
+    assert np.allclose(np.linalg.norm(t1, axis=1), 1.0, atol=1e-6)
+    assert np.allclose(np.linalg.norm(t2, axis=1), 1.0, atol=1e-6)
+    frames = np.stack([t1, t2, N], axis=2)
+    assert np.allclose(np.linalg.det(frames), 1.0, atol=1e-5)
+    assert np.all(scale[:, 2] < scale[:, 1])
+
+
 def test_make_and_score_splats_from_colmap():
     with tempfile.TemporaryDirectory() as td:
         paths, _, _ = make_scene(td + "/img", n=16)
@@ -33,6 +54,12 @@ def test_make_and_score_splats_from_colmap():
         train, test = split_views(len(scene.names))
         assert len(test) == 2 and len(train) == 14
         sp = make_splats(scene, train)
+        assert "f_rest" not in sp
+        # The streamed second pass must also retain per-view observations when
+        # directional colour is explicitly requested for shot-angle captures.
+        directional = make_splats(scene, train, view_colour=True)
+        assert directional["f_rest"].shape == (len(directional["xyz"]), 24)
+        assert np.isfinite(directional["f_rest"]).all()
         write_splat_ply(td + "/ours.ply", sp)
         loaded = load_splats(td + "/ours.ply")
         assert len(loaded["xyz"]) > 0.8 * len(cloud)
@@ -209,3 +236,157 @@ def test_view_colour_keeps_each_photos_look():
         d = P - C; d /= np.linalg.norm(d, axis=1, keepdims=True)
         got = (colour / 255.0 - 0.5) + np.einsum("nk,nkc->nc", _sh2_basis(d), sh)
         assert np.abs((got + 0.5) * 255 - want).max() < 15
+
+
+def test_make_splats_rejects_missing_training_views_and_invalid_inputs():
+    from types import SimpleNamespace
+    rng = np.random.default_rng(7)
+    scene = SimpleNamespace(xyz=rng.normal(size=(120, 3)), names=["photo.jpg"])
+
+    import pytest
+    with pytest.raises(ValueError, match="No training views"):
+        make_splats(scene, [])
+    with pytest.raises(ValueError, match="outside the exported image range"):
+        make_splats(scene, [1])
+    with pytest.raises(ValueError, match="Neighbour count"):
+        make_splats(scene, [0], k=1)
+
+    scene.xyz[0, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite coordinates"):
+        make_splats(scene, [0])
+
+
+def test_make_splats_rejects_malformed_geometry_and_camera_calibration(tmp_path):
+    import pytest
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError, match="N×3"):
+        make_splats(SimpleNamespace(xyz=np.zeros((120, 2)), names=["photo.jpg"]), [0])
+    points = np.random.default_rng(12).normal(size=(120, 3))
+    with pytest.raises(ValueError, match="smaller than the point count"):
+        make_splats(SimpleNamespace(xyz=points, names=["photo.jpg"]), [0], k=120)
+
+    scene = SimpleNamespace(
+        xyz=points, names=["photo.jpg"], paths=[str(tmp_path / "missing.jpg")],
+        size=[(640, 480)], R=[np.eye(2)], t=[np.zeros(3)],
+        K=[np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])],
+    )
+    with pytest.raises(ValueError, match="invalid camera pose"):
+        make_splats(scene, [0])
+
+
+def test_make_splats_rejects_training_views_that_produce_no_usable_pixels(tmp_path):
+    import pytest
+
+    class Scene:
+        xyz = np.random.default_rng(13).normal(size=(120, 3))
+        names = ["missing.jpg"]
+        paths = [str(tmp_path / "missing.jpg")]
+        size = [(640, 480)]
+        R = [np.eye(3)]
+        t = [np.array([0.0, 0.0, 5.0])]
+        K = [np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])]
+
+        @staticmethod
+        def centre(index):
+            return np.array([0.0, 0.0, -5.0])
+
+    with pytest.raises(ValueError, match="No usable pixels"):
+        make_splats(Scene(), [0])
+
+
+def test_gpu_backend_helpers_are_safe_in_cpu_only_installations():
+    from src.splat_polish_gpu import _geometry_mask, _make_sh, gpu_status
+    mask = _geometry_mask(5, None)
+    np.testing.assert_array_equal(mask, np.ones(5, np.float32))
+    dc = np.ones((2, 3), np.float32)
+    rest = np.arange(48, dtype=np.float32).reshape(2, 24)
+    sh = _make_sh({"xyz": np.zeros((2, 3), np.float32), "f_dc": dc, "f_rest": rest})
+    assert sh.shape == (2, 4, 3)
+    assert np.isfinite(sh).all()
+    available, message = gpu_status()
+    assert isinstance(available, bool) and isinstance(message, str) and message
+
+
+def test_single_photo_is_kept_for_training_and_cannot_be_scored_as_held_out():
+    import pytest
+    from types import SimpleNamespace
+    from src.splat_eval import score
+
+    assert split_views(0) == ([], [])
+    assert split_views(1) == ([0], [])
+    assert split_views(3, every=1) == ([0, 1, 2], [])
+    scene = SimpleNamespace(names=["only.jpg"])
+    with pytest.raises(ValueError, match="No held-out photos"):
+        score(scene, {}, width=320)
+
+
+def test_empty_held_out_masks_are_skipped_not_reported_as_perfect_scores(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from src import splat_eval
+
+    image = np.zeros((32, 32, 3), np.uint8)
+    scene = SimpleNamespace(
+        names=[f"view_{i}.jpg" for i in range(16)],
+        paths=[f"view_{i}.jpg" for i in range(16)],
+        size=[(32, 32)] * 16,
+        K=[np.array([[20., 0, 16], [0, 20., 16], [0, 0, 1.]])] * 16,
+        R=[np.eye(3)] * 16,
+        t=[np.zeros(3)] * 16,
+    )
+    monkeypatch.setattr(splat_eval, "load_splats", lambda _path: {"xyz": np.zeros((1, 3))})
+    monkeypatch.setattr(splat_eval, "render", lambda _sp, _K, _R, _t, w, h, with_alpha=False:
+                        (np.zeros((h, w, 3), np.float32), np.zeros((h, w), np.float32)))
+    monkeypatch.setattr(splat_eval.cv2, "imread", lambda _path: image)
+    monkeypatch.setattr(splat_eval, "export_keep", lambda _path, _size: np.zeros((32, 32), bool))
+    with pytest.raises(ValueError, match="No held-out photos with valid evaluation masks"):
+        splat_eval.score(scene, {"empty-mask": "unused.ply"}, width=32)
+
+
+def test_score_counts_only_held_out_views_with_valid_masks(monkeypatch):
+    from types import SimpleNamespace
+    from src import splat_eval
+
+    image = np.zeros((32, 32, 3), np.uint8)
+    scene = SimpleNamespace(
+        names=[f"view_{i}.jpg" for i in range(16)],
+        paths=[f"view_{i}.jpg" for i in range(16)],
+        size=[(32, 32)] * 16,
+        K=[np.array([[20., 0, 16], [0, 20., 16], [0, 0, 1.]])] * 16,
+        R=[np.eye(3)] * 16,
+        t=[np.zeros(3)] * 16,
+    )
+    monkeypatch.setattr(splat_eval, "load_splats", lambda _path: {"xyz": np.zeros((1, 3))})
+    monkeypatch.setattr(splat_eval, "render", lambda _sp, _K, _R, _t, w, h, with_alpha=False:
+                        (np.zeros((h, w, 3), np.float32), np.ones((h, w), np.float32)))
+    monkeypatch.setattr(splat_eval.cv2, "imread", lambda _path: image)
+    monkeypatch.setattr(splat_eval, "export_keep", lambda path, _size:
+                        np.zeros((32, 32), bool) if path == "view_0.jpg" else np.ones((32, 32), bool))
+    result = splat_eval.score(scene, {"one": "unused.ply"}, width=32)["one"]
+    assert result["views"] == 1
+    assert result["held_out_candidates"] == 2
+    assert result["skipped_views"] == 1
+    assert result["per_view"][0]["skipped"] is True
+    assert result["per_view"][1]["skipped"] is False
+
+
+def test_exposure_balance_corrects_robust_per_channel_gain_and_ignores_tiny_overlap():
+    from src.splat_make import _balance_exposure
+
+    dark = np.full((100, 3), 100.0, np.float32)
+    bright_reference = np.full((100, 3), 150.0, np.float32)
+    corrected = _balance_exposure(dark, bright_reference)
+    np.testing.assert_allclose(corrected, bright_reference, atol=1e-4)
+
+    tiny = _balance_exposure(dark[:10], bright_reference[:10])
+    np.testing.assert_allclose(tiny, dark[:10], atol=1e-4)
+
+
+def test_exposure_balance_does_not_amplify_clipped_channels():
+    from src.splat_make import _balance_exposure
+
+    sample = np.full((100, 3), 250.0, np.float32)
+    reference = np.full((100, 3), 150.0, np.float32)
+    corrected = _balance_exposure(sample, reference)
+    np.testing.assert_allclose(corrected, sample, atol=1e-4)

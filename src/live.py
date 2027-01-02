@@ -8,7 +8,11 @@ does the work the new photos add.
 """
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -21,6 +25,29 @@ import numpy as np
 from .sfm import IncrementalSfM, TwoViewGeometry, camera_center, Reconstruction
 
 MODES = ("outside", "inside", "detail", "under")
+
+
+def _upload_id_tag(upload_id: Optional[str]) -> Optional[str]:
+    """Stable, filesystem-safe tag used to recover uploads if a receipt write is interrupted."""
+    if not isinstance(upload_id, str) or not upload_id:
+        return None
+    return hashlib.sha256(upload_id.encode("utf-8")).hexdigest()[:24]
+
+def _fsync_directory(path: Path) -> None:
+    """Best-effort directory sync after atomic rename (supported on POSIX filesystems)."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
 
 # dome: elevation bands (degrees above the object's horizon) and how many sectors each has
 BANDS = [(-10.0, 25.0, 12), (25.0, 55.0, 12), (55.0, 90.1, 6)]
@@ -39,17 +66,56 @@ class CachedSfM(IncrementalSfM):
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
-        self._feat: Dict[str, object] = {}
+        # A photo has a distinct feature representation for normal and wide-angle
+        # extraction. Reusing by path alone silently disabled wide-angle retries.
+        self._feat: Dict[Tuple[str, bool], object] = {}
         self._pairs: Dict[Tuple[str, str], Optional[TwoViewGeometry]] = {}
+        self._active_feature_mode: Dict[str, bool] = {}
         self._lock = threading.Lock()
 
     def _features_one(self, path, wide=None):
-        key = str(path)
-        if key in self._feat:
-            return self._feat[key]               # as before: a photo keeps the features it first got
-        r = super()._features_one(path, wide)
-        self._feat[key] = r
-        return r
+        path = str(path)
+        affine = bool(self.affine if wide is None else wide)
+        key = (path, affine)
+
+        def activate_mode():
+            previous_mode = self._active_feature_mode.get(path)
+            if previous_mode is not None and previous_mode != affine:
+                # Pair matches contain keypoint indices. Once either endpoint changes
+                # feature mode, every cached pair touching that photo is stale—even
+                # when the requested feature array itself is already cached.
+                for pair in [pair for pair in self._pairs if path in pair]:
+                    del self._pairs[pair]
+            self._active_feature_mode[path] = affine
+
+        with self._lock:
+            activate_mode()
+            cached = self._feat.get(key)
+            if cached is not None:
+                return cached
+
+        # Feature extraction is expensive; do it outside the lock so separate photos
+        # can still be processed in parallel.
+        result = super()._features_one(path, affine)
+        with self._lock:
+            # Another extraction may have switched this image's active mode while this
+            # one was running. Re-activate before publishing the result.
+            activate_mode()
+            existing = self._feat.get(key)
+            if existing is not None:
+                return existing
+            self._feat[key] = result
+        return result
+
+    def extract(self, paths):
+        """Keep live-session descriptors disk-backed across incremental batches."""
+        if getattr(self, "_store", None) is None:
+            try:
+                from .disk_store import DiskStore
+                self._store = DiskStore()
+            except OSError:
+                self._store = None
+        return super().extract(paths)
 
     def match(self, cameras, views):
         all_cand = IncrementalSfM.candidate_pairs(self, len(views), views)
@@ -75,6 +141,126 @@ class CachedSfM(IncrementalSfM):
         if self.loop_check:
             out = self._loop_check(out, cameras, views)
         return out
+
+    def extend(self, previous: Reconstruction, paths: List[str], *, final: bool = False) -> Reconstruction:
+        """Extend a solved session without rebuilding its established geometry.
+
+        Existing camera poses and triangulated tracks are carried forward by their
+        (view, keypoint) observations. Only newly registered views receive PnP and
+        local bundle adjustment; a global refinement is run periodically and at finish.
+        If the old geometry cannot be mapped safely, fall back to a clean full solve.
+        """
+        paths = [str(p) for p in paths]
+        old_paths = {v.path for v in previous.views}
+        if not old_paths or not old_paths.issubset(set(paths)) or not getattr(self, "_gauge", None):
+            return self.run(paths)
+
+        new_paths = set(paths) - old_paths
+        if not new_paths:
+            if not final:
+                return previous
+            self.log = list(previous.log)
+            self._refine_all(previous.cameras, previous.views, previous.tracks)
+            self.colorize(previous.views, previous.tracks)
+            self._note("Final live-capture refinement completed.")
+            return Reconstruction(previous.cameras, previous.views, previous.tracks,
+                                  previous.pairs, self.log, previous.extra)
+
+        cams, views = self.extract(paths)
+        by_path = {v.path: v for v in views}
+        if not old_paths.issubset(by_path):
+            return self.run(paths)
+        current_old_order = [v.path for v in views if v.path in old_paths]
+        previous_order = [v.path for v in previous.views]
+        if current_old_order != previous_order:
+            return self.run(paths)
+
+        # Camera IDs may have been split to one lens per image by the previous
+        # solve. Rebuild that mapping by path, not by the newly extracted ID.
+        extracted_cameras = dict(cams)
+        next_camera_id = max(previous.cameras, default=0) + 1
+        new_camera_ids = {}
+        for old in previous.views:
+            current = by_path[old.path]
+            old_cam = previous.cameras[old.camera_id]
+            cams[old.camera_id] = copy.copy(old_cam)
+            current.camera_id = old.camera_id
+            current.rvec = None if old.rvec is None else old.rvec.copy()
+            current.tvec = None if old.tvec is None else old.tvec.copy()
+        for current in views:
+            if current.path in old_paths:
+                continue
+            source_id = current.camera_id
+            if source_id not in new_camera_ids:
+                source = extracted_cameras[source_id]
+                cloned = copy.copy(source)
+                cloned.id = next_camera_id
+                cams[next_camera_id] = cloned
+                new_camera_ids[source_id] = next_camera_id
+                next_camera_id += 1
+            current.camera_id = new_camera_ids[source_id]
+        used_camera_ids = {v.camera_id for v in views}
+        cams = {cid: cam for cid, cam in cams.items() if cid in used_camera_ids}
+
+        pairs = self.match(cams, views)
+        tracks = self.build_tracks(views, pairs)
+
+        # Re-associate old 3D points to the rebuilt tracks through exact feature
+        # observations. Conflicting old points are rejected rather than averaged
+        # into a false surface.
+        track_for_observation = {
+            (vid, kp): ti
+            for ti, track in enumerate(tracks)
+            for vid, kp in track.obs.items()
+        }
+        votes = [[] for _ in tracks]
+        old_xyz = [np.asarray(t.xyz, dtype=np.float64) for t in previous.tracks if t.xyz is not None]
+        for old in previous.tracks:
+            if old.xyz is None:
+                continue
+            mapped = {track_for_observation.get((vid, kp)) for vid, kp in old.obs.items()}
+            if len(mapped) == 1 and None not in mapped:
+                votes[next(iter(mapped))].append(np.asarray(old.xyz, dtype=np.float64))
+
+        extent = 1.0
+        if old_xyz:
+            extent = max(float(np.linalg.norm(np.ptp(np.asarray(old_xyz), axis=0))), 1e-3)
+        carried = 0
+        for track, points in zip(tracks, votes):
+            if not points:
+                continue
+            values = np.asarray(points)
+            centre = np.median(values, axis=0)
+            if float(np.max(np.linalg.norm(values - centre, axis=1))) <= max(1e-4, extent * 0.02):
+                track.xyz = centre
+                carried += 1
+
+        minimum = max(5, min(20, int(0.10 * max(1, len(previous.points)))))
+        if carried < minimum:
+            self.log = list(previous.log)
+            self._note(f"Incremental geometry mapping was insufficient ({carried}/{minimum} tracks); using a full solve.")
+            return self.run(paths)
+
+        self.log = list(previous.log)
+        self._pnp_tried = {}
+        self._scope = self._index = None
+        before = sum(v.registered for v in views)
+        added = self.register_ready(cams, views, tracks)
+        self.triangulate(cams, views, tracks)
+
+        self._incremental_since_global = getattr(self, "_incremental_since_global", 0) + added
+        if final or self._incremental_since_global >= 5:
+            self._refine_all(cams, views, tracks)
+            self._incremental_since_global = 0
+        self.colorize(views, tracks)
+        after = sum(v.registered for v in views)
+        self._note(
+            f"Incremental update: retained {carried:,} established 3D tracks; "
+            f"registered {max(0, after - before):,} additional photo(s)."
+        )
+        if final:
+            self._note("Final live-capture refinement completed.")
+        return Reconstruction(cams, views, tracks, pairs, self.log, previous.extra)
 
     def candidate_pairs(self, n, views=None):
         # called by IncrementalSfM.match: only the pairs not matched before
@@ -119,19 +305,59 @@ class Shot:
 class LiveCapture:
     """One capture session. Thread-safe: add() from any thread, a worker re-solves."""
 
-    def __init__(self, folder: str, *, has_inside: bool = False, has_under: bool = False, span: float = 360,
-                 max_features: int = 6000, feature_max_side: int = 1600, min_new: int = 1):
+    def __init__(self, folder: str, *, has_inside: Optional[bool] = None, has_under: Optional[bool] = None,
+                 span: Optional[float] = None, max_features: int = 6000,
+                 feature_max_side: int = 1600, min_new: int = 1):
+        from .licensing import require_feature
+        self.license_status = require_feature("live_capture")
         self.folder = Path(folder); self.folder.mkdir(parents=True, exist_ok=True)
-        self.has_inside = has_inside
-        self.has_under = has_under
-        self.span = span
+        self._manifest = self.folder / "session.json"
+        try:
+            saved = json.loads(self._manifest.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                saved = {}
+        except (OSError, ValueError, TypeError):
+            saved = {}
+        saved_inside = saved.get("has_inside") is True
+        saved_under = saved.get("has_under") is True
+        self.has_inside = saved_inside if has_inside is None else has_inside is True
+        self.has_under = saved_under if has_under is None else has_under is True
+        try:
+            requested_span = float(saved.get("span", 360) if span is None else span)
+        except (TypeError, ValueError, OverflowError):
+            requested_span = 360.0
+        self.span = (requested_span if math.isfinite(requested_span)
+                     and requested_span in (90.0, 180.0, 360.0) else 360.0)
         self.shots: List[Shot] = []
+        self._next_index = 0
+        # A session directory is its durable queue: restore every complete photo and
+        # its mode after a process restart. Descriptors and poses are rebuilt safely.
+        for photo in sorted(self.folder.glob("live_*")):
+            parts = photo.stem.split("_")
+            if len(parts) < 3 or parts[0] != "live":
+                continue
+            try:
+                index = int(parts[1])
+            except ValueError:
+                continue
+            mode = parts[2] if parts[2] in MODES else "outside"
+            try:
+                raw = photo.read_bytes()
+                img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            except OSError:
+                img = None
+            if img is None:
+                continue
+            self.shots.append(Shot(str(photo), mode, photo_check(img)))
+            self._next_index = max(self._next_index, index + 1)
+        self.has_inside = self.has_inside or any(s.mode == "inside" for s in self.shots)
+        self.has_under = self.has_under or any(s.mode == "under" for s in self.shots)
         self.rec: Optional[Reconstruction] = None
         self.solving = False
         self.solves = 0
         self.last_solve_s = 0.0
         self.error: Optional[str] = None
-        self.min_new = min_new
+        self.min_new = max(1, int(min_new))
         self._solved_count = 0
         self._lock = threading.RLock()
         self._wake = threading.Event()
@@ -140,8 +366,31 @@ class LiveCapture:
                               affine=False, guided=False, complete=False, rescue=False, local_contrast=False)
         self._status: dict = {}
         self.preview: dict = {"state": "none"}
-        self.finished = False          # the phone said "Done": the computer takes over
+        self.finished = saved.get("finished") is True
+        self._finalized = False
+        self._final_tries = 0
         self._worker: Optional[threading.Thread] = None
+        self._save_manifest()
+
+    def _save_manifest(self) -> None:
+        """Persist capture settings and completion state atomically beside the photos."""
+        data = {"version": 1, "has_inside": self.has_inside, "has_under": self.has_under,
+                "span": self.span, "finished": self.finished,
+                "license_id": self.license_status.get("license_id")}
+        temp = self._manifest.with_suffix(".json.tmp")
+        try:
+            with temp.open("w", encoding="utf-8") as stream:
+                stream.write(json.dumps(data, sort_keys=True))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, self._manifest)
+            _fsync_directory(self.folder)
+        except OSError:
+            # The photos remain recoverable even if settings cannot be persisted.
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # -- photos in
     def add(self, data: bytes, mode: str = "outside", name: Optional[str] = None) -> dict:
@@ -154,16 +403,37 @@ class LiveCapture:
             raise ValueError("not an image")
         ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg"
         with self._lock:
-            n = len(self.shots)
-            p = self.folder / f"live_{n:04d}_{mode}{ext}"
-            p.write_bytes(data)
+            n = self._next_index
+            self._next_index += 1
+            tag = _upload_id_tag(name)
+            suffix = f"_{tag}" if tag else ""
+            p = self.folder / f"live_{n:04d}_{mode}{suffix}{ext}"
+            temp = p.with_name(p.name + ".tmp")
+            try:
+                with temp.open("wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp, p)
+                _fsync_directory(self.folder)
+            except OSError:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._next_index = n
+                raise
             chk = photo_check(img)
             # quick link test against the latest photos (before any solve)
             chk["links_recent"] = self._quick_links(img, n)
-            if n and chk["links_recent"] < 25:
+            if self.shots and chk["links_recent"] < 25:
                 chk["issues"].append("doesn't overlap the last photos — take smaller steps")
                 chk["ok"] = False
             self.shots.append(Shot(str(p), mode, chk))
+            self.finished = False
+            self._finalized = False
+            self._final_tries = 0
+            self._save_manifest()
         self._wake.set()
         return {"index": n, **chk}
 
@@ -198,6 +468,8 @@ class LiveCapture:
         if self._worker is None:
             self._worker = threading.Thread(target=self._loop, daemon=True)
             self._worker.start()
+            if len(self.shots) >= 3 and (self.rec is None or self._solved_count < len(self.shots) or self.finished):
+                self._wake.set()
 
     def stop(self):
         self._stop.set(); self._wake.set()
@@ -209,16 +481,17 @@ class LiveCapture:
                 break
             with self._lock:
                 n = len(self.shots)
-            if n >= 3 and n - self._solved_count >= self.min_new:
-                self.solve()
+            if n >= 3 and (n - self._solved_count >= self.min_new or (self.finished and not self._finalized)):
+                self.solve(final=self.finished)
 
-    def solve(self):
+    def solve(self, *, final: bool = False):
         with self._lock:
             paths = [s.path for s in self.shots]
             self.solving = True
         t = time.time()
+        ok = False
         try:
-            rec = self._sfm.run(paths)
+            rec = self._sfm.run(paths) if self.rec is None else self._sfm.extend(self.rec, paths, final=final)
             with self._lock:
                 self.rec = rec
                 self.error = None
@@ -235,6 +508,7 @@ class LiveCapture:
                 if (self._sfm.focal_override is None and len(placed) >= 8
                         and not any(c.f_prior for c in rec.cameras.values())):
                     self._sfm.focal_override = float(np.median([c.f for c in rec.cameras.values()]))
+            ok = True
         except Exception as e:                     # too few overlaps yet, etc.
             with self._lock:
                 self.error = str(e)
@@ -242,6 +516,11 @@ class LiveCapture:
             with self._lock:
                 self.solving = False
                 self._solved_count = len(paths)
+                if final:
+                    self._final_tries = 0 if ok else self._final_tries + 1
+                # a failed final solve is retried, but not for ever
+                self._finalized = bool(final and len(paths) == len(self.shots)
+                                       and (ok or self._final_tries >= 3))
                 self.solves += 1
                 self.last_solve_s = time.time() - t
 

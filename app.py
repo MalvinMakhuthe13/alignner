@@ -57,7 +57,7 @@ st.markdown(f"""
   .thumb.bad .badge {{ color:#ff8a8a }}
   .thumb .name {{ position:absolute; left:4px; top:4px; font:500 10px/1 system-ui; padding:2px 5px; border-radius:5px; background:rgba(0,0,0,.55); color:#ddd; max-width:90%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }}
 </style>
-<div class="an-title"><b>📷 Alignner</b><span>alignment for photogrammetry &amp; Gaussian splatting · CPU only · no AI</span></div>
+<div class="an-title"><b>📷 Alignner</b><span>photogrammetry &amp; Gaussian splatting · CPU-first · optional CUDA refinement</span></div>
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────── sidebar: quality presets
@@ -2428,6 +2428,23 @@ def _dome_figure(stt):
 
 
 with t_live:
+    from src.licensing import activate_license, license_status
+    live_license = license_status("live_capture")
+    if live_license["licensed"]:
+        st.success(f"Live capture licensed to {live_license['customer']}.")
+    elif live_license["required"]:
+        st.warning(f"A valid live-capture licence is required: {live_license['reason']}")
+    else:
+        st.caption("Local capture is enabled. Commercial deployments can enforce signed, offline customer licences.")
+    if live_license["configured"] or live_license["required"]:
+        licence_upload = st.file_uploader("Activate live-capture licence (.json)", type=["json"], key="live_license_upload")
+        if licence_upload is not None:
+            try:
+                activated = activate_license(licence_upload.getvalue())
+                st.success(f"Licence activated for {activated['customer']}.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Licence activation failed: {exc}")
     st.markdown('<div class="an-step">Shoot with your phone and watch coverage fill in. Every photo is checked as it '
                 'arrives (sharp? overlapping?), the set is re-aligned in the background, and the dome shows which '
                 'angles are still missing. Phone and laptop must be on the same Wi-Fi.</div>', unsafe_allow_html=True)
@@ -2450,7 +2467,7 @@ with t_live:
                          help="Anywhere: the phone reaches this computer over the internet through a free, "
                               "temporary Cloudflare link (no account). Photos go straight to this computer; "
                               "they are not stored in the cloud. Uses the phone's data.")
-        if c1.button("📱 Start live capture", type="primary"):
+        if c1.button("📱 Start live capture", type="primary", disabled=not live_license["allowed"]):
             from src.live import LiveCapture
             from src.capture_server import CaptureServer
             tmp = Path(work_dir.make(prefix="alignner_live_"))
@@ -2784,6 +2801,10 @@ with t_align:
             if ss.get("object_first"):
                 ofi = ss["object_first"]
                 st.caption(ofi["summary"] + (f". Not found in: {', '.join(ofi['missing'][:10])}" if ofi["missing"] else ""))
+                if ofi.get("diagnostics"):
+                    with st.expander("Object-first diagnostic details"):
+                        for note in ofi["diagnostics"]:
+                            st.write(f"- {note}")
                 if Path(ofi["sheet"]).exists():
                     with st.expander("The object as cut out of each photo"):
                         st.image(ofi["sheet"], **FULL)
@@ -2835,6 +2856,32 @@ with t_inspect:
         rows.sort(key=lambda r: (r["Placed"] == "✓", -(r["Error (px)"] or 99)))
         st.dataframe(rows, hide_index=True, height=320, **FULL)
         st.caption("Coverage = how much of the frame has matched points. Low coverage or high error images are the first to re-shoot or leave out.")
+
+        from src.reconstruction_advisor import diagnose
+        advisor_hit = ss.get("_reconstruction_advisor")
+        if not advisor_hit or advisor_hit[0] != _rec_key(rec):
+            advisor_hit = (_rec_key(rec), diagnose(rec))
+            ss["_reconstruction_advisor"] = advisor_hit
+        advisor = advisor_hit[1]
+        st.subheader("Reconstruction intelligence")
+        a1, a2 = st.columns(2)
+        a1.metric("Evidence confidence", f"{advisor['confidence']:.0f}/100")
+        a2.metric("Angular coverage", f"{advisor['angular_coverage'] * 100:.0f}%")
+        st.caption("Confidence is an evidence heuristic, not a probability or a guarantee of accuracy.")
+        labels = {
+            "insufficient_evidence": "Not enough evidence yet",
+            "missing_visual_information": "Missing viewing information",
+            "camera_pose_or_track_risk": "Camera pose or track risk",
+            "geometry_underconstrained": "Geometry is underconstrained",
+            "well_supported": "No major evidence gap detected",
+        }
+        st.write(f"**Finding:** {labels.get(advisor['diagnosis'], advisor['diagnosis'])}")
+        direction = advisor.get("next_photo_direction")
+        if direction:
+            st.info(f"Next useful capture direction: approximately {direction['azimuth_deg']:.0f}° azimuth, "
+                    f"{direction['elevation_deg']:.0f}° elevation.")
+        for advice in advisor["recommendations"]:
+            st.markdown(f"- {advice}")
 
         st.subheader("✨ Quick client preview")
         st.caption("A fast spin-around preview of this alignment to show a client (a few minutes on the CPU; uses "
@@ -3250,7 +3297,7 @@ st.caption("Alignner · incremental SfM + bundle adjustment · RootSIFT · MAGSA
 
 
 with t_splat:
-    st.markdown('<div class="an-step">CPU-first splat creation and refinement (with a graphics card, the Build button in ⑤ trains in Brush instead). Alignner builds oriented surface discs from the dense cloud, then improves colour, opacity, scale, position and view-dependent colour against the training photos — without requiring a GPU.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="an-step">CPU-first splat creation and refinement, with optional experimental CUDA 2DGS refinement when a compatible GPU environment is installed. Alignner builds oriented surface splats from the dense cloud and trains against the source photos; the CPU path remains available on ordinary computers.</div>', unsafe_allow_html=True)
     exp_dir = Path(ss["out_dir"]) if ss.get("out_dir") else None
     if not ss.get("export_zip") or exp_dir is None or not exp_dir.exists():
         st.info("Prepare the export in ⑤ first (with the dense cloud built in ④ for solid splats).")
@@ -3259,29 +3306,50 @@ with t_splat:
             st.warning("This export has no dense cloud — splats will be thin. Build the dense cloud in ④ Scene and "
                        "prepare the export again.")
         c1, c2 = st.columns(2)
-        cpu_fit = brush_plan()[1]
-        quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"],
-                           index=0 if cpu_fit["cpu"] and cpu_fit["cpu_profile"] == "Quick preview" else 1,
-                           help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
-        profiles = {
-            "Quick preview": (0, 480, 200, 1.0),
-            "Balanced": (300, 480, 200, 1.4),
-            "High quality": (1000, 480, 240, 1.6),
-            # best measured on held-out photos of a real capture (~1.5 h on a laptop)
-            "Photo finish": (800, 640, 256, 1.6),
-            "Maximum": (1800, 560, 280, 1.8),
-        }
-        steps, polish_width, polish_crop, max_growth = profiles[quality]
-        with st.expander("CPU performance and quality controls"):
-            polish_width = st.select_slider("Refinement image width", [320, 400, 480, 560, 640],
-                                            value=polish_width,
-                                            help="Lower widths are faster and use less RAM. Keep this identical when comparing refinement settings.")
-            polish_crop = st.select_slider("Random training crop", [160, 200, 240, 280, 320],
-                                           value=polish_crop,
-                                           help="Smaller crops reduce CPU work per step. Larger crops give each step more scene context.")
-            max_growth = st.select_slider("Maximum splat growth", [1.0, 1.2, 1.4, 1.6, 1.8],
-                                          value=max_growth,
-                                          help="Caps CPU densification relative to the initial splat count. Higher values use more RAM.")
+        backend_label = c1.radio("Refinement engine", ["CPU · portable", "GPU · 2DGS (experimental)"],
+                                 index=0, help="CPU works on ordinary computers. GPU uses an optional CUDA + gsplat surface rasterizer.")
+        polish_backend = "gpu" if backend_label.startswith("GPU") else "cpu"
+        gpu_ready, gpu_message = False, "GPU capability has not been checked."
+        if polish_backend == "gpu":
+            try:
+                from src.splat_polish_gpu import gpu_status
+                gpu_ready, gpu_message = gpu_status()
+            except Exception as exc:  # noqa: BLE001
+                gpu_message = str(exc)
+            if gpu_ready:
+                c1.success(f"CUDA available: {gpu_message}")
+                gpu_quality = c1.radio("GPU refinement", ["Balanced · 500 steps", "High detail · 1,500 steps"], index=0)
+                steps = 500 if gpu_quality.startswith("Balanced") else 1500
+                polish_width = c1.select_slider("GPU training image width", [320, 480, 640, 800, 960], value=640)
+            else:
+                c1.warning(f"GPU refinement is unavailable: {gpu_message}")
+                c1.caption("Install CUDA-enabled PyTorch and gsplat; see GPU_REFINEMENT.md. CPU mode remains available.")
+                steps, polish_width = 0, 480
+            polish_crop, max_growth = 200, 1.0
+        else:
+            cpu_fit = brush_plan()[1]
+            quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"],
+                               index=0 if cpu_fit["cpu"] and cpu_fit["cpu_profile"] == "Quick preview" else 1,
+                               help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
+            profiles = {
+                "Quick preview": (0, 480, 200, 1.0),
+                "Balanced": (300, 480, 200, 1.4),
+                "High quality": (1000, 480, 240, 1.6),
+                "Photo finish": (800, 640, 256, 1.6),
+                "Maximum": (1800, 560, 280, 1.8),
+            }
+            steps, polish_width, polish_crop, max_growth = profiles[quality]
+        if polish_backend == "cpu":
+            with st.expander("CPU performance and quality controls"):
+                polish_width = st.select_slider("Refinement image width", [320, 400, 480, 560, 640],
+                                                value=polish_width,
+                                                help="Lower widths are faster and use less RAM. Keep this identical when comparing refinement settings.")
+                polish_crop = st.select_slider("Random training crop", [160, 200, 240, 280, 320],
+                                               value=polish_crop,
+                                               help="Smaller crops reduce CPU work per step. Larger crops give each step more scene context.")
+                max_growth = st.select_slider("Maximum splat growth", [1.0, 1.2, 1.4, 1.6, 1.8],
+                                              value=max_growth,
+                                              help="Caps CPU densification relative to the initial splat count. Higher values use more RAM.")
         by_angle_exp = (exp_dir / "shot_angles.json").exists()
         hold = c2.toggle("Score on unseen photos", not by_angle_exp, disabled=by_angle_exp,
                          help="Every 8th photo is kept out of splat making and used to score the result "
@@ -3307,7 +3375,7 @@ with t_splat:
                                        help="Higher is more discriminating but takes longer on the CPU. Keep fixed across comparisons.")
         other = st.file_uploader("Compare with another splat (.ply from Brush, Postshot, …) — optional", type=["ply"],
                                  key="cmp_ply")
-        if st.button("Make splats", type="primary") and not cpu_busy():
+        if st.button("Make splats", type="primary", disabled=(polish_backend == "gpu" and not gpu_ready)) and not cpu_busy():
             from src.splat_make import splats_from_export, write_splat_ply, load_colmap
             from src.splat_eval import score
             bar = st.progress(0.0)
@@ -3315,11 +3383,12 @@ with t_splat:
                 sp, sinfo = splats_from_export(str(exp_dir), polish_steps=steps, hold_out=hold, clean=cleanup,
                                                surroundings=surround, polish_width=polish_width,
                                                polish_crop=polish_crop, max_growth=max_growth,
+                                               polish_backend=polish_backend,
                                                progress=lambda f, m: bar.progress(min(1.0, f), m))
                 out_ply = exp_dir / "alignner_splats.ply"
                 write_splat_ply(str(out_ply), sp)
                 ss["splat_out"] = {"path": str(out_ply), "info": sinfo}
-                if hold:
+                if hold and sinfo.get("test", 0) > 0:
                     files = {"Alignner": str(out_ply)}
                     if other is not None:
                         op = exp_dir / "compare_other.ply"
@@ -3332,13 +3401,21 @@ with t_splat:
                                                          save_dir=str(cmp_dir))
                     ss["splat_out"]["score_width"] = score_width
                     ss["splat_out"]["cmp_dir"] = str(cmp_dir)
+                elif hold:
+                    ss["splat_out"]["score_warning"] = "This capture has no held-out photo; the only photo was kept for training."
             except ValueError as e:
                 st.error(str(e))
         res = ss.get("splat_out")
         if res:
+            if res.get("score_warning"):
+                st.info(res["score_warning"])
             info = res["info"]
             if info.get("warning"):
                 st.warning(info["warning"])
+            if info.get("gpu_refinement"):
+                gpu = info["gpu_refinement"]
+                st.caption(f"GPU 2DGS · {gpu['steps']:,} steps · {gpu['effective_width']}px · "
+                           f"peak VRAM {gpu['peak_vram_gb']:.2f}/{gpu['vram_budget_gb']:.2f} GB")
             st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
@@ -3361,7 +3438,7 @@ with t_splat:
                                  "SSIM": round(view["ssim"], 3),
                                  "PSNR where it draws": round(view.get("psnr_covered", 0), 2),
                                  "Coverage": f"{view['coverage']:.0%}"}
-                                for name, result in res["score"].items() for view in result.get("per_view", [])]
+                                for name, result in res["score"].items() for view in result.get("per_view", []) if not view.get("skipped")]
                     if per_rows:
                         st.dataframe(per_rows, hide_index=True, **FULL)
                     report_file = Path(res["cmp_dir"]) / "score_report.json"
