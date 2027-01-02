@@ -3414,6 +3414,10 @@ with t_splat:
             info = res["info"]
             if info.get("warning"):
                 st.warning(info["warning"])
+            if info.get("polish_steps", 0) > 0:
+                st.caption(f"Photo-trained refinement: {info['polish_steps']:,} steps · {info.get('polish_backend', 'unknown backend')}")
+            else:
+                st.warning("This is an untrained geometry preview, not a finished photo-trained splat. Select a CPU refinement quality profile and run Make splats again.")
             if info.get("gpu_refinement"):
                 gpu = info["gpu_refinement"]
                 st.caption(f"GPU 2DGS · {gpu['steps']:,} steps · {gpu['effective_width']}px · "
