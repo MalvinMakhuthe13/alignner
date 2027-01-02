@@ -31,7 +31,7 @@ macOS / Linux: run `desktop/install_mac_linux.sh`.
 
 ## What it does
 
-Real incremental Structure-from-Motion on the CPU (no AI, no GPU):
+Real incremental Structure-from-Motion on the CPU (no AI; no GPU required):
 
 - SIFT (RootSIFT) features, mutual ratio-test matching, MAGSAC two-view verification
 - Feature **tracks** across all views (not just pairs)
@@ -45,7 +45,7 @@ Real incremental Structure-from-Motion on the CPU (no AI, no GPU):
 - **COLMAP export** (`images/` + `sparse/0/` binary and text, full 2D↔3D tracks), undistorting images when the lens needs it — open the folder straight in **Brush**, gsplat or Nerfstudio
 - Video frame extraction and optional near-duplicate removal
 
-CPU-first Gaussian splat creation is available in **⑥ Make splats**. It builds oriented surface splats from the dense cloud, then optionally refines colour, opacity, scale, position and degree-1 view-dependent colour against training photos. The CPU quality profiles range from a fast preview to maximum refinement; held-out photos are scored separately and never used for training. See the per-photo diagnostics and downloadable score report to compare changes fairly.
+CPU-first Gaussian splat creation is available in **⑥ Make splats**. It builds oriented surface splats from the dense cloud using bounded-memory streamed colour passes with optional robust per-channel exposure balancing, then optionally refines colour, opacity, scale, position and degree-1 view-dependent colour against training photos. The portable CPU quality profiles range from a fast preview to maximum refinement; an experimental optional CUDA/gsplat 2DGS refinement backend is also available when a compatible NVIDIA environment is installed. Held-out photos are scored separately and never used for training. See [GPU_REFINEMENT.md](GPU_REFINEMENT.md), the per-photo diagnostics and downloadable score report to compare changes fairly.
 
 On synthetic scenes with known cameras it recovers poses to <0.02 % of the scene size at ~0.2 px mean reprojection error, recovers focal length from a 40 % wrong guess, and recovers lens distortion.
 
@@ -182,6 +182,15 @@ python -m pytest -q tests/test_ffmpeg_tools.py   # frames, cuts and clips, with 
 python -m pytest -q tests/test_video_splat.py    # video to a cleaned splat, Stop keeps Brush's last save
 ```
 
+## Diagnostics and benchmark artifacts
+
+When a diagnostics directory is supplied to the reconstruction engine, Alignner writes
+`registration_attempts.jsonl` (candidate correspondences, PnP outcomes and placement reasons),
+`bundle_adjustment.jsonl` (initial/final reprojection statistics and accepted/rejected LM
+steps), plus track and stage snapshots. Diagnostic I/O is best-effort and must not change
+camera placement or bundle-adjustment decisions. Use the traces to explain failures before
+changing registration or optimization thresholds.
+
 ## Current limitations
 
 - Runs on the CPU in Python: a few minutes for ~50 photos at 8000 features; large sets (500+) are slow
@@ -195,3 +204,13 @@ MIT
 ## Author
 
 Malvin Makhuthe
+
+
+## Reconstruction engine quality and live capture benchmarks
+
+Alignner's creation pipeline is evaluated separately from FUMOCA editing. The repeatable
+benchmark runner supports `kind: "object_first"` for multi-setup object reconstruction,
+`kind: "live_capture"` for replaying original photos through the phone capture path, and
+`kind: "photos"` with optional CPU or experimental CUDA splat refinement. For the six-workstream evidence
+model, CLI usage, guardrails and the explicit creation/editing boundary, see
+[Six-workstream reconstruction QA](docs/SEVEN_PILLAR_RECONSTRUCTION_QA.md).

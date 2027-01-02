@@ -3,6 +3,7 @@ import sys, tempfile
 from pathlib import Path
 
 import cv2
+import pytest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -175,3 +176,17 @@ def test_subject_frames_thinning_keeps_every_shot():
     per = {s: sum(f"_s{s:02d}_" in p for p in keep) for s in range(5)}
     assert all(abs(per[s] - n * 140 / 260) <= 1.5 for s, n in zip(range(5), (53, 41, 59, 57, 50))), per
     assert _thin(names[:30], 140) == sorted(names[:30])
+
+
+def test_smart_video_frame_extraction_can_be_cancelled_while_reading(tmp_path):
+    vp, _, _ = make_video(str(tmp_path / "cancel.mp4"), "orbit")
+    calls = 0
+
+    def stop():
+        nonlocal calls
+        calls += 1
+        return calls >= 4
+
+    with pytest.raises(InterruptedError, match="stopped"):
+        smart_frames(vp, str(tmp_path / "frames"), target=30, should_stop=stop)
+    assert calls == 4

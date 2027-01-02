@@ -38,7 +38,7 @@ class StopJob(RuntimeError):
 
 
 def extract_video_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str = "auto",
-                         subject: bool = True, sections=None, removals=None, progress=None):
+                         subject: bool = True, sections=None, removals=None, progress=None, should_stop=None):
     """Alignner's own pick of frames from a video (the same as ① Inputs): by how far the view
     moved, sharpest first. Edited videos keep only the main subject when `subject` is on."""
     out = Path(out_dir)
@@ -46,28 +46,34 @@ def extract_video_frames(video_path: str, out_dir: str, *, target: int = 80, mod
     stem = Path(video_path).stem
     if sections:
         return smart_frames(video_path, str(out), target=target, mode=mode, sections=sections, removals=removals,
-                            progress=progress)
+                            progress=progress, should_stop=should_stop)
     if mode in ("auto", "footage") and subject:
         look = out.parent / f"_look_{stem}"
         vf = smart_frames(video_path, str(look), target=target, mode=mode, removals=removals,
-                          progress=(lambda f, m: progress(0.25 * f, m)) if progress else None)
+                          progress=(lambda f, m: progress(0.25 * f, m)) if progress else None, should_stop=should_stop)
         if vf.info.get("mode") == "footage":
             # edited video: keep only the main subject (what matches across shots), with many frames
             from .subject import subject_frames
             r = subject_frames(video_path, str(out.parent / f"_subject_{stem}"), first_look=vf,
-                               removals=removals, progress=(lambda f, m: progress(0.25 + 0.75 * f, m)) if progress else None)
+                               removals=removals, progress=(lambda f, m: progress(0.25 + 0.75 * f, m)) if progress else None,
+                               should_stop=should_stop)
             if r.get("subject_shots"):
                 for p_ in r["paths"]:
+                    if should_stop and should_stop():
+                        raise InterruptedError("Video processing stopped.")
                     ignore.move_with_mask(p_, str(out / Path(p_).name))
                 vf.paths = [str(out / Path(p_).name) for p_ in r["paths"]]
                 vf.info.update(subject_shots=len(r["subject_shots"]), dropped=r.get("dropped", 0))
                 return vf
         # not edited footage (or no clear subject): keep the first pass's frames
         for p_ in vf.paths:
+            if should_stop and should_stop():
+                raise InterruptedError("Video processing stopped.")
             ignore.move_with_mask(p_, str(out / Path(p_).name))
         vf.paths = [str(out / Path(p_).name) for p_ in vf.paths]
         return vf
-    return smart_frames(video_path, str(out), target=target, mode=mode, removals=removals, progress=progress)
+    return smart_frames(video_path, str(out), target=target, mode=mode, removals=removals, progress=progress,
+                        should_stop=should_stop)
 
 
 class VideoSplatJob:
@@ -157,7 +163,8 @@ class VideoSplatJob:
                 vf = extract_video_frames(self.video_path, str(fr_dir), target=int(fo.get("target", 80)),
                                           mode=fo.get("mode", "auto"), subject=bool(fo.get("subject", True)),
                                           sections=secs, removals=rems,
-                                          progress=lambda f, m: self._bar("frames", f, m))
+                                          progress=lambda f, m: self._bar("frames", f, m),
+                                          should_stop=self._stop.is_set)
                 paths, boxes = list(vf.paths), dict(vf.boxes)
                 res["frames_info"] = {"how": "smart", "kept": len(paths), "in_video": vf.frames_in_video,
                                       "mode": vf.info.get("mode"), "blurry": vf.skipped_blurry}
@@ -285,7 +292,7 @@ class VideoSplatJob:
                             ply=b["ply"], force=True)
             self.fraction, self.message = 1.0, "Done"
             self.result = res
-        except StopJob:
+        except (StopJob, InterruptedError):
             self.error = "Stopped."
             if res.get("out_dir"):
                 self.result = res                       # what was made before Stop is kept

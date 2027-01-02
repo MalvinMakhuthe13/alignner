@@ -182,7 +182,7 @@ class Rescue(PooledStages):
     LEVELS = ((800, 1.0, 8000, 15), (800, 2.0, 8000, 15), (1200, 1.0, 12000, 30))
     RATIO = 0.85
     AT_ONCE = 8            # missing photos looked at per round: the ones nearest the solved part
-    KEEP = 24              # at least this many photos keep their search indices in memory …
+    KEEP = 2               # two indices are enough to match one pair; never force a larger cache
     LEAVE_GB = 4.0         # memory that is never taken for this: the rest of the line-up and the PC need it
     INDEX_GB = 0.04        # … and more when there is room (a photo's three take about 40 MB with their numbers)
 
@@ -270,10 +270,24 @@ class Rescue(PooledStages):
                 add(p, q)
         return out
 
-    def _room(self, held: int) -> int:
-        """For how many photos search indices may stay: rebuilding them costs time, never accuracy.
-        Only memory beyond the LEAVE_GB that stays free for everything else is used for them."""
-        return max(self.KEEP, held + int((free_gb() - self.LEAVE_GB) / self.INDEX_GB))
+    def _room(self, held: int = 0) -> int:
+        """How many resident indices can remain without breaching the free-RAM reserve.
+
+        free_gb() already reflects memory occupied by cached indices. Adjust the
+        current count by the amount of memory above/below the reserve; do not treat
+        free memory as a total-cache size. A small minimum keeps a pair match possible.
+        """
+        delta = int((free_gb() - self.LEAVE_GB) / self.INDEX_GB)
+        return max(self.KEEP, held + delta)
+
+    @staticmethod
+    def _feature_workers(available_gb: float, cpu_count: int | None = None) -> int:
+        """Bound simultaneous wide-feature extraction by spare RAM and logical CPUs."""
+        cpus = max(1, int(cpu_count or os.cpu_count() or 1))
+        # Each worker creates sizeable temporary image/descriptor arrays. On a 16 GB
+        # machine with ~4.7 GB free, run one worker; add workers only with real headroom.
+        memory_workers = 1 if available_gb < 8.0 else 2 if available_gb < 10.0 else 3
+        return max(1, min(memory_workers, cpus, 3))
 
     def _wide_features(self, ids):
         s = self.s
@@ -298,8 +312,19 @@ class Rescue(PooledStages):
                 levels.append((at, at + len(d), None, max(1.0, max(r["w"], r["h"]) / side)))
                 at += len(d)
                 P.append(r["pts"]); D.append(d); C.append(r["colors"])
-            return i, (_Wide(np.vstack(P), np.vstack(D), np.vstack(C), levels) if P else None)
-        with ThreadPoolExecutor(max_workers=max(1, min(max(3, int(free_gb() / 2)), 8, os.cpu_count() or 2))) as ex:
+            if not P:
+                return i, None
+            points = np.vstack(P).astype(np.float32, copy=False)
+            descriptors = np.vstack(D)
+            # The wide rescue descriptors are the largest retained per-photo arrays.
+            # On scalable runs, put them in the same disk-backed store as the first-pass
+            # features so the OS can page them in only while matching a pair.
+            store = getattr(s, "_store", None)
+            if store is not None:
+                descriptors = store.put(descriptors)
+            return i, _Wide(points, descriptors, np.vstack(C), levels)
+        workers = self._feature_workers(free_gb(), os.cpu_count())
+        with ThreadPoolExecutor(max_workers=workers) as ex:
             for i, w in ex.map(one, todo):
                 self.wide[i] = w
 

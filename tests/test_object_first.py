@@ -69,3 +69,53 @@ def test_same_room_two_setups_join_on_the_object(tmp_path):
     err = _umeyama_err(np.array([camera_center(v) for v in reg]), np.array([truth[Path(v.path).stem] for v in reg]))
     assert {Path(v.path).stem[:5] for v in reg} == {"sess0", "sess1"}
     assert np.median(err) < 0.15, err          # camera ring radius is 5 to 6.5
+
+
+def test_3d_masking_failures_are_reported_when_2d_following_falls_back(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from src import object_first as object_first_module
+
+    paths, _, _ = make_two_setups(str(tmp_path / "photos"), n_per=4, w=640, h=480, f=560.0)
+    setups = {p: ("session0" if i < 4 else "session1") for i, p in enumerate(paths)}
+
+    def fake_box_seeds(boxes, feats):
+        path = next(iter(boxes))
+        mask = np.zeros(feats[path].img.shape[:2], np.uint8)
+        mask[80:220, 100:260] = 1
+        return {path: mask}
+
+    def failed_3d(*args, **kwargs):
+        raise RuntimeError("synthetic triangulation failure")
+
+    def seed_only_follow(paths, seeds, feats, setups, **kwargs):
+        return dict(seeds), {}, {}
+
+    monkeypatch.setattr(object_first_module, "box_seeds", fake_box_seeds)
+    monkeypatch.setattr(object_first_module, "masks_3d", failed_3d)
+    monkeypatch.setattr(object_first_module, "follow", seed_only_follow)
+
+    result = object_first_module.object_first(
+        paths, str(tmp_path / "cutouts"), boxes={paths[0]: (100, 80, 260, 220)}, setups=setups
+    )
+
+    assert len(result.paths) == 1
+    assert len(result.missing) == len(paths) - 1
+    assert any("session0: 3D masking failed" in note and "synthetic triangulation failure" in note
+               for note in result.diagnostics)
+    assert any("session1: 3D masking not run" in note for note in result.diagnostics)
+    assert "diagnostics:" in result.summary()
+
+
+def test_single_setup_wide_orbit_finds_object_without_a_manual_box(tmp_path):
+    # A single walk-round has no cross-session motion to seed the object. The
+    # per-setup 3D pass must recover conservative masks from camera geometry.
+    from tests.synthetic_scene import make_scene
+
+    paths, _, _ = make_scene(str(tmp_path / "single_setup"), n=16, w=800, h=600, f=680.0)
+    result = object_first(paths, str(tmp_path / "single_setup_cutouts"))
+
+    assert not result.missing, result.summary()
+    assert len(result.paths) == len(paths)
+    assert len(result.masks) == len(paths)
+    shares = np.array([mask.mean() for mask in result.masks.values()])
+    assert np.all(shares > 0.003) and np.all(shares < 0.8), shares

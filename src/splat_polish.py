@@ -20,6 +20,7 @@ pass needs:
 from __future__ import annotations
 
 from typing import Callable, Dict, List, Optional
+from collections import OrderedDict
 
 import cv2
 import numpy as np
@@ -312,18 +313,10 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
     n0 = n
     grad_acc = np.zeros(n); seen_acc = np.zeros(n)
     rng = np.random.default_rng(seed)
-    photos = {}
-    for i in train:
-        w0, h0 = scene.size[i]
-        sc = width / w0
-        img = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
-        if img.ndim == 2:
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        if img.shape[2] == 4:            # a cut-out: off the subject is empty, like the black background we render on
-            a = img[:, :, 3:].astype(np.float32) / 255.0
-            img = (img[:, :, :3].astype(np.float32) * a).astype(np.uint8)
-        photos[i] = (cv2.resize(img, (width, round(h0 * sc)), interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0, sc,
-                     export_keep(scene.paths[i], (width, round(h0 * sc))))
+    # Bound the decoded-image cache. Large captures may contain hundreds of
+    # training photos; retaining every float32 image can consume gigabytes of RAM.
+    # An eight-view LRU keeps small scans hot while bounding memory on large sets.
+    photos = OrderedDict()
     order = []
     loss_hist = []
     import time
@@ -349,7 +342,26 @@ def polish(scene: Scene, sp: Dict[str, np.ndarray], train: List[int], *, steps: 
             fr_ = k / max(1, steps - 1)
             for o, b, e in zip(opts, base_lr, end_frac):
                 o.lr = b * e ** fr_
-        gt, sc, keep = photos[i]
+        cached = photos.pop(i, None)
+        if cached is None:
+            w0, h0 = scene.size[i]
+            sc = width / w0
+            img = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
+            if img is None:
+                raise ValueError(f"Could not read training image: {scene.paths[i]}")
+            if img.ndim == 2:
+                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            if img.shape[2] == 4:            # a cut-out: off the subject is empty, like the black background we render on
+                a = img[:, :, 3:].astype(np.float32) / 255.0
+                img = (img[:, :, :3].astype(np.float32) * a).astype(np.uint8)
+            target_size = (width, round(h0 * sc))
+            gt = cv2.resize(img, target_size, interpolation=cv2.INTER_AREA)[:, :, ::-1] / 255.0
+            keep = export_keep(scene.paths[i], target_size)
+        else:
+            gt, sc, keep = cached
+        photos[i] = (gt, sc, keep)
+        while len(photos) > 8:
+            photos.popitem(last=False)
         h, w = gt.shape[:2]
         K = scene.K[i].copy(); K[:2] *= sc
         if crop and crop < min(h, w):
