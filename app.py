@@ -3425,6 +3425,13 @@ with t_splat:
             st.success(f"{info['splats']:,} splats from {info['points']:,} points ({info['source']}), "
                        f"{info['train']} photos" + (f", {info['test']} held out for scoring" if info.get("test") else "")
                        + (f" · {info['clean']}" if info.get("clean") else ""))
+            if info.get("source") == "dense cloud":
+                st.caption(f"Dense export selected: {info.get('dense_points', info['points']):,} points · "
+                           f"COLMAP sparse reference: {info.get('sparse_points', 0):,} points. "
+                           "The dense export is used even when filtering leaves fewer points than the sparse model.")
+            else:
+                st.caption(f"No usable dense_points.ply was selected · using {info.get('sparse_points', info['points']):,} "
+                           "COLMAP sparse points. Export the dense cloud for final surface splats.")
             for c_ in info.get("closeups") or []:
                 if c_.get("placed"):
                     st.caption(f"Close-up {Path(c_['file']).name}: added ({'matched' if c_['placed'] == 'matched' else 'from your box'}, "
