@@ -674,17 +674,27 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
     scene = load_colmap(folder)
     info: dict = {"source": "points3D", "polish_steps": int(polish_steps),
                   "polish_status": "photo-trained" if polish_steps > 0 else "untrained geometry preview"}
+    sparse_count = int(len(scene.xyz))
+    info["sparse_points"] = sparse_count
     dense = Path(folder) / "dense_points.ply"
     saved = None
     if dense.exists():
         P, C, N = read_point_ply_full(str(dense))
-        if len(P) > len(scene.xyz):
-            scene.xyz, scene.rgb = P, C
-            info["source"] = "dense cloud"
-            if use_normals:
-                scene.normals = N
-        elif N is not None:
-            saved = (P, N)
+        if len(P) < 100:
+            raise ValueError(
+                f"dense_points.ply exists but contains only {len(P):,} usable points. "
+                "Refusing to silently fall back to the sparse COLMAP cloud; rebuild or re-export the dense cloud."
+            )
+        # The dense export is authoritative even when it contains fewer points
+        # than COLMAP points3D. Dense filtering/cleanup can intentionally remove
+        # sparse outliers; comparing counts silently selected the wrong cloud.
+        scene.xyz, scene.rgb = P, C
+        info["source"] = "dense cloud"
+        info["dense_points"] = int(len(P))
+        if use_normals:
+            scene.normals = N
+    else:
+        info["dense_points"] = 0
     brush = Path(folder) / "brush_points.ply"
     if use_normals and info["source"] == "points3D":
         if saved is None and brush.exists():
