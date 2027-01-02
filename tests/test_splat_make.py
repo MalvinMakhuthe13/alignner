@@ -159,6 +159,9 @@ def test_splats_from_export_uses_dense_cloud_and_warns_when_thin():
         write_ply(td + "/colmap/dense_points.ply", cloud)
         sp, info = splats_from_export(td + "/colmap")
         assert info["source"] == "dense cloud" and info["points"] == len(cloud)
+        if len(cloud) < 50_000:
+            assert "existing dense cloud was detected and used" in info["warning"]
+            assert "Build the dense cloud" not in info["warning"]
         assert info["splats"] > 0.8 * len(cloud) and info["test"] == 2
 
 
