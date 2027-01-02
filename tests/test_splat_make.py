@@ -155,6 +155,8 @@ def test_splats_from_export_uses_dense_cloud_and_warns_when_thin():
         export_colmap(rec, td + "/colmap")
         sp, info = splats_from_export(td + "/colmap")
         assert info["source"] == "points3D" and "warning" in info          # sparse only: thin, and says so
+        assert info["polish_steps"] == 0
+        assert info["polish_status"] == "untrained geometry preview"
         cloud = densify(rec, max_side=700, step=2, voxels_across=500, refine=False)
         write_ply(td + "/colmap/dense_points.ply", cloud)
         sp, info = splats_from_export(td + "/colmap")
