@@ -698,8 +698,18 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
         info["normals"] = "saved"
     info["points"] = len(scene.xyz)
     if len(scene.xyz) < MIN_POINTS:
-        info["warning"] = (f"Only {len(scene.xyz):,} points: splats will have gaps. Build the dense cloud in "
-                           "④ Scene and export again for solid splats.")
+        if info["source"] == "dense cloud":
+            info["warning"] = (
+                f"The detected dense cloud contains {len(scene.xyz):,} points, below the "
+                f"{MIN_POINTS:,}-point heuristic. Point count alone does not prove that the cloud has gaps: "
+                "inspect its spatial coverage and the held-out render before deciding whether densification is needed. "
+                "The existing dense cloud was detected and used."
+            )
+        else:
+            info["warning"] = (
+                f"Only {len(scene.xyz):,} sparse points were found. Build the dense cloud in ④ Scene "
+                "and export again before judging final splat quality."
+            )
     if (Path(folder) / "shot_angles.json").exists():
         # placed by shot angle: few photos far apart on an outline-carved shape, so the most face-on
         # photo should win each point (blending them smears), and there's no room around the object
