@@ -578,8 +578,41 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
 
 
 def write_splat_ply(path: str, s: Dict[str, np.ndarray]) -> None:
-    n = len(s["xyz"])
-    arr = _as_struct(s)
+    """Validate and write a standard 3DGS PLY; never publish corrupt Gaussian records."""
+    required = {
+        "xyz": (3,), "normal": (3,), "f_dc": (3,),
+        "opacity": (), "scale": (3,), "rot": (4,),
+    }
+    arrays = {}
+    n = None
+    for name, tail in required.items():
+        if name not in s:
+            raise ValueError(f"Cannot write splat PLY: required array {name!r} is missing.")
+        value = np.asarray(s[name], dtype=np.float32)
+        if value.ndim != len(tail) + 1 or value.shape[1:] != tail:
+            raise ValueError(f"Cannot write splat PLY: {name} must have shape (N, {', '.join(map(str, tail))})" if tail
+                             else f"Cannot write splat PLY: {name} must have shape (N,).")
+        if n is None:
+            n = len(value)
+        elif len(value) != n:
+            raise ValueError(f"Cannot write splat PLY: {name} has {len(value)} rows, expected {n}.")
+        if not np.isfinite(value).all():
+            raise ValueError(f"Cannot write splat PLY: {name} contains non-finite values.")
+        arrays[name] = value.copy()
+    if not n:
+        raise ValueError("Cannot write an empty Gaussian-splat PLY.")
+    if "f_rest" in s:
+        rest = np.asarray(s["f_rest"], dtype=np.float32)
+        if rest.ndim != 2 or len(rest) != n or rest.shape[1] % 3:
+            raise ValueError("Cannot write splat PLY: f_rest must be an N×(3·SH-coefficients) array.")
+        if not np.isfinite(rest).all():
+            raise ValueError("Cannot write splat PLY: f_rest contains non-finite values.")
+        arrays["f_rest"] = rest
+    qnorm = np.linalg.norm(arrays["rot"], axis=1)
+    if np.any(~np.isfinite(qnorm)) or np.any(qnorm < 1e-8):
+        raise ValueError("Cannot write splat PLY: rotation quaternions must have non-zero finite length.")
+    arrays["rot"] /= qnorm[:, None]
+    arr = _as_struct(arrays)
     names = list(arr.dtype.names)
     head = "ply\nformat binary_little_endian 1.0\n" + f"element vertex {n}\n" + \
            "".join(f"property float {k}\n" for k in names) + "end_header\n"
