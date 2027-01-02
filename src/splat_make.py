@@ -672,7 +672,8 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
                         seed_share, use_normals, view_colour, guard, exposure_balance, polish_backend):
     pr = progress or (lambda f, m: None)
     scene = load_colmap(folder)
-    info: dict = {"source": "points3D"}
+    info: dict = {"source": "points3D", "polish_steps": int(polish_steps),
+                  "polish_status": "photo-trained" if polish_steps > 0 else "untrained geometry preview"}
     dense = Path(folder) / "dense_points.ply"
     saved = None
     if dense.exists():
