@@ -2,7 +2,7 @@
 The test bench: the same sets, the same settings, every time, so a change is judged by
 numbers and pictures and not by eye on one lucky set.
 
-A bench file (JSON) lists the sets. Three kinds:
+A bench file (JSON) lists the sets. Five kinds:
 
   photos       a folder of photos → full alignment (align.py's pipeline), then optionally
                Alignner's own splats scored on held-out photos (every 8th).
@@ -22,6 +22,12 @@ A bench file (JSON) lists the sets. Three kinds:
                (with masks/ saying which part is the object) instead of cut-outs.
   cutouts      photos or frames + true masks → automatic cut-outs (see src/auto_cut.py).
                Measures: overlap with the truth (IoU) per photo, time.
+  object_first multiple setups of one object → automatic object masks, then a real SfM solve.
+               Measures: setup count, mask overlap where truth is supplied, failed masks,
+               registered photos, reprojection error and time.
+  live_capture photos replayed through LiveCapture.add() and its final incremental solve.
+               Measures: acceptance, registered cameras, capture score, angular coverage,
+               reprojection error, solve time and next capture guidance.
 
     {"sets": [
       {"name": "polo", "kind": "photos", "images": "sets/polo/images", "splats": {"polish": 0}},
@@ -34,12 +40,14 @@ A bench file (JSON) lists the sets. Three kinds:
 Paths are relative to the bench file. Each run writes results.json, results.md and
 pictures to its own folder; with a baseline folder every number is compared and anything
 that got worse beyond its tolerance is flagged (and the command exits with 1).
-CPU only, no AI.
+CPU-first, no learned AI matcher; optional CUDA splat refinement is benchmarked when installed.
 """
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +61,28 @@ IMG_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 
 def _images(folder: Path) -> List[str]:
     return sorted(str(p) for p in Path(folder).iterdir() if p.suffix.lower() in IMG_EXT)
+
+
+def _scale_uncertainty(spec: dict, root: Path) -> Optional[float]:
+    """Read measured relative scale uncertainty from an explicit scale-record sidecar."""
+    record = spec.get("scale_record")
+    folder = spec.get("scale_folder")
+    if record:
+        path = root / record
+    elif folder:
+        path = root / folder / "alignner_scale.json"
+    else:
+        return None
+    if not path.is_file():
+        return None
+    from .splat_measure import ScaleRecord
+    scale = ScaleRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    if not scale.scaled:
+        return None
+    uncertainty = float(scale.uncertainty_rel)
+    if not np.isfinite(uncertainty) or uncertainty < 0:
+        raise ValueError(f"{path.name}: scale uncertainty must be a finite non-negative value")
+    return round(uncertainty, 6)
 
 
 # ─────────────────────────────────────────────── comparing two sets of cameras
@@ -128,6 +158,7 @@ def _alpha(path: str) -> Optional[np.ndarray]:
 
 def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
     from .sfm import IncrementalSfM, export_colmap
+    from .splat_make import load_colmap
     imgs = _images(root / spec["images"])
     t0 = time.time()
     sfm = IncrementalSfM(progress=lambda f, m: pr(0.6 * f, m), **spec.get("align", {}))
@@ -135,12 +166,44 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
     secs = time.time() - t0
     out = work / "colmap"
     shutil.rmtree(out, ignore_errors=True)
-    export_colmap(rec, str(out))
+    export_info = export_colmap(rec, str(out))
+    # Re-open the actual export through Alignner's importer; file existence alone
+    # is not enough to call a COLMAP export interoperable.
+    colmap_ok = False
+    try:
+        exported_scene = load_colmap(str(out))
+        expected_primary = len(rec.registered_views)
+        components = int(export_info.get("components", 1))
+        component_files = all(
+            all((out / "sparse" / str(i) / name).is_file()
+                for name in ("cameras.bin", "images.bin", "points3D.bin"))
+            for i in range(components)
+        )
+        colmap_ok = (bool(exported_scene.names)
+                     and len(exported_scene.names) == len(exported_scene.R) == expected_primary
+                     and component_files)
+    except Exception:  # noqa: BLE001 — record failed export validation in the report
+        colmap_ok = False
     st = rec.stats()
     err = st.get("mean_reprojection_error_px")
+    from .reconstruction_advisor import diagnose
+    advisor = diagnose(rec)
     res = {"photos": len(imgs), "placed": st["registered"], "seconds": round(secs, 1), "points": st["points"],
            "reprojection_px": round(float(err), 3) if err is not None else None,
-           "track_length": round(float(st["mean_track_length"] or 0), 2)}
+           "track_length": round(float(st["mean_track_length"] or 0), 2),
+           "advisor": {k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
+                                                "angular_coverage", "pose_outliers", "components",
+                                                "next_photo_direction", "recommendations", "image_quality")},
+           "reconstruction": {"photos": len(imgs), "registered": st["registered"],
+                              "reprojection_px": round(float(err), 3) if err is not None else None,
+                              "mean_track_length": round(float(st["mean_track_length"] or 0), 2),
+                              "angular_coverage": advisor["angular_coverage"],
+                              "confidence": advisor["confidence"], "pose_outliers": advisor["pose_outliers"],
+                              "components": advisor["components"],
+                              "poor_images": advisor["image_quality"]["poor"],
+                              "input_images_inspected": advisor["image_quality"]["inspected"],
+                              "poor_image_fraction": advisor["image_quality"]["poor_fraction"]},
+           "exports": {"colmap": colmap_ok, "verified_round_trip": colmap_ok}}
     ref = None
     if spec.get("reference"):
         ref = root / spec["reference"]
@@ -152,18 +215,110 @@ def run_photos(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> 
         res["vs_baseline_per_photo"] = cmp_.get("per_photo", {})
     if spec.get("splats") is not None:
         from .splat_make import splats_from_export, write_splat_ply, load_colmap
-        from .splat_eval import score
+        from .splat_eval import load_splats, score
         sp_opts = dict(spec["splats"])
         t1 = time.time()
-        sp, info = splats_from_export(str(out), polish_steps=int(sp_opts.get("polish", 0)),
-                                      progress=lambda f, m: pr(0.6 + 0.3 * f, m))
         ply = work / "splats.ply"
-        write_splat_ply(str(ply), sp)
-        sc = score(load_colmap(str(out)), {"alignner": str(ply)}, width=int(sp_opts.get("width", 480)),
-                   save_dir=str(work / "pictures"))["alignner"]
-        res["splats"] = {"psnr": round(sc["psnr"], 2), "ssim": round(sc["ssim"], 3), "count": sc["splats"],
-                         "held_out": sc["views"], "seconds": round(time.time() - t1, 1)}
-        ply.unlink(missing_ok=True)                 # big, and the score is what's kept
+        try:
+            # Preserve the historical benchmark path unless dense reconstruction is
+            # explicitly requested. Dense stereo is an expensive, materially different
+            # input to splat generation; enabling it implicitly changes old benchmark
+            # configurations and makes before/after results incomparable.
+            # Use "dense": true (or a dense-options object) to measure that path.
+            dense_opt = sp_opts.get("dense", False)
+            if dense_opt:
+                from .dense import densify, write_ply
+                dense_opts = {} if dense_opt is True else dict(dense_opt)
+                dense_opts.setdefault("max_side", 1000)
+                dense_opts.setdefault("per_image", 3)
+                dense_opts.setdefault("step", 1)
+                dense_opts.setdefault("voxels_across", 1000)
+                dense_opts.setdefault("refine", True)
+                dense_opts.setdefault("min_views", 2)
+                try:
+                    dense = densify(
+                        rec, **dense_opts,
+                        progress=lambda f, m: pr(0.6 + 0.2 * f, m),
+                    )
+                    if len(dense) == 0:
+                        raise ValueError("Dense reconstruction returned an empty cloud.")
+                    dense_path = out / "dense_points.ply"
+                    write_ply(str(dense_path), dense, rec=rec)
+                    if not dense_path.is_file() or dense_path.stat().st_size <= 0:
+                        raise IOError("Dense cloud PLY was not written.")
+                    res["dense_cloud"] = {
+                        "status": "built", "points": len(dense),
+                        "pairs_used": int(dense.pairs_used),
+                        "support_median": float(np.median(dense.support)) if len(dense.support) else 0.0,
+                        "exported": True,
+                    }
+                except Exception as exc:
+                    res["dense_cloud"] = {
+                        "status": "failed",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                    raise
+            else:
+                res["dense_cloud"] = {"status": "disabled", "reason": "splats.dense=false"}
+            sp, info = splats_from_export(
+                str(out),
+                polish_steps=int(sp_opts.get("polish", 0)),
+                polish_backend=str(sp_opts.get("polish_backend", "cpu")),
+                polish_width=int(sp_opts.get("polish_width", 480)),
+                structure=float(sp_opts.get("structure", 0.2)),
+                view_colour=sp_opts.get("view_colour"),
+                exposure_balance=sp_opts.get("exposure_balance"),
+                surroundings=bool(sp_opts.get("surroundings", False)),
+                progress=lambda f, m: pr(0.8 + 0.15 * f, m),
+            )
+            res["splat_build_info"] = info
+            write_splat_ply(str(ply), sp)
+            # Read the emitted Gaussian PLY back through the standard 3DGS loader.
+            # Validate finite geometry, opacity, scale and quaternion data before scoring.
+            loaded = load_splats(str(ply))
+            required = ("xyz", "scale", "rot", "alpha", "sh")
+            gaussian_ok = (all(k in loaded for k in required)
+                           and len(loaded["xyz"]) > 0
+                           and len(loaded["xyz"]) == len(sp["xyz"])
+                           and all(np.isfinite(np.asarray(loaded[k])).all() for k in required))
+            res["exports"]["gaussian_ply"] = bool(gaussian_ok)
+            res["exports"]["verified_round_trip"] = bool(res["exports"]["colmap"] and gaussian_ok)
+        except Exception as exc:  # noqa: BLE001 — preserve reconstruction evidence if splat export fails
+            res["exports"]["gaussian_ply"] = False
+            res["exports"]["verified_round_trip"] = False
+            res["splats_error"] = f"{type(exc).__name__}: {exc}"
+        else:
+            held_out_available = int(info.get("test", 0)) if isinstance(info, dict) else 0
+            if not (res["exports"]["colmap"] and res["exports"]["gaussian_ply"]):
+                res["splats_error"] = "Held-out scoring skipped because a required export round-trip check failed."
+            elif held_out_available < 2:
+                res["splats_error"] = (
+                    f"Only {held_out_available} genuinely held-out view(s) are available; "
+                    "at least 2 are required. Training views are never relabelled as held out."
+                )
+            else:
+                try:
+                    sc = score(load_colmap(str(out)), {"alignner": str(ply)},
+                               width=int(sp_opts.get("width", 480)),
+                               save_dir=str(work / "pictures"))["alignner"]
+                    if int(sc.get("views", 0)) < 2:
+                        res["splats_error"] = (
+                            f"Only {int(sc.get('views', 0))} actually scored held-out view(s); "
+                            "at least 2 are required for acceptance."
+                        )
+                    else:
+                        res["splats"] = {
+                            "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
+                            "psnr_covered": round(sc["psnr_covered"], 2),
+                            "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
+                            "coverage": round(sc["coverage"], 4), "count": sc["splats"],
+                            "held_out": sc["views"], "seconds": round(time.time() - t1, 1),
+                        }
+                        res["splats_per_view"] = sc.get("per_view", [])
+                except Exception as exc:  # noqa: BLE001 — export remains valid even if scoring dependencies fail
+                    res["splats_error"] = f"held-out scoring failed: {type(exc).__name__}: {exc}"
+        finally:
+            ply.unlink(missing_ok=True)
     _camera_picture(out, work / "pictures" / "cameras_from_above.jpg")
     return res
 
@@ -307,7 +462,302 @@ def run_cutouts(spec: dict, root: Path, work: Path, base: Optional[Path], pr) ->
             "iou_min": round(float(np.min(got)), 3) if got else None}
 
 
-KINDS: Dict[str, Callable] = {"photos": run_photos, "shot_angles": run_shot_angles, "cutouts": run_cutouts}
+
+
+def run_object_first(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
+    """Benchmark object-first multi-setup masking followed by a real SfM solve."""
+    from .object_first import object_first
+    from .sfm import IncrementalSfM, export_colmap
+    from .reconstruction_advisor import diagnose, inspect_input_images
+
+    imgs = _images(root / spec["images"])
+    if len(imgs) < 2:
+        raise ValueError("object_first benchmark needs at least two photos")
+    setups = None
+    if spec.get("setups"):
+        raw = spec["setups"]
+        setups = json.loads((root / raw).read_text()) if isinstance(raw, str) else dict(raw)
+    boxes = None
+    if spec.get("boxes"):
+        boxes = json.loads((root / spec["boxes"]).read_text())
+    t0 = time.time()
+    result = object_first(
+        imgs, str(work / "cutouts"), setups=setups, boxes=boxes,
+        use_3d=bool(spec.get("use_3d", True)),
+        progress=lambda f, m: pr(0.45 * f, m),
+    )
+    if len(result.paths) < 2:
+        raise ValueError(f"object-first found only {len(result.paths)} usable cut-outs")
+    sfm = IncrementalSfM(progress=lambda f, m: pr(0.45 + 0.45 * f, m), **spec.get("align", {}))
+    rec = sfm.run(result.paths)
+    out = work / "colmap"
+    shutil.rmtree(out, ignore_errors=True)
+    export_info = export_colmap(rec, str(out)) or {}
+    stats = rec.stats()
+    # The SfM solve uses transparent cut-outs, but source-photo health must be
+    # measured on the original captures, not on their intentionally dark alpha areas.
+    cut_to_original = {cut: original for original, cut in result.cutout_of.items()}
+    for view in getattr(rec, "views", []):
+        view.path = cut_to_original.get(view.path, view.path)
+    advisor = diagnose(rec)
+    advisor["image_quality"] = inspect_input_images(imgs)
+    colmap_ok = False
+    try:
+        from .splat_make import load_colmap
+        exported_scene = load_colmap(str(out))
+        expected_primary = len(rec.registered_views)
+        components = int(export_info.get("components", 1))
+        component_files = all(
+            all((out / "sparse" / str(i) / name).is_file()
+                for name in ("cameras.bin", "images.bin", "points3D.bin"))
+            for i in range(components)
+        )
+        colmap_ok = (bool(exported_scene.names)
+                     and len(exported_scene.names) == len(exported_scene.R) == expected_primary
+                     and component_files)
+    except Exception:  # noqa: BLE001 — record failed export validation in the report
+        colmap_ok = False
+    truth_dir = root / spec["truth"] if spec.get("truth") else None
+    mask_scores = []
+    if truth_dir is not None:
+        for original in imgs:
+            truth = _alpha(str(truth_dir / (Path(original).stem + ".png")))
+            mask = result.masks.get(original)
+            if truth is None or mask is None:
+                continue
+            if mask.shape != truth.shape:
+                mask = cv2.resize(mask.astype(np.uint8), (truth.shape[1], truth.shape[0]),
+                                  interpolation=cv2.INTER_NEAREST) > 0
+            mask_scores.append(iou(mask, truth))
+    elapsed = time.time() - t0
+    placed = int(stats.get("registered", 0))
+    res = {
+        "photos": len(imgs),
+        "setups": len(set(result.setups.values())),
+        "cutouts": len(result.paths),
+        "failed_cutouts": len(result.missing),
+        "missing_photos": [Path(p).name for p in result.missing],
+        "method": result.how,
+        "seeds": [Path(p).name for p in result.seeds],
+        "placed": placed,
+        "registration_rate": round(placed / len(result.paths), 4) if result.paths else 0.0,
+        "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
+            if stats.get("mean_reprojection_error_px") is not None else None,
+        "mask_iou": round(float(np.mean(mask_scores)), 4) if mask_scores else None,
+        "mask_iou_per_photo": [round(float(v), 4) for v in mask_scores],
+        "diagnostics": list(result.diagnostics),
+        "points": int(stats.get("points", 0)),
+        "seconds": round(elapsed, 1),
+        "summary": result.summary(),
+        "advisor": {k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
+                                             "angular_coverage", "pose_outliers", "components",
+                                             "next_photo_direction", "recommendations", "image_quality")},
+        "reconstruction": {
+            "photos": len(result.paths), "registered": placed,
+            "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
+                if stats.get("mean_reprojection_error_px") is not None else None,
+            "mean_track_length": round(float(stats.get("mean_track_length") or 0), 2),
+            "angular_coverage": advisor["angular_coverage"], "confidence": advisor["confidence"],
+            "pose_outliers": advisor["pose_outliers"], "components": advisor["components"],
+            "poor_images": advisor["image_quality"]["poor"],
+            "input_images_inspected": advisor["image_quality"]["inspected"],
+            "poor_image_fraction": advisor["image_quality"]["poor_fraction"],
+        },
+        "exports": {"colmap": bool(colmap_ok), "verified_round_trip": bool(colmap_ok)},
+    }
+
+    if spec.get("splats") is not None:
+        from .splat_make import splats_from_export, write_splat_ply, load_colmap
+        from .splat_eval import load_splats, score
+        sp_opts = dict(spec["splats"])
+        ply = work / "splats.ply"
+        try:
+            sp, info = splats_from_export(
+                str(out), polish_steps=int(sp_opts.get("polish", 0)),
+                polish_backend=str(sp_opts.get("polish_backend", "cpu")),
+                polish_width=int(sp_opts.get("width", 480)),
+                structure=float(sp_opts.get("structure", 0.2)),
+                exposure_balance=sp_opts.get("exposure_balance"),
+                view_colour=sp_opts.get("view_colour"),
+                progress=lambda f, m: pr(0.9 + 0.1 * f, m))
+            res["splat_build_info"] = info
+            gpu_metrics = info.get("gpu_refinement") if isinstance(info, dict) else None
+            if isinstance(gpu_metrics, dict):
+                res["peak_vram_gb"] = gpu_metrics.get("peak_vram_gb")
+                res["vram_budget_gb"] = gpu_metrics.get("vram_budget_gb")
+                res["gpu_backend"] = gpu_metrics.get("backend")
+            write_splat_ply(str(ply), sp)
+            loaded = load_splats(str(ply))
+            required = ("xyz", "scale", "rot", "alpha", "sh")
+            gaussian_ok = (all(k in loaded for k in required)
+                           and len(loaded["xyz"]) > 0
+                           and len(loaded["xyz"]) == len(sp["xyz"])
+                           and all(np.isfinite(np.asarray(loaded[k])).all() for k in required))
+            res["exports"]["gaussian_ply"] = bool(gaussian_ok)
+            res["exports"]["verified_round_trip"] = bool(res["exports"]["colmap"] and gaussian_ok)
+        except Exception as exc:  # noqa: BLE001 — preserve reconstruction evidence if splat export fails
+            res["exports"]["gaussian_ply"] = False
+            res["exports"]["verified_round_trip"] = False
+            res["splats_error"] = f"{type(exc).__name__}: {exc}"
+        else:
+            held_out_available = int(info.get("test", 0)) if isinstance(info, dict) else 0
+            if not (res["exports"]["colmap"] and res["exports"]["gaussian_ply"]):
+                res["splats_error"] = "Held-out scoring skipped because a required export round-trip check failed."
+            elif held_out_available < 2:
+                res["splats_error"] = (
+                    f"Only {held_out_available} genuinely held-out view(s) are available; "
+                    "at least 2 are required. Training views are never relabelled as held out."
+                )
+            else:
+                try:
+                    sc = score(load_colmap(str(out)), {"alignner": str(ply)},
+                               width=int(sp_opts.get("width", 480)),
+                               save_dir=str(work / "pictures"))["alignner"]
+                    if int(sc.get("views", 0)) < 2:
+                        res["splats_error"] = (
+                            f"Only {int(sc.get('views', 0))} actually scored held-out view(s); "
+                            "at least 2 are required for acceptance."
+                        )
+                    else:
+                        res["splats"] = {
+                            "psnr": round(sc["psnr"], 2), "psnr_min": round(sc["psnr_min"], 2),
+                            "psnr_covered": round(sc["psnr_covered"], 2),
+                            "ssim": round(sc["ssim"], 3), "ssim_min": round(sc["ssim_min"], 3),
+                            "coverage": round(sc["coverage"], 4), "count": sc["splats"],
+                            "held_out": sc["views"], "seconds": round(time.time() - t0, 1),
+                        }
+                        res["splats_per_view"] = sc.get("per_view", [])
+                except Exception as exc:  # noqa: BLE001 — export remains valid even if scoring dependencies fail
+                    res["splats_error"] = f"held-out scoring failed: {type(exc).__name__}: {exc}"
+        finally:
+            ply.unlink(missing_ok=True)
+
+    scale_uncertainty = _scale_uncertainty(spec, root)
+    advanced = {"session_count": res["setups"]}
+    if scale_uncertainty is not None:
+        advanced["scale_uncertainty"] = scale_uncertainty
+    if "splats" in res:
+        advanced["held_out_views"] = int(res["splats"]["held_out"])
+    if isinstance(spec.get("advanced"), dict) and "underside_coverage" in spec["advanced"]:
+        advanced["underside_coverage"] = float(spec["advanced"]["underside_coverage"])
+    res["advanced"] = advanced
+
+    res["seconds"] = round(time.time() - t0, 1)
+    _camera_picture(out, work / "pictures" / "cameras_from_above.jpg")
+    return res
+
+def run_live_capture(spec: dict, root: Path, work: Path, base: Optional[Path], pr) -> dict:
+    """Replay original photos through the phone's LiveCapture path and measure the solve."""
+    from .live import LiveCapture
+
+    imgs = _images(root / spec["images"])
+    if not imgs:
+        raise ValueError("live_capture benchmark has no input photos")
+    opts = dict(spec.get("capture", {}))
+    session = LiveCapture(
+        str(work / "session"),
+        has_inside=bool(opts.get("has_inside", False)),
+        has_under=bool(opts.get("has_under", False)),
+        span=float(opts.get("span", 360)),
+        max_features=int(opts.get("max_features", 6000)),
+        feature_max_side=int(opts.get("feature_max_side", 1600)),
+        min_new=int(opts.get("min_new", 1)),
+    )
+    try:
+        modes = dict(spec.get("modes", {}))
+        submitted, flagged = 0, []
+        started = time.time()
+        for i, path in enumerate(imgs):
+            try:
+                feedback = session.add(Path(path).read_bytes(), mode=modes.get(Path(path).name, "outside"),
+                                       name=Path(path).name)
+                submitted += 1
+                if feedback.get("issues"):
+                    flagged.append({"photo": Path(path).name, "issues": list(feedback["issues"])})
+            except (OSError, ValueError) as exc:
+                flagged.append({"photo": Path(path).name, "issues": [str(exc)]})
+            pr(0.45 * (i + 1) / len(imgs), f"capture replay: {i + 1}/{len(imgs)} photos")
+        if submitted < 3:
+            raise ValueError(f"live capture replay submitted only {submitted} usable image files; at least 3 are needed")
+        session.solve()
+        elapsed = time.time() - started
+        status = session.status()
+        total = int(status.get("photos", submitted))
+        placed = int(status.get("placed", 0))
+        shots = status.get("shots") or []
+        accepted = sum(1 for shot in shots if shot.get("ok") is True)
+        parts = status.get("parts") or {}
+        part_coverage = {}
+        for part_name in ("outside", "inside", "underside"):
+            part = parts.get(part_name)
+            if isinstance(part, dict) and part.get("value") is not None:
+                value = float(part["value"])
+                if np.isfinite(value):
+                    part_coverage[part_name] = round(value, 4)
+        stats = session.rec.stats() if session.rec is not None else {}
+        solve_ok = session.rec is not None and not status.get("error")
+        advisor = None
+        advisor_error = None
+        if session.rec is not None:
+            try:
+                from .reconstruction_advisor import diagnose
+                advisor = diagnose(session.rec)
+            except Exception as exc:  # noqa: BLE001 — retain live-capture metrics if advisor inspection fails
+                advisor_error = f"{type(exc).__name__}: {exc}"
+        reconstruction_photos = len(getattr(session.rec, "views", [])) if session.rec is not None else total
+        if not reconstruction_photos:
+            reconstruction_photos = total
+        result = {
+            "photos": total,
+            "submitted": submitted,
+            "accepted": accepted,
+            "flagged_count": len(flagged),
+            "placed": placed,
+            "registration_rate": round(placed / total, 4) if total else 0.0,
+            "capture_quality_rate": round(accepted / total, 4) if total else 0.0,
+            "solve_ok": solve_ok,
+            "capture_score": int(status.get("score", 0)),
+            "coverage": round(float((parts.get("coverage") or {}).get("value", 0.0)), 4),
+            "part_coverage": part_coverage,
+            "underside_coverage": part_coverage.get("underside"),
+            "dome": status.get("dome", []),
+            "next_instruction": status.get("next"),
+            "solve_seconds": round(float(status.get("solve_seconds", elapsed)), 2),
+            "total_seconds": round(elapsed, 2),
+            "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
+                if stats.get("mean_reprojection_error_px") is not None else None,
+            "advisor": ({k: advisor[k] for k in ("diagnosis", "evidence_gap", "confidence",
+                                                   "angular_coverage", "pose_outliers", "components",
+                                                   "next_photo_direction", "recommendations", "image_quality")}
+                        if advisor is not None else None),
+            "advisor_error": advisor_error,
+            "reconstruction": {
+                "photos": reconstruction_photos, "registered": placed,
+                "reprojection_px": round(float(stats["mean_reprojection_error_px"]), 3)
+                    if stats.get("mean_reprojection_error_px") is not None else None,
+                "mean_track_length": (round(float(stats["mean_track_length"]), 2)
+                                      if stats.get("mean_track_length") is not None else None),
+                "angular_coverage": advisor["angular_coverage"] if advisor is not None else None,
+                "confidence": advisor["confidence"] if advisor is not None else None,
+                "pose_outliers": advisor["pose_outliers"] if advisor is not None else None,
+                "components": advisor["components"] if advisor is not None else None,
+                "poor_images": advisor["image_quality"]["poor"] if advisor is not None else None,
+                "input_images_inspected": advisor["image_quality"]["inspected"] if advisor is not None else None,
+                "poor_image_fraction": advisor["image_quality"]["poor_fraction"] if advisor is not None else None,
+            },
+            "rejected_or_flagged": flagged,
+            "solve_error": status.get("error"),
+        }
+        pr(1.0, f"capture replay complete: {placed}/{total} registered, "
+                 f"{accepted}/{total} capture-quality photos, score {result['capture_score']}/100")
+        return result
+
+    finally:
+        stop = getattr(session, "stop", None)
+        if callable(stop):
+            stop()
+
+KINDS: Dict[str, Callable] = {"photos": run_photos, "shot_angles": run_shot_angles, "cutouts": run_cutouts, "object_first": run_object_first, "live_capture": run_live_capture}
 
 
 # ─────────────────────────────────────────────── pictures
@@ -369,6 +819,81 @@ def _camera_picture(colmap_dir: Path, path: Path, side: int = 520) -> None:
     cv2.imwrite(str(path), img)
 
 
+
+class _PeakMemory:
+    """Sample this process's resident memory while one benchmark set runs."""
+
+    def __init__(self, interval: float = 0.25):
+        self.interval = interval
+        self.peak = 0
+        self._stop = threading.Event()
+        self._thread = None
+
+    @staticmethod
+    def _rss_bytes() -> int:
+        try:
+            import psutil
+            return int(psutil.Process(os.getpid()).memory_info().rss)
+        except Exception:  # noqa: BLE001 — psutil is optional
+            pass
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                class Counters(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+
+                counters = Counters()
+                counters.cb = ctypes.sizeof(counters)
+                psapi = ctypes.WinDLL("psapi")
+                kernel32 = ctypes.WinDLL("kernel32")
+                kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+                psapi.GetProcessMemoryInfo.argtypes = [
+                    ctypes.c_void_p, ctypes.POINTER(Counters), ctypes.c_ulong
+                ]
+                psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+                if psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                    return int(counters.WorkingSetSize)
+            except Exception:  # noqa: BLE001 — optional Windows API
+                pass
+        try:
+            with open("/proc/self/status", encoding="ascii") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            import resource
+            value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            return value if os.uname().sysname == "Darwin" else value * 1024
+        except Exception:  # noqa: BLE001 — no portable resource API
+            return 0
+
+    def _sample(self):
+        while not self._stop.is_set():
+            self.peak = max(self.peak, self._rss_bytes())
+            self._stop.wait(self.interval)
+
+    def start(self):
+        self.peak = self._rss_bytes()
+        self._thread = threading.Thread(target=self._sample, name="alignner-bench-memory", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> Optional[float]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(1.0, self.interval * 4))
+        self.peak = max(self.peak, self._rss_bytes())
+        return round(self.peak / 1e9, 3) if self.peak > 0 else None
+
+
 # ─────────────────────────────────────────────── comparing with a baseline
 
 # metric → (higher is better?, tolerance before it counts as worse)
@@ -376,10 +901,16 @@ CHECKS = {
     "placed": (True, 0), "reprojection_px": (False, 0.05), "seconds": (False, None),
     "vs_baseline.position_median": (False, 0.02), "vs_baseline.position_max": (False, 0.05),
     "vs_baseline.rotation_median": (False, 0.5), "vs_baseline.rotation_max": (False, 2.0),
-    "splats.psnr": (True, 0.2), "splats.ssim": (True, 0.005),
+    "splats.psnr": (True, 0.2), "splats.psnr_min": (True, 0.2),
+    "splats.psnr_covered": (True, 0.2), "splats.ssim": (True, 0.005),
+    "splats.ssim_min": (True, 0.005), "splats.coverage": (True, 0.005),
     "outline_match_mean": (True, 0.005), "outline_match_min": (True, 0.01),
     "vs_clean_cutouts.angle_off_mean": (False, 1.0),
     "iou_mean": (True, 0.005), "iou_min": (True, 0.01),
+    "registration_rate": (True, 0.0), "capture_score": (True, 1),
+    "coverage": (True, 0.005), "mask_iou": (True, 0.005),
+    "failed_cutouts": (False, 0), "total_seconds": (False, None),
+    "peak_ram_gb": (False, 0.25), "elapsed_seconds": (False, None),
 }
 
 
@@ -396,14 +927,14 @@ def compare(new: dict, old: dict) -> List[dict]:
     rows = []
     for name, r in new.items():
         o = old.get(name)
-        if not isinstance(r, dict) or o is None or "error" in r:
+        if not isinstance(r, dict) or o is None or "error" in r or r.get("solve_ok") is False:
             continue
         for key, (higher, tol) in CHECKS.items():
             a, b = _get(r, key), _get(o, key)
             if a is None or b is None:
                 continue
             if tol is None:                         # time: reported, never a failure
-                verdict = "slower" if a > 1.25 * b + 2 else ("faster" if a < 0.8 * b else "same")
+                verdict = "slower" if a >= 1.25 * b + 2 else ("faster" if a <= 0.8 * b else "same")
             else:
                 d = (a - b) if higher else (b - a)
                 verdict = "better" if d > tol else ("worse" if d < -tol else "same")
@@ -419,9 +950,14 @@ def _md(results: dict, rows: List[dict]) -> str:
             lines += [f"Failed: {r['error']}", ""]
             continue
         for k, v in r.items():
-            if k.endswith("per_photo"):
+            if k.endswith("per_photo") or k.endswith("_per_view") or k == "quality_gate":
                 continue
             lines.append(f"- {k}: {v}")
+        gate = r.get("quality_gate")
+        if isinstance(gate, dict):
+            lines.append(f"- Quality gate: {gate.get('overall', 'unknown')}")
+            for check in gate.get("checks", []):
+                lines.append(f"  - {check.get('pillar', 'check')}: {check.get('status', 'unknown')} — {check.get('summary', '')}")
         lines.append("")
     if rows:
         lines += ["## Against the baseline", "", "| Set | Metric | Before | After | |", "|---|---|---|---|---|"]
@@ -455,14 +991,43 @@ def run(bench_file: str, out_dir: str, *, baseline: Optional[str] = None, only: 
         work = out / s["name"]
         work.mkdir(parents=True, exist_ok=True)
         step = lambda f, m, k=k, s=s: pr((k + min(1.0, max(0.0, f))) / len(sets), f"{s['name']}: {m}")
+        meter = _PeakMemory()
+        meter.start()
         try:
-            results[s["name"]] = KINDS[s["kind"]](s, root, work, base, step)
+            result = KINDS[s["kind"]](s, root, work, base, step)
         except Exception as e:  # noqa: BLE001 — one broken set mustn't hide the others
-            results[s["name"]] = {"error": f"{type(e).__name__}: {e}"}
+            result = {"error": f"{type(e).__name__}: {e}"}
+        finally:
+            peak_ram = meter.stop()
+        if "error" not in result:
+            if peak_ram is not None:
+                result["peak_ram_gb"] = peak_ram
+            elapsed = result.get("total_seconds", result.get("seconds", result.get("solve_seconds")))
+            if elapsed is not None:
+                result["elapsed_seconds"] = elapsed
+            budget = (s.get("performance") or {}).get("ram_budget_gb")
+            if budget is not None:
+                result["ram_budget_gb"] = float(budget)
+        results[s["name"]] = result
     old = {}
     if base is not None and (base / "results.json").exists():
         old = json.loads((base / "results.json").read_text())
     rows = compare(results, old)
-    (out / "results.json").write_text(json.dumps(results, indent=1, default=float))
-    (out / "results.md").write_text(_md(results, rows))
+    results_json, results_md = out / "results.json", out / "results.md"
+    results_json.write_text(json.dumps(results, indent=1, default=float))
+    results_md.write_text(_md(results, rows))
+    # Report evidence is true only after both machine-readable and human-readable
+    # artifacts have actually been written.
+    report_ok = results_json.is_file() and results_json.stat().st_size > 0 and results_md.is_file() and results_md.stat().st_size > 0
+    for result in results.values():
+        if isinstance(result, dict) and isinstance(result.get("exports"), dict):
+            result["exports"]["report"] = bool(report_ok)
+    # Every benchmark set receives the same six-workstream acceptance evaluation.
+    # Missing evidence stays "unknown"/"incomplete"; a benchmark must never infer a pass.
+    from .quality_gate import evaluate_evidence
+    for result in results.values():
+        if isinstance(result, dict) and "error" not in result:
+            result["quality_gate"] = evaluate_evidence(result)
+    results_json.write_text(json.dumps(results, indent=1, default=float))
+    results_md.write_text(_md(results, rows))
     return BenchRun(results, rows, str(out))

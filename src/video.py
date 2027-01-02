@@ -57,7 +57,7 @@ def _sharpness(gray: np.ndarray) -> float:
 
 
 def _analyse(path: str, max_frames: int, side: int, progress, sections: Optional[Sequence[Section]] = None,
-             glance_frames: int = 300):
+             glance_frames: int = 300, should_stop=None):
     """Small grey + colour copies of evenly spaced frames, with their sharpness.
     With sections: the frames are spread over the sections only (sec_of says which one),
     and a separate glance over the whole video (every part, sections or not) is returned
@@ -87,6 +87,9 @@ def _analyse(path: str, max_frames: int, side: int, progress, sections: Optional
     r = 0
     i = 0
     while True:
+        if should_stop and should_stop():
+            cap.release()
+            raise InterruptedError("Video processing stopped.")
         if end is not None and i > end:
             break
         ok = cap.grab()
@@ -123,13 +126,15 @@ def _analyse(path: str, max_frames: int, side: int, progress, sections: Optional
             np.array(sec) if ranges else None, glance)
 
 
-def _motion(grays: List[np.ndarray]):
+def _motion(grays: List[np.ndarray], should_stop=None):
     """Per step: median displacement of all tracked features, of the moving
     ones, and the share of features that didn't move."""
     n = len(grays)
     allm, movm, static = np.zeros(n), np.zeros(n), np.zeros(n)
     h, w = grays[0].shape
     for k in range(1, n):
+        if should_stop and should_stop():
+            raise InterruptedError("Video processing stopped.")
         p0 = cv2.goodFeaturesToTrack(grays[k - 1], 600, 0.01, max(4, w // 80))
         if p0 is None or len(p0) < 10:
             continue
@@ -153,13 +158,15 @@ def _is_turntable(allm, movm, static) -> bool:
     return float(np.median(static[moving])) > 0.3
 
 
-def _foreground_masks(colors: List[np.ndarray], thresh: float = 28.0) -> List[np.ndarray]:
+def _foreground_masks(colors: List[np.ndarray], thresh: float = 28.0, should_stop=None) -> List[np.ndarray]:
     k = max(1, len(colors) // 60)
     stack = np.stack(colors[::k]).astype(np.int16)
     bg = np.median(stack, axis=0).astype(np.int16)
     masks = []
     ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     for c in colors:
+        if should_stop and should_stop():
+            raise InterruptedError("Video processing stopped.")
         diff = np.abs(c.astype(np.int16) - bg).max(axis=2).astype(np.uint8)
         m = (cv2.GaussianBlur(diff, (5, 5), 0) > thresh).astype(np.uint8)
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, ker)
@@ -194,13 +201,15 @@ def _carried_over(g0: np.ndarray, g1: np.ndarray) -> float:
     return float(np.mean((s1.ravel() == 1) & (s2.ravel() == 1) & (back < 1.0)))
 
 
-def _shots(grays: List[np.ndarray], colors: List[np.ndarray], allm: np.ndarray) -> List[tuple]:
+def _shots(grays: List[np.ndarray], colors: List[np.ndarray], allm: np.ndarray, should_stop=None) -> List[tuple]:
     """Hard cuts: the picture changes all at once (colour histogram and pixels) and the
     tracked features don't carry over. Returns [(start, end)) ranges of analysis frames."""
     n = len(grays)
     pix = np.zeros(n); corr = np.ones(n)
     prev_h = None
     for k, c in enumerate(colors):
+        if should_stop and should_stop():
+            raise InterruptedError("Video processing stopped.")
         hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
         hst = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
         cv2.normalize(hst, hst)
@@ -240,7 +249,8 @@ def _shots(grays: List[np.ndarray], colors: List[np.ndarray], allm: np.ndarray) 
     return [(a, b) for a, b in zip(cuts[:-1], cuts[1:]) if b > a]
 
 
-def _overlay_mask(grays: List[np.ndarray], allm: np.ndarray, shots, win: int = 6, static_px: float = 6.0):
+def _overlay_mask(grays: List[np.ndarray], allm: np.ndarray, shots, win: int = 6, static_px: float = 6.0,
+                  should_stop=None):
     """Burned-in overlays (channel logo, watermark, frames, black bars) stay put on screen
     for *the whole shot* and look the same in shot after shot while the picture moves under
     them. A subject the camera follows (a car in a tracking shot, an orbit that keeps the car
@@ -251,10 +261,14 @@ def _overlay_mask(grays: List[np.ndarray], allm: np.ndarray, shots, win: int = 6
     h, w = grays[0].shape
     per_shot = []                                      # (still map, look) of each moving shot
     for a, b in shots:
+        if should_stop and should_stop():
+            raise InterruptedError("Video processing stopped.")
         if b - a < win or sum(1 for k in range(a + 1, b) if allm[k] >= 1.0) < win // 2:
             continue                                   # camera not moving: says nothing
         s1 = np.zeros((h, w), np.float64); s2 = np.zeros((h, w), np.float64)
         for k in range(a, b):
+            if should_stop and should_stop():
+                raise InterruptedError("Video processing stopped.")
             g = grays[k].astype(np.float64); s1 += g; s2 += g * g
         n = b - a
         std = np.sqrt(np.maximum(s2 / n - (s1 / n) ** 2, 0))
@@ -318,7 +332,7 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
                  analysis_frames: int = 1200, analysis_side: int = 480, min_rel_sharp: float = 0.35,
                  sections: Optional[Sequence[Section]] = None,
                  removals: Optional[Sequence["ignore.Removal"]] = None,
-                 progress: Optional[Callable[[float, str], None]] = None) -> VideoFrames:
+                 progress: Optional[Callable[[float, str], None]] = None, should_stop=None) -> VideoFrames:
     """Pick about `target` sharp frames, evenly spread by camera/object motion.
     mode: "auto" | "orbit" (camera moves) | "turntable" (object spins) | "footage" (edited).
     sections: only take frames from these stretches of the video (start/end in seconds),
@@ -335,9 +349,10 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
         if not secs:
             raise ValueError(f"{Path(video_path).name}: none of the marked sections are inside the video")
     (grays, colors, idx, sharp, total, fps, stride, sec_of,
-     glance) = _analyse(video_path, analysis_frames, analysis_side, pr, secs or None)
+     glance) = _analyse(video_path, analysis_frames, analysis_side, pr, secs or None,
+                        should_stop=should_stop)
     pr(0.45, "Measuring motion")
-    allm, movm, static = _motion(grays)
+    allm, movm, static = _motion(grays, should_stop=should_stop)
     if sec_of is not None:
         # from one section to the next the picture jumps: that's not camera motion
         jump = np.r_[False, sec_of[1:] != sec_of[:-1]]
@@ -345,27 +360,27 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
         shots = []
         for si in np.unique(sec_of):
             a = int(np.argmax(sec_of == si)); b = a + int((sec_of == si).sum())
-            shots += [(a + x, a + y) for x, y in _shots(grays[a:b], colors[a:b], allm[a:b])]
+            shots += [(a + x, a + y) for x, y in _shots(grays[a:b], colors[a:b], allm[a:b], should_stop=should_stop)]
         cuts_inside = len(shots) - len(np.unique(sec_of))
         g_shots = []
         if glance and len(glance[0]) >= 3:
-            g_allm = _motion(glance[0])[0]
-            g_shots = _shots(glance[0], glance[1], g_allm)
+            g_allm = _motion(glance[0], should_stop=should_stop)[0]
+            g_shots = _shots(glance[0], glance[1], g_allm, should_stop=should_stop)
         edited = cuts_inside > 0 or len(g_shots) >= 2
     else:
-        shots = _shots(grays, colors, allm)
+        shots = _shots(grays, colors, allm, should_stop=should_stop)
         edited = len(shots) >= 2
     footage = mode == "footage" or (mode == "auto" and edited)
     tt = (not footage) and (_is_turntable(allm, movm, static) if mode == "auto" else (mode == "turntable"))
-    masks = _foreground_masks(colors) if tt else None
+    masks = _foreground_masks(colors, should_stop=should_stop) if tt else None
     overlay = None
     if footage:
         if sec_of is not None and len(g_shots) >= 3:
             # the whole video, not just your sections: overlays are what stays the same across
             # *all* its shots; across only the subject's shots the subject itself can look alike
-            overlay = _overlay_mask(glance[0], g_allm, g_shots)
+            overlay = _overlay_mask(glance[0], g_allm, g_shots, should_stop=should_stop)
         else:
-            overlay = _overlay_mask(grays, allm, shots)
+            overlay = _overlay_mask(grays, allm, shots, should_stop=should_stop)
     shot_of = np.zeros(len(grays), int)
     if footage:
         # frames go to the shots where the camera really moves; still shots (talking
@@ -373,6 +388,8 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
         picked, skipped = [], 0
         mot = allm.copy()
         for si, (a, b) in enumerate(shots):
+            if should_stop and should_stop():
+                raise InterruptedError("Video processing stopped.")
             shot_of[a:b] = si
             mot[a] = 0.0
         total_motion = float(sum(mot[a:b].sum() for a, b in shots)) or 1.0
@@ -419,6 +436,9 @@ def smart_frames(video_path: str, out_dir: str, *, target: int = 80, mode: str =
     boxes: Dict[str, Tuple[float, float, float, float]] = {}
     last = max(want) if want else -1
     while i <= last:
+        if should_stop and should_stop():
+            cap.release()
+            raise InterruptedError("Video processing stopped.")
         ok = cap.grab()
         if not ok:
             break

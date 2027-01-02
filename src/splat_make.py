@@ -146,9 +146,14 @@ def load_colmap(folder: str) -> Scene:
 
 
 def split_views(n: int, every: int = 8) -> Tuple[List[int], List[int]]:
-    """Standard protocol: every 8th photo is held out for scoring."""
+    """Hold out every Nth photo when possible, always retaining training data."""
+    if n <= 0:
+        return [], []
     test = [i for i in range(n) if every and i % every == 0]
-    train = [i for i in range(n) if i not in set(test)]
+    test_set = set(test)
+    train = [i for i in range(n) if i not in test_set]
+    if not train:
+        train, test = list(range(n)), []
     return train, test
 
 
@@ -289,11 +294,138 @@ def _carry_normals(src_P: np.ndarray, src_N: np.ndarray, P: np.ndarray) -> np.nd
     return out
 
 
+
+def _surface_frames(P: np.ndarray, N: np.ndarray, neighbours: np.ndarray, spacing: np.ndarray,
+                    overlap: float, flat: float, chunk: int = 25000):
+    """Build locally oriented, gently anisotropic surface discs.
+
+    The dominant tangent direction follows the local point distribution. Stretch is
+    capped so sparse or irregular neighbourhoods cannot create giant needle splats.
+    """
+    T1 = np.empty_like(N)
+    scales = np.empty((len(P), 3), dtype=np.float64)
+    for start in range(0, len(P), chunk):
+        end = min(len(P), start + chunk)
+        ids = neighbours[start:end]
+        delta = P[ids] - P[start:end, None, :]
+        normal = N[start:end]
+        height = np.einsum("nki,ni->nk", delta, normal)
+        tangent = delta - height[:, :, None] * normal[:, None, :]
+        cov = np.einsum("nki,nkj->nij", tangent, tangent) / max(1, tangent.shape[1])
+        values, vectors = np.linalg.eigh(cov)
+        major = vectors[:, :, -1]
+        major -= np.einsum("ni,ni->n", major, normal)[:, None] * normal
+        length = np.linalg.norm(major, axis=1)
+        bad = length < 1e-8
+        if bad.any():
+            ref = np.tile(np.array([1.0, 0.0, 0.0]), (end - start, 1))
+            ref[np.abs(normal[:, 0]) > 0.9] = np.array([0.0, 1.0, 0.0])
+            fallback = np.cross(normal, ref)
+            major[bad] = fallback[bad]
+            length[bad] = np.linalg.norm(major[bad], axis=1)
+        major /= np.maximum(length[:, None], 1e-12)
+        ratio = values[:, -1] / np.maximum(values[:, -2], 1e-12)
+        stretch = np.clip(np.sqrt(np.maximum(ratio, 1.0)), 1.0, 1.45)
+        local = spacing[start:end]
+        s1 = np.clip(overlap * local * stretch, 0.55 * local, 1.5 * local)
+        s2 = np.clip(overlap * local / stretch, 0.45 * local, 1.0 * local)
+        T1[start:end] = major
+        scales[start:end, 0] = s1
+        scales[start:end, 1] = s2
+        scales[start:end, 2] = np.maximum(flat * np.sqrt(s1 * s2), 1e-6)
+    T2 = np.cross(N, T1)
+    T2 /= np.maximum(np.linalg.norm(T2, axis=1, keepdims=True), 1e-12)
+    # Re-orthogonalise the first tangent to remove round-off from the normal projection.
+    T1 = np.cross(T2, N)
+    T1 /= np.maximum(np.linalg.norm(T1, axis=1, keepdims=True), 1e-12)
+    return T1, T2, scales
+
+
+def _iter_visible_colour_samples(scene: Scene, P: np.ndarray, N: np.ndarray, spacing: np.ndarray,
+                                  train: List[int], *, max_side: int, map_side: int, sharpness: float):
+    """Yield one training view's visible point colours without retaining all views."""
+    for i in train:
+        w0, h0 = scene.size[i]
+        scale = min(1.0, max_side / max(w0, h0))
+        img = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
+        if img is None:
+            continue
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        if scale < 1.0:
+            img = cv2.resize(img, (round(w0 * scale), round(h0 * scale)), interpolation=cv2.INTER_AREA)
+        cut = None
+        if img.shape[2] == 4:
+            cut = cv2.erode((img[:, :, 3] > 127).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            img = img[:, :, :3]
+        h, w = img.shape[:2]
+        K = scene.K[i].copy()
+        K[:2] *= scale
+        zscale = min(1.0, map_side / max(w0, h0)) * 0.5
+        Km = scene.K[i].copy()
+        Km[:2] *= zscale
+        wm, hm = max(1, round(w0 * zscale)), max(1, round(h0 * zscale))
+        um, vm, z, ok, depth = _zbuffer(P, Km, scene.R[i], scene.t[i], wm, hm)
+        idx = np.nonzero(ok)[0]
+        if not len(idx):
+            continue
+        zi = depth[np.clip(np.round(vm[idx]).astype(int), 0, hm - 1),
+                   np.clip(np.round(um[idx]).astype(int), 0, wm - 1)]
+        idx = idx[z[idx] <= zi * 1.01 + 3 * spacing[idx]]
+        if not len(idx):
+            continue
+        Xc = P[idx] @ scene.R[i].T + scene.t[i]
+        u = K[0, 0] * Xc[:, 0] / Xc[:, 2] + K[0, 2]
+        v = K[1, 1] * Xc[:, 1] / Xc[:, 2] + K[1, 2]
+        keep = export_keep(scene.paths[i], (w, h))
+        if keep is not None:
+            ok_k = keep[np.clip(np.round(v).astype(int), 0, h - 1),
+                        np.clip(np.round(u).astype(int), 0, w - 1)]
+            idx, u, v = idx[ok_k], u[ok_k], v[ok_k]
+            if not len(idx):
+                continue
+        if cut is not None:
+            ok_c = cut[np.clip(np.round(v).astype(int), 0, h - 1),
+                       np.clip(np.round(u).astype(int), 0, w - 1)]
+            idx, u, v = idx[ok_c], u[ok_c], v[ok_c]
+            if not len(idx):
+                continue
+        col = _bilinear(img.astype(np.float32), u, v)[:, ::-1]
+        centre = scene.centre(i)
+        ray = centre[None, :] - P[idx]
+        length = np.linalg.norm(ray, axis=1)
+        valid = length > 1e-12
+        if not valid.any():
+            continue
+        idx, col, ray, length = idx[valid], col[valid], ray[valid], length[valid]
+        ray /= length[:, None]
+        cosv = np.abs(np.einsum("ni,ni->n", ray, N[idx]))
+        weight = np.maximum(cosv, 0.05) ** sharpness
+        yield idx, col, weight, centre, cosv
+
+
+def _balance_exposure(colour: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Robust per-channel exposure/white-balance correction from shared visible points."""
+    col = np.asarray(colour, dtype=np.float32)
+    ref = np.asarray(reference, dtype=np.float32)
+    if col.shape != ref.shape or col.ndim != 2 or col.shape[1] != 3:
+        raise ValueError("Exposure samples and reference must be matching N×3 arrays.")
+    valid = ((col > 16) & (col < 245) & (ref > 16) & (ref < 245))
+    gain = np.ones(3, dtype=np.float32)
+    for channel in range(3):
+        mask = valid[:, channel]
+        if int(mask.sum()) >= 64:
+            ratios = ref[mask, channel] / np.maximum(col[mask, channel], 1.0)
+            gain[channel] = np.clip(np.median(ratios), 0.5, 2.0)
+    return np.clip(col * gain[None, :], 0, 255)
+
+
 def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 0.65, flat: float = 0.2,
                 opacity: float = 0.97, max_side: int = 1000, map_side: int = 900, snap: bool = True,
-                sharpness: float = 2.0, view_colour: bool = False, normals: Optional[np.ndarray] = None,
-                threads: Optional[int] = None,
-                progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, np.ndarray]:
+                sharpness: float = 2.0, view_colour: bool = False,
+                normals: Optional[np.ndarray] = None, threads: Optional[int] = None,
+                progress: Optional[Callable[[float, str], None]] = None,
+                exposure_balance: bool = True) -> Dict[str, np.ndarray]:
     """Points → surface discs with colours solved from the training photos.
 
     view_colour: each disc keeps how it looks from each photo's direction (degree-2 spherical
@@ -305,97 +437,134 @@ def make_splats(scene: Scene, train: List[int], *, k: int = 8, overlap: float = 
     from scipy.spatial import cKDTree
     from .dense import estimate_normals
     pr = progress or (lambda f, m: None)
-    P = scene.xyz
+    P = np.asarray(scene.xyz)
+    if P.ndim != 2 or P.shape[1] != 3:
+        raise ValueError("The exported point cloud must be an N×3 XYZ array.")
     if len(P) < 100:
         raise ValueError("Too few points — export with the dense cloud (Everything / Brush-ready).")
+    if not isinstance(k, (int, np.integer)) or isinstance(k, (bool, np.bool_)) or k < 2:
+        raise ValueError("Neighbour count k must be an integer of at least 2.")
+    if k >= len(P):
+        raise ValueError(f"Neighbour count k={k} must be smaller than the point count ({len(P)}).")
+    if not np.isfinite(P).all():
+        raise ValueError("The point cloud contains non-finite coordinates; rebuild or validate the dense export.")
+    if max_side < 1 or map_side < 1:
+        raise ValueError("Splat image and visibility-map sizes must be positive integers.")
+    if train is None or len(train) == 0:
+        raise ValueError("No training views are available for splat creation. Include at least one registered photo.")
+    train_ids = []
+    for value in train:
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+            raise ValueError("Training view indices must be integers.")
+        index = int(value)
+        if index < 0 or index >= len(scene.names):
+            raise ValueError(f"Training view index {index} is outside the exported image range.")
+        if index not in train_ids:
+            train_ids.append(index)
+    if not train_ids:
+        raise ValueError("No usable training views are available for splat creation.")
+    view_count = len(scene.names)
+    for field in ("paths", "size", "R", "t", "K"):
+        values = getattr(scene, field, None)
+        if values is None or len(values) != view_count:
+            raise ValueError(f"Exported camera field {field!r} does not match the image count.")
+    for index in train_ids:
+        R_i, t_i, K_i = np.asarray(scene.R[index]), np.asarray(scene.t[index]), np.asarray(scene.K[index])
+        size_i = np.asarray(scene.size[index])
+        if R_i.shape != (3, 3) or t_i.shape != (3,) or K_i.shape != (3, 3):
+            raise ValueError(f"Training view {index} has an invalid camera pose or calibration shape.")
+        if not (np.isfinite(R_i).all() and np.isfinite(t_i).all() and np.isfinite(K_i).all()):
+            raise ValueError(f"Training view {index} has non-finite camera parameters.")
+        if K_i[0, 0] <= 0 or K_i[1, 1] <= 0:
+            raise ValueError(f"Training view {index} has invalid focal lengths.")
+        if size_i.shape != (2,) or not np.isfinite(size_i).all() or np.any(size_i <= 0):
+            raise ValueError(f"Training view {index} has invalid image dimensions.")
+    train = train_ids
     pr(0.02, "Surface normals")
     workers = int(threads) if threads else -1
     N = _given_normals(P, normals if normals is not None else getattr(scene, "normals", None), workers)
-    dist, _ = cKDTree(P).query(P, k=k + 1, workers=workers)
-    spacing = np.median(dist[:, 1:], axis=1)
+    neighbour_tree = cKDTree(P)
+    spacing = np.empty(len(P), dtype=np.float64)
+    neighbours = np.empty((len(P), k + 1), dtype=np.int64)
+    # Bound the temporary distance matrix independently of point-cloud size.
+    for start in range(0, len(P), 200_000):
+        stop = min(len(P), start + 200_000)
+        dist, ids = neighbour_tree.query(P[start:stop], k=k + 1, workers=workers)
+        spacing[start:stop] = np.median(dist[:, 1:], axis=1)
+        neighbours[start:stop] = ids
+        del dist, ids
     typical = float(np.median(spacing))
+    if not np.isfinite(typical) or typical <= 1e-9:
+        raise ValueError("The point cloud has no reliable positive neighbour spacing; remove duplicates or rebuild the dense cloud.")
+    if not np.isfinite(spacing).all():
+        raise ValueError("The point cloud contains invalid neighbour spacing.")
     if snap:
         # pull each point onto the local surface of its neighbours (depth noise → a thin, crisp surface)
         P = snap_to_surface(P, N, spacing, workers=workers)
     lonely = spacing > 3.0 * typical                               # strays in the air: no splat at all
     spacing = np.minimum(spacing, 1.5 * typical)                   # sparse areas don't get huge discs
 
-    # colours from the training photos
-    acc = np.zeros((len(P), 3)); wsum = np.zeros(len(P))
-    samples: List[tuple] = []
+    # Stream colour observations twice: one consensus pass and one robust pass.
+    # Optional view-colour mode uses a third streamed pass for its spherical-harmonic fit.
+    acc = np.zeros((len(P), 3), dtype=np.float32)
+    wsum = np.zeros(len(P), dtype=np.float32)
     cams = np.array([scene.centre(i) for i in train])
-    for n, i in enumerate(train):
-        w0, h0 = scene.size[i]
-        s = min(1.0, max_side / max(w0, h0))
-        img = cv2.imread(scene.paths[i], cv2.IMREAD_UNCHANGED)
-        if img is None:
-            continue
-        if img.ndim == 2:
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        if s < 1:
-            img = cv2.resize(img, (round(w0 * s), round(h0 * s)), interpolation=cv2.INTER_AREA)
-        cut = None
-        if img.shape[2] == 4:                       # a cut-out: only its kept pixels give colour
-            cut = cv2.erode((img[:, :, 3] > 127).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-            img = img[:, :, :3]
-        h, w = img.shape[:2]
-        K = scene.K[i].copy(); K[:2] *= s
-        # visibility at a coarser z-buffer (holes between points would leak)
-        sm = min(1.0, map_side / max(w0, h0)) * 0.5
-        Km = scene.K[i].copy(); Km[:2] *= sm
-        wm, hm = round(w0 * sm), round(h0 * sm)
-        um, vm, z, ok, depth = _zbuffer(P, Km, scene.R[i], scene.t[i], wm, hm)
-        idx = np.nonzero(ok)[0]
-        zi = depth[np.round(vm[idx]).astype(int), np.round(um[idx]).astype(int)]
-        idx = idx[z[idx] <= zi * 1.01 + 3 * spacing[idx]]
-        if not len(idx):
-            continue
-        Xc = P[idx] @ scene.R[i].T + scene.t[i]
-        u = K[0, 0] * Xc[:, 0] / Xc[:, 2] + K[0, 2]
-        v = K[1, 1] * Xc[:, 1] / Xc[:, 2] + K[1, 2]
-        keep = export_keep(scene.paths[i], (w, h))
-        if keep is not None:                                            # left out (a person walking past)
-            ok_k = keep[np.clip(np.round(v).astype(int), 0, h - 1), np.clip(np.round(u).astype(int), 0, w - 1)]
-            idx, u, v = idx[ok_k], u[ok_k], v[ok_k]
-            if not len(idx):
-                continue
-        if cut is not None:
-            ok_c = cut[np.clip(np.round(v).astype(int), 0, h - 1), np.clip(np.round(u).astype(int), 0, w - 1)]
-            idx, u, v = idx[ok_c], u[ok_c], v[ok_c]
-            if not len(idx):
-                continue
-        col = _bilinear(img.astype(np.float32), u, v)[:, ::-1]          # → RGB
-        ray = scene.centre(i)[None, :] - P[idx]
-        ray /= np.linalg.norm(ray, axis=1, keepdims=True)
-        cosv = np.abs(np.einsum("ni,ni->n", ray, N[idx]))
-        wgt = np.maximum(cosv, 0.05) ** sharpness       # higher: the most face-on photo wins (crisper, fewer ghosts)
-        samples.append((idx, col, wgt, scene.centre(i), cosv))
-        acc[idx] += col * wgt[:, None]; wsum[idx] += wgt
-        pr(0.05 + 0.75 * (n + 1) / len(train), f"Colours from photo {n + 1}/{len(train)}")
+    if cams.shape != (len(train), 3) or not np.isfinite(cams).all():
+        raise ValueError("Training camera centres are missing or non-finite.")
+    usable = 0
+    for n, (idx, col, weight, centre, cosv) in enumerate(
+            _iter_visible_colour_samples(scene, P, N, spacing, train, max_side=max_side,
+                                         map_side=map_side, sharpness=sharpness)):
+        acc[idx] += col * weight[:, None]
+        wsum[idx] += weight
+        usable += len(idx)
+        pr(0.05 + 0.35 * (n + 1) / max(1, len(train)), f"Initial colours · photo {n + 1}/{len(train)}")
     seen = wsum > 0
-    mean = np.where(seen[:, None], acc / np.where(seen, wsum, 1.0)[:, None], 0)   # no floor: high sharpness gives tiny weights
-    # second pass: drop samples far from the first estimate (highlights, occluders)
-    acc[:] = 0; wsum2 = np.zeros(len(P))
-    for idx, col, wgt, *_ in samples:
-        d = np.abs(col - mean[idx]).sum(1)
-        keep = d < 60
-        acc[idx[keep]] += col[keep] * wgt[keep, None]; wsum2[idx[keep]] += wgt[keep]
+    if not usable or not np.any(seen):
+        raise ValueError("No usable pixels from the training views reached the point cloud. Check image files, camera poses, calibration and object masks.")
+    mean = np.zeros((len(P), 3), dtype=np.float32)
+    np.divide(acc, np.maximum(wsum, 1e-9)[:, None], out=mean, where=seen[:, None])
+
+    acc.fill(0)
+    wsum2 = np.zeros(len(P), dtype=np.float32)
+    for n, (idx, col, weight, centre, cosv) in enumerate(
+            _iter_visible_colour_samples(scene, P, N, spacing, train, max_side=max_side,
+                                         map_side=map_side, sharpness=sharpness)):
+        reference = mean[idx]
+        if exposure_balance:
+            col = _balance_exposure(col, reference)
+        keep_colour = np.abs(col - reference).sum(axis=1) < 60
+        good_idx = idx[keep_colour]
+        if len(good_idx):
+            good_colour = col[keep_colour]
+            good_weight = weight[keep_colour]
+            acc[good_idx] += good_colour * good_weight[:, None]
+            wsum2[good_idx] += good_weight
+        pr(0.40 + 0.40 * (n + 1) / max(1, len(train)), f"Robust colour pass · photo {n + 1}/{len(train)}")
     good = wsum2 > 0
-    colour = np.where(good[:, None], acc / np.where(good, wsum2, 1.0)[:, None], mean)
+    colour = mean.copy()
+    np.divide(acc, np.maximum(wsum2, 1e-9)[:, None], out=colour, where=good[:, None])
     rest = None
     if view_colour:
-        pr(0.85, "How each point looks from each photo")
-        colour, rest = _fit_view_colour(P, samples, colour)
+        pr(0.82, "Fitting directional colour from streamed photo samples")
+        def consistent_samples():
+            for idx, col, weight, centre, cosv in _iter_visible_colour_samples(
+                    scene, P, N, spacing, train, max_side=max_side,
+                    map_side=map_side, sharpness=sharpness):
+                reference = mean[idx]
+                if exposure_balance:
+                    col = _balance_exposure(col, reference)
+                keep_colour = np.abs(col - reference).sum(axis=1) < 60
+                if keep_colour.any():
+                    yield (idx[keep_colour], col[keep_colour], weight[keep_colour],
+                           centre, cosv[keep_colour])
+        colour, rest = _fit_view_colour(P, consistent_samples(), colour)
 
     # orient normals towards the cameras that see them, build disc frames
     near = cams[cKDTree(cams).query(P)[1]]
     flip = np.einsum("ni,ni->n", near - P, N) < 0
     N[flip] *= -1
-    a = np.where(np.abs(N[:, :1]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 1.0, 0]]))
-    T1 = np.cross(N, a); T1 /= np.linalg.norm(T1, axis=1, keepdims=True)
-    T2 = np.cross(N, T1)
-    sig = overlap * spacing
-    scale = np.stack([sig, sig, np.maximum(flat * sig, 1e-6)], 1)
+    T1, T2, scale = _surface_frames(P, N, neighbours[:, 1:], spacing, overlap, flat)
     rot = _quat_from_basis(T1, T2, N)
     keep = seen & ~lonely
     pr(0.95, "Writing splats")
@@ -472,7 +641,10 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
                        progress: Optional[Callable[[float, str], None]] = None,
                        splat_budget: Optional[int] = None, sh_degree: Optional[int] = None,
                        threads: Optional[int] = None, seed_share: float = 0.8, use_normals: bool = True,
-                       guard: Optional[Callable[..., Optional[str]]] = None) -> Tuple[Dict[str, np.ndarray], dict]:
+                       view_colour: Optional[bool] = None,
+                       guard: Optional[Callable[..., Optional[str]]] = None,
+                       polish_backend: str = "cpu",
+                       exposure_balance: Optional[bool] = None) -> Tuple[Dict[str, np.ndarray], dict]:
     """COLMAP export folder → finished splats. Uses the export's dense cloud
     (dense_points.ply) when it has one, otherwise points3D. Returns
     (splats, info); info["warning"] says when there are too few points to
@@ -481,35 +653,48 @@ def splats_from_export(folder: str, *, polish_steps: int = 0, hold_out: bool = T
     splat_budget: thin the seed cloud evenly and keep the result (surroundings and growth included)
     within this many splats. seed_share: the part of it given to the seed when surroundings or growth
     will follow. sh_degree: 0 keeps one colour per splat, 1 or more lets polish learn view colour.
+    view_colour: optionally fit degree-2 view-dependent colour from the training photos; None
+    preserves the existing shot-angle-only default. Validate this experiment on held-out views.
     threads: limit on worker threads. guard: see splat_polish.polish."""
     if threads:
         from .cpu_threads import thread_limit
         with thread_limit(threads):
             return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width,
                                        polish_crop, max_growth, structure, sharpness, progress, splat_budget,
-                                       sh_degree, threads, seed_share, use_normals, guard)
+                                       sh_degree, threads, seed_share, use_normals, view_colour, guard, exposure_balance, polish_backend)
     return _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
                                max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
-                               seed_share, use_normals, guard)
+                               seed_share, use_normals, view_colour, guard, exposure_balance, polish_backend)
 
 
 def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, polish_width, polish_crop,
                         max_growth, structure, sharpness, progress, splat_budget, sh_degree, threads,
-                        seed_share, use_normals, guard):
+                        seed_share, use_normals, view_colour, guard, exposure_balance, polish_backend):
     pr = progress or (lambda f, m: None)
     scene = load_colmap(folder)
-    info: dict = {"source": "points3D"}
+    info: dict = {"source": "points3D", "polish_steps": int(polish_steps),
+                  "polish_status": "photo-trained" if polish_steps > 0 else "untrained geometry preview"}
+    sparse_count = int(len(scene.xyz))
+    info["sparse_points"] = sparse_count
     dense = Path(folder) / "dense_points.ply"
     saved = None
     if dense.exists():
         P, C, N = read_point_ply_full(str(dense))
-        if len(P) > len(scene.xyz):
-            scene.xyz, scene.rgb = P, C
-            info["source"] = "dense cloud"
-            if use_normals:
-                scene.normals = N
-        elif N is not None:
-            saved = (P, N)
+        if len(P) < 100:
+            raise ValueError(
+                f"dense_points.ply exists but contains only {len(P):,} usable points. "
+                "Refusing to silently fall back to the sparse COLMAP cloud; rebuild or re-export the dense cloud."
+            )
+        # The dense export is authoritative even when it contains fewer points
+        # than COLMAP points3D. Dense filtering/cleanup can intentionally remove
+        # sparse outliers; comparing counts silently selected the wrong cloud.
+        scene.xyz, scene.rgb = P, C
+        info["source"] = "dense cloud"
+        info["dense_points"] = int(len(P))
+        if use_normals:
+            scene.normals = N
+    else:
+        info["dense_points"] = 0
     brush = Path(folder) / "brush_points.ply"
     if use_normals and info["source"] == "points3D":
         if saved is None and brush.exists():
@@ -524,8 +709,18 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
         info["normals"] = "saved"
     info["points"] = len(scene.xyz)
     if len(scene.xyz) < MIN_POINTS:
-        info["warning"] = (f"Only {len(scene.xyz):,} points: splats will have gaps. Build the dense cloud in "
-                           "④ Scene and export again for solid splats.")
+        if info["source"] == "dense cloud":
+            info["warning"] = (
+                f"The detected dense cloud contains {len(scene.xyz):,} points, below the "
+                f"{MIN_POINTS:,}-point heuristic. Point count alone does not prove that the cloud has gaps: "
+                "inspect its spatial coverage and the held-out render before deciding whether densification is needed. "
+                "The existing dense cloud was detected and used."
+            )
+        else:
+            info["warning"] = (
+                f"Only {len(scene.xyz):,} sparse points were found. Build the dense cloud in ④ Scene "
+                "and export again before judging final splat quality."
+            )
     if (Path(folder) / "shot_angles.json").exists():
         # placed by shot angle: few photos far apart on an outline-carved shape, so the most face-on
         # photo should win each point (blending them smears), and there's no room around the object
@@ -548,28 +743,61 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
             pr(0.01, f"Thinning {len(scene.xyz):,} points to {seed:,}")
             scene.xyz, scene.rgb, scene.normals = thin_cloud(scene.xyz, scene.rgb, scene.normals, seed)
         info["seed_points"], info["splat_budget"] = len(scene.xyz), splat_budget
-    sp = make_splats(scene, train, sharpness=sharpness, view_colour=bool(info.get("shot_angles")),
-                     progress=lambda f, m: pr(0.25 * f, m), **more)
+    use_view_colour = bool(info.get("shot_angles")) if view_colour is None else bool(view_colour)
+    use_exposure_balance = (not use_view_colour) if exposure_balance is None else bool(exposure_balance)
+    sp = make_splats(scene, train, sharpness=sharpness, exposure_balance=use_exposure_balance,
+                     view_colour=use_view_colour, progress=lambda f, m: pr(0.25 * f, m), **more)
+    surface_count = len(sp["xyz"])
+    info["surface_splats"] = surface_count
+    info["view_colour"] = use_view_colour
+    info["exposure_balance"] = use_exposure_balance
+    if splat_budget and not surroundings and len(sp["xyz"]) > splat_budget:
+        sp = thin_splats(sp, splat_budget)
+        surface_count = len(sp["xyz"])
+        info["surface_splats"] = surface_count
     if surroundings:
         sp, binfo = add_background(scene, sp, train, progress=lambda f, m: pr(0.25 + 0.05 * f, m))
+        surface_count = max(0, len(sp["xyz"]) - int(binfo["added"]))  # floor splats may have been replaced
+        info["surface_splats"] = surface_count
         info["surroundings"] = binfo["added"]
         info["floor_replaced"] = binfo.get("floor_splats_replaced", 0)
         if splat_budget and len(sp["xyz"]) > splat_budget:
-            sp = cap_with_background(sp, len(sp["xyz"]) - binfo["added"], splat_budget)
+            before_cap = len(sp["xyz"])
+            n_bg = int(binfo["added"])
+            n_surface = before_cap - n_bg
+            if n_bg > 0 and n_surface > 0:
+                keep_bg = max(1, min(n_bg, int(round(splat_budget * n_bg / before_cap))))
+                surface_count = max(1, splat_budget - keep_bg)
+            else:
+                surface_count = min(n_surface, splat_budget)
+            sp = cap_with_background(sp, n_surface, splat_budget)
+            info["surface_splats"] = surface_count
     if polish_steps:
-        from .splat_polish import polish
-        extra = {}
-        if splat_budget:
-            max_growth = min(max_growth, max(1.0, splat_budget / max(1, len(sp["xyz"]))))
-        if sh_degree is not None and sh_degree <= 0 and "f_rest" not in sp:
-            extra["lr_sh"] = 0.0
-        if guard is not None:
-            extra["guard"] = guard
-        sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop, max_growth=max_growth,
-                    structure=structure,
-                    progress=lambda f, m: pr(0.3 + 0.65 * f, m), **extra)
-        if "lr_sh" in extra:
-            sp.pop("f_rest", None)
+        if polish_backend == "gpu":
+            from .splat_polish_gpu import polish_gpu
+            sp, gpu_stats = polish_gpu(scene, sp, train, steps=polish_steps, width=polish_width,
+                                       structure=structure, geometry_count=surface_count,
+                                       return_stats=True,
+                                       progress=lambda f, m: pr(0.3 + 0.65 * f, m))
+            info["polish_backend"] = "GPU · gsplat 2DGS (experimental)"
+            info["gpu_refinement"] = gpu_stats
+        elif polish_backend == "cpu":
+            from .splat_polish import polish
+            extra = {}
+            if splat_budget:
+                max_growth = min(max_growth, max(1.0, splat_budget / max(1, len(sp["xyz"]))))
+            if sh_degree is not None and sh_degree <= 0 and "f_rest" not in sp:
+                extra["lr_sh"] = 0.0
+            if guard is not None:
+                extra["guard"] = guard
+            sp = polish(scene, sp, train, steps=polish_steps, width=polish_width, crop=polish_crop, max_growth=max_growth,
+                        structure=structure,
+                        progress=lambda f, m: pr(0.3 + 0.65 * f, m), **extra)
+            info["polish_backend"] = "CPU · Alignner"
+            if "lr_sh" in extra:
+                sp.pop("f_rest", None)
+        else:
+            raise ValueError(f"Unknown splat polish backend: {polish_backend}")
     if clean:
         from .splat_clean import clean_splats
         arr = _as_struct(sp)
@@ -581,8 +809,8 @@ def _splats_from_export(folder, polish_steps, hold_out, clean, surroundings, pol
         from .closeup_place import add_closeups
         sp, parts = add_closeups(folder, scene, sp, progress=lambda f, m: pr(0.96 + 0.03 * f, m))
         info["closeups"] = [p.__dict__ for p in parts]
-        if splat_budget:
-            sp = thin_splats(sp, splat_budget)
+    if splat_budget and len(sp["xyz"]) > splat_budget:
+        sp = thin_splats(sp, splat_budget)
     info["splats"] = len(sp["xyz"])
     pr(1.0, f"{len(sp['xyz']):,} splats")
     return sp, info

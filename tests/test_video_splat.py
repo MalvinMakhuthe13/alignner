@@ -98,3 +98,17 @@ def test_too_few_frames_is_explained(video, tmp_path):
                     "align": ALIGN, "brush": None})
     wait(job)
     assert "at least 3" in job.error and job.state["frames"] == "failed"
+
+
+def test_interrupted_frame_analysis_is_reported_as_a_clean_stop(video, tmp_path, monkeypatch):
+    def interrupted(*args, **kwargs):
+        raise InterruptedError("Video processing stopped.")
+
+    monkeypatch.setattr(VS, "extract_video_frames", interrupted)
+    job = VS.start("cancel-frames", video, str(tmp_path / "w"),
+                   {"frames": {"how": "smart", "target": 24}, "align": ALIGN,
+                    "export": {"brush_points": 0}, "brush": None})
+    wait(job)
+    assert job.error == "Stopped."
+    assert job.state["frames"] == "stopped"
+    assert job.state["align"] == "waiting"

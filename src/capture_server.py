@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import secrets
 import ssl
 import socket
@@ -21,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
-from .live import LiveCapture, MODES
+from .live import LiveCapture, MODES, _fsync_directory, _upload_id_tag
 
 MAX_UPLOAD = 40 * 1024 * 1024
 # the installable phone app (works offline, keeps photos until they're sent)
@@ -95,8 +96,38 @@ class _Server(ThreadingHTTPServer):
 
 class CaptureServer:
     def __init__(self, session: LiveCapture, port: int = 0, host: str = "0.0.0.0", https: bool = True):
+        # Enforce the commercial entitlement at the service boundary as well as in
+        # the Streamlit UI, so direct Python/API callers cannot bypass the UI toggle.
+        from .licensing import require_feature
+        require_feature("live_capture")
         self.session = session
-        self.token = secrets.token_urlsafe(12)
+        self.token_path = self.session.folder / "capture_token"
+        try:
+            saved_token = self.token_path.read_text(encoding="utf-8").strip()
+            if len(saved_token) < 24:
+                raise ValueError("saved capture token is too short")
+            self.token = saved_token
+        except (OSError, ValueError):
+            self.token = secrets.token_urlsafe(24)
+            self.token_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary_token = self.token_path.with_suffix(".tmp")
+            try:
+                with temporary_token.open("w", encoding="utf-8") as stream:
+                    stream.write(self.token)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary_token, self.token_path)
+                _fsync_directory(self.token_path.parent)
+            except OSError:
+                try:
+                    temporary_token.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        try:
+            self.token_path.chmod(0o600)
+        except OSError:
+            pass
         handler = _make_handler(self)
         self.httpd = _Server((host, port), handler)
         self.httpd.daemon_threads = True
@@ -113,8 +144,57 @@ class CaptureServer:
                 self.https = True
         self._thread: Optional[threading.Thread] = None
         self.tunnel = None
+        self.seen_path = self.session.folder / "capture_upload_ids.jsonl"
         self.seen: dict = {}
+        try:
+            with self.seen_path.open("r", encoding="utf-8") as journal:
+                for line in journal:
+                    try:
+                        item = json.loads(line)
+                        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("result"), dict):
+                            self.seen[item["id"]] = item["result"]
+                    except (ValueError, TypeError):
+                        continue  # ignore a torn journal line after an interrupted write
+        except OSError:
+            pass
         self.lock = threading.Lock()
+
+    def _save_seen(self, pid: str, feedback: dict) -> None:
+        """Append one durable idempotency receipt; never rewrite an O(n) map per photo."""
+        self.seen_path.parent.mkdir(parents=True, exist_ok=True)
+        new_file = not self.seen_path.exists()
+        with self.seen_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"id": pid, "result": feedback}, separators=(",", ":")) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if new_file:
+            _fsync_directory(self.seen_path.parent)
+
+    def _recover_seen(self, pid: str) -> Optional[dict]:
+        """Recover a photo whose durable image rename preceded a crash before receipt append."""
+        tag = _upload_id_tag(pid)
+        if not tag:
+            return None
+        with self.session._lock:
+            shots = tuple(self.session.shots)
+        for shot in shots:
+            path = Path(shot.path)
+            if not path.stem.endswith("_" + tag):
+                continue
+            try:
+                index = int(path.stem.split("_", 2)[1])
+            except (IndexError, ValueError):
+                continue
+            feedback = {"index": index, **{
+                key: value for key, value in shot.check.items() if not key.startswith("_")
+            }}
+            self.seen[pid] = feedback
+            try:
+                self._save_seen(pid, feedback)
+            except OSError:
+                pass
+            return feedback
+        return None
 
     @property
     def local_url(self) -> str:
@@ -231,6 +311,10 @@ def _make_handler(server: CaptureServer):
                 return self._send(403, b"Not allowed", "text/plain")
             if urlparse(self.path).path == "/finish":
                 server.session.finished = True
+                server.session._finalized = False
+                server.session._final_tries = 0
+                server.session._save_manifest()
+                server.session._wake.set()
                 return self._json(200, {"finished": True, "photos": len(server.session.shots)})
             if urlparse(self.path).path == "/settings":
                 q = parse_qs(urlparse(self.path).query)
@@ -239,6 +323,7 @@ def _make_handler(server: CaptureServer):
                 except ValueError:
                     span = 360.0
                 server.session.span = span if span in (90.0, 180.0, 360.0) else 360.0
+                server.session._save_manifest()
                 return self._json(200, {"span": server.session.span})
             if urlparse(self.path).path == "/preview/start":
                 ok = server.session.start_preview()
@@ -247,10 +332,18 @@ def _make_handler(server: CaptureServer):
                                                            else {"msg": "Take more photos first"})})
             if urlparse(self.path).path != "/upload":
                 return self._send(404, b"Not found", "text/plain")
-            n = int(self.headers.get("Content-Length") or 0)
-            if n <= 0 or n > MAX_UPLOAD:
+            raw_length = self.headers.get("Content-Length")
+            try:
+                n = int(raw_length or 0)
+            except (TypeError, ValueError):
+                return self._json(400, {"error": "invalid Content-Length"})
+            if n <= 0:
+                return self._json(400, {"error": "empty photo upload"})
+            if n > MAX_UPLOAD:
                 return self._json(413, {"error": "photo too large (40 MB max)"})
             data = self.rfile.read(n)
+            if len(data) != n:
+                return self._json(400, {"error": "incomplete photo upload"})
             q = parse_qs(urlparse(self.path).query)
             mode = (q.get("mode") or ["outside"])[0]
             if mode not in MODES:
@@ -258,14 +351,24 @@ def _make_handler(server: CaptureServer):
             # the phone app retries after a dropped connection: the same photo id is stored once
             pid = (q.get("id") or [""])[0][:64]
             with server.lock:
-                if pid and pid in server.seen:
-                    return self._json(200, {**server.seen[pid], "duplicate": True})
+                if pid:
+                    prior = server.seen.get(pid)
+                    if prior is None:
+                        prior = server._recover_seen(pid)
+                    if prior is not None:
+                        return self._json(200, {**prior, "duplicate": True})
                 try:
-                    fb = server.session.add(data, mode)
+                    fb = server.session.add(data, mode, name=pid or None)
                 except ValueError:
                     return self._json(400, {"error": "that file is not a photo"})
                 if pid:
                     server.seen[pid] = fb
+                    try:
+                        server._save_seen(pid, fb)
+                    except OSError:
+                        # The photo itself is already durable; keep this process idempotent
+                        # even if the receipt file cannot be updated on this disk.
+                        pass
             self._json(200, fb)
 
     return H
@@ -344,13 +447,15 @@ $('auto').onclick=()=>{auto=!auto;$('auto').classList.toggle('on',auto)};
 const autoTxt=t=>{const e=document.getElementById('autoTxt');if(e&&e.textContent!==t)e.textContent=t};
 const msg=(t,c)=>{$('msg').textContent=t;$('msg').className=c||''};
 function counts(){$('count').innerHTML=`${shots}<small>photos · ${queue.length+(sending?1:0)} sending</small>`}
-async function pump(){if(sending||!queue.length)return;sending=true;const it=queue.shift();counts();
- try{const r=await fetch('/upload?t='+T+'&mode='+it.mode,{method:'POST',body:it.blob});const j=await r.json();
-  if(!r.ok)msg(j.error||'Upload failed','bad');
+async function pump(){if(sending||!queue.length)return;sending=true;const it=queue.shift();counts();let blocked=false;
+ try{const r=await fetch('/upload?t='+T+'&mode='+it.mode+'&id='+it.id,{method:'POST',body:it.blob});const j=await r.json();
+  if(r.status===400||r.status===413){msg((j.error||'Photo rejected')+' — skipped, please retake it','bad')}
+  else if(!r.ok){queue.unshift(it);blocked=true;msg(j.error||'Upload failed — photo kept in the queue','bad')}
   else msg(j.issues.length?('Photo '+(j.index+1)+': '+j.issues[0]):('Photo '+(j.index+1)+' ✓'),j.issues.length?'bad':'good');
  }catch(e){queue.unshift(it);msg('Laptop not reachable — retrying…','bad');await new Promise(r=>setTimeout(r,1500))}
- sending=false;counts();pump()}
-function enqueue(blob,m){queue.push({blob,mode:m||mode});shots++;counts();pump()}
+ sending=false;counts();if(!blocked)pump()}
+function enqueue(blob,m){const id=(crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random()).replace(/[^a-z0-9-]/gi,'');
+ queue.push({id,blob,mode:m||mode});shots++;counts();pump()}
 // ---------- camera
 const v=$('v');let full=document.createElement('canvas'),small=document.createElement('canvas');
 small.width=160;small.height=120;const sx=small.getContext('2d',{willReadFrequently:true});
@@ -415,12 +520,15 @@ async function finish(){if(finishing)return;finishing=true;auto=false;
  const tog=document.getElementById('auto');if(tog)tog.classList.remove('on');
  try{(v.srcObject&&v.srcObject.getTracks()||[]).forEach(t=>t.stop())}catch(e){}
  document.getElementById('fin').style.display='block';
- for(let k=0;k<240;k++){const w=await Promise.resolve(queue.length+(sending?1:0));
+ const deadline=Date.now()+60000;
+ while(Date.now()<deadline){const w=queue.length+(sending?1:0);
   document.getElementById('finTxt').textContent=w?`Sending the last ${w} photo(s)…`:'All photos are on the computer.';
-  if(!w)break;await new Promise(r=>setTimeout(r,1000))}
- try{await fetch('/finish?t='+T,{method:'POST'});
+  if(!w&&!sending)break;if(!sending)pump();await new Promise(r=>setTimeout(r,500))}
+ try{if(queue.length||sending){document.getElementById('finTxt').textContent=`${queue.length+(sending?1:0)} photo(s) remain in the upload queue. Keep this page open, reconnect, then try Done again.`;finishing=false;return}
+  const response=await fetch('/finish?t='+T,{method:'POST'});
+  if(!response.ok)throw new Error('computer did not accept the finish request');
   document.getElementById('finTxt').textContent='All photos are on the computer. It is aligning them now.'}
- catch(e){document.getElementById('finTxt').textContent='Could not reach the computer: the photos stay on this phone; tap Done again when connected.';finishing=false}}
+ catch(e){document.getElementById('finTxt').textContent='Could not finish: the photos remain in the upload queue. Check the connection and try Done again.';finishing=false}}
 document.getElementById('done').onclick=finish;
 document.getElementById('more').onclick=()=>{document.getElementById('fin').style.display='none';finishing=false;start()};
 // coverage complete (or plenty of photos): stop auto shoot and say so
