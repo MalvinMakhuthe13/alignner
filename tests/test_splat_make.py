@@ -417,3 +417,34 @@ def test_exposure_balance_does_not_amplify_clipped_channels():
     reference = np.full((100, 3), 150.0, np.float32)
     corrected = _balance_exposure(sample, reference)
     np.testing.assert_allclose(corrected, sample, atol=1e-4)
+
+
+def test_splat_ply_export_rejects_corrupt_gaussians_and_normalises_quaternions(tmp_path):
+    import pytest
+    from src.splat_make import write_splat_ply
+
+    base = {
+        "xyz": np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0]], np.float32),
+        "normal": np.tile([0.0, 0.0, 1.0], (2, 1)).astype(np.float32),
+        "f_dc": np.zeros((2, 3), np.float32),
+        "opacity": np.zeros(2, np.float32),
+        "scale": np.full((2, 3), -3.0, np.float32),
+        "rot": np.tile([2.0, 0.0, 0.0, 0.0], (2, 1)).astype(np.float32),
+    }
+    path = tmp_path / "valid.ply"
+    write_splat_ply(str(path), base)
+    loaded = load_splats(str(path))
+    np.testing.assert_allclose(np.linalg.norm(loaded["rot"], axis=1), 1.0, atol=1e-6)
+
+    bad = {**base, "xyz": base["xyz"].copy()}
+    bad["xyz"][0, 0] = np.nan
+    with pytest.raises(ValueError, match="xyz contains non-finite"):
+        write_splat_ply(str(tmp_path / "nan.ply"), bad)
+
+    bad = {**base, "rot": np.zeros((2, 4), np.float32)}
+    with pytest.raises(ValueError, match="quaternions must have non-zero"):
+        write_splat_ply(str(tmp_path / "zero-rotation.ply"), bad)
+
+    bad = {**base, "f_rest": np.zeros((2, 7), np.float32)}
+    with pytest.raises(ValueError, match="f_rest must be an N"):
+        write_splat_ply(str(tmp_path / "bad-sh.ply"), bad)
