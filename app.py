@@ -3329,8 +3329,10 @@ with t_splat:
         else:
             cpu_fit = brush_plan()[1]
             quality = c1.radio("CPU refinement", ["Quick preview", "Balanced", "High quality", "Photo finish", "Maximum"],
-                               index=0 if cpu_fit["cpu"] and cpu_fit["cpu_profile"] == "Quick preview" else 1,
-                               help="All refinement runs on the CPU. Higher settings take longer; compare them using the same held-out photos.")
+                               index=2,
+                               help="High quality is the default because Quick preview does not train the splats. Higher settings take longer; compare them using the same held-out photos.")
+            if quality == "Quick preview":
+                st.warning("Quick preview skips photo-based splat refinement (0 training steps). It is only a fast geometry preview and must not be treated as a finished splat or compared with Brush.")
             profiles = {
                 "Quick preview": (0, 480, 200, 1.0),
                 "Balanced": (300, 480, 200, 1.4),
