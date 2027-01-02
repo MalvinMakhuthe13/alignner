@@ -3042,10 +3042,20 @@ class IncrementalSfM:
                 # against its strongest neighbours before final refinement. Keep this
                 # bounded to small captures; large sets use the indexed odd-camera pass.
                 if len(views) <= 60 and len(pairs) < 2 * len(views):
-                    all_placed = [v.id for v in views if v.registered]
-                    moved, out = rescue.recheck(all_placed)
-                    if moved or out:
-                        self._note(f"checked the full sparse match graph: {moved} photo(s) moved, {out} left out")
+                    # Recheck the complete placed set after every rescue wave, not just once.
+                    # A global recheck can reject several misplaced cameras; the subsequent
+                    # rescue wave may then place their replacements (or other newly reachable
+                    # photos). Those new poses must be checked too, otherwise the final model
+                    # can still contain a camera that was never challenged by the strong graph.
+                    for validation_round in range(3):
+                        all_placed = [v.id for v in views if v.registered]
+                        moved, out = rescue.recheck(all_placed)
+                        if not moved and not out:
+                            break
+                        self._note(
+                            f"checked the full sparse match graph (round {validation_round + 1}): "
+                            f"{moved} photo(s) moved, {out} left out"
+                        )
                         if rescue.missing():
                             got += rescue.run(lambda: self._grow(cams, views, tracks))
                 odd = [i for i in odd_camera_ids(views, tracks, gauge=self._gauge) if views[i].registered]
