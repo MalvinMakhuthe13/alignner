@@ -161,10 +161,32 @@ def test_splats_from_export_uses_dense_cloud_and_warns_when_thin():
         write_ply(td + "/colmap/dense_points.ply", cloud)
         sp, info = splats_from_export(td + "/colmap")
         assert info["source"] == "dense cloud" and info["points"] == len(cloud)
+        assert info["dense_points"] == len(cloud)
+        assert info["sparse_points"] == len(load_colmap(td + "/colmap").xyz)
         if len(cloud) < 50_000:
             assert "existing dense cloud was detected and used" in info["warning"]
             assert "Build the dense cloud" not in info["warning"]
         assert info["splats"] > 0.8 * len(cloud) and info["test"] == 2
+
+        # Dense filtering can intentionally produce fewer points than COLMAP's
+        # sparse tracks. The dense file must remain authoritative; comparing
+        # raw counts silently chose the sparse cloud and made splats much worse.
+        sparse_count = info["sparse_points"]
+        dense_count = min(len(cloud), sparse_count - 1)
+        assert dense_count >= 100, (len(cloud), sparse_count)
+        class FilteredCloud:
+            def __init__(self, points, colors):
+                self.points, self.colors = points, colors
+                self.normals = np.tile([0.0, 0.0, 1.0], (len(points), 1))
+            def __len__(self):
+                return len(self.points)
+        filtered = FilteredCloud(cloud.points[:dense_count], cloud.colors[:dense_count])
+        write_ply(td + "/colmap/dense_points.ply", filtered)
+        _, filtered_info = splats_from_export(td + "/colmap")
+        assert filtered_info["source"] == "dense cloud"
+        assert filtered_info["points"] == dense_count
+        assert filtered_info["dense_points"] == dense_count
+        assert filtered_info["sparse_points"] == sparse_count
 
 
 def test_surroundings_fill_the_frame():
